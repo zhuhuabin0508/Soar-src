@@ -26,17 +26,78 @@ export const REQUIRED_FIELDS = {
   ai_agent: ['user_prompt'],
 }
 
+
+// 字段元数据：中文标签 + select 选项 + 类型覆盖（自动渲染用）
+// 目前覆盖 12 个"无手写表单"节点（自动渲染）；其他节点字段默认用字段名作为 label。
+export const FIELD_META = {
+  wait: {
+    wait_mode: { label: '等待模式', type: 'select', options: [{ value: 'duration', label: '持续时长' }, { value: 'until', label: '等待到时间' }] },
+    duration: { label: '等待时长（秒）', type: 'number' },
+    until_time: { label: '等待到时间', type: 'string' },
+  },
+  schedule_trigger: {
+    cron: { label: 'Cron 表达式', type: 'string', hint: '例：0 * * * *（每小时）' },
+    timezone: { label: '时区', type: 'string' },
+  },
+  event_trigger: {
+    event_source: { label: '事件来源', type: 'select', options: [{ value: 'alert', label: '告警' }, { value: 'asset', label: '资产' }, { value: 'system', label: '系统' }] },
+    event_type: { label: '事件类型', type: 'string' },
+  },
+  manual_trigger: {
+    entry_form: { label: '启动表单', type: 'array' },
+  },
+  parallel: {
+    branches: { label: '并行分支数', type: 'number' },
+    wait_all: { label: '是否等待全部完成', type: 'boolean' },
+  },
+  sub_workflow: {
+    sub_workflow_id: { label: '子流程 ID', type: 'number' },
+    input_mapping: { label: '输入映射', type: 'object' },
+  },
+  intent_recognition: {
+    intents: { label: '意图列表', type: 'array' },
+    fallback_intent: { label: '兜底意图', type: 'string' },
+  },
+  json_parse: {
+    source: { label: '输入 JSON 字符串', type: 'textarea' },
+    extract_fields: { label: '提取字段', type: 'array' },
+  },
+  variable_assign: {
+    assignments: { label: '变量赋值列表', type: 'array' },
+  },
+  ticket_create: {
+    title: { label: '标题', type: 'string' },
+    priority: { label: '优先级', type: 'select', options: [{ value: 'low', label: '低' }, { value: 'normal', label: '普通' }, { value: 'high', label: '高' }, { value: 'urgent', label: '紧急' }] },
+    assignee: { label: '处理人', type: 'string' },
+    description_content: { label: '描述内容', type: 'textarea' },
+  },
+  annotation: {
+    content: { label: '内容', type: 'textarea' },
+    color: { label: '颜色', type: 'string' },
+  },
+  group: {
+    group_title: { label: '分组标题', type: 'string' },
+    group_color: { label: '分组颜色', type: 'string' },
+  },
+}
+
 export const NODE_SCHEMAS = nodeCatalog.map((n) => ({
   type: n.type,
   label: n.label,
   category: n.category,
   description: n.description,
-  fields: Object.entries(n.defaultData || {}).map(([name, def]) => ({
-    name,
-    type: inferType(def),
-    default: def,
-    required: (REQUIRED_FIELDS[n.type] || []).includes(name),
-  })),
+  fields: Object.entries(n.defaultData || {}).map(([name, def]) => {
+    const meta = FIELD_META[n.type]?.[name] || {}
+    return {
+      name,
+      type: meta.type || inferType(def),
+      label: meta.label || name,
+      hint: meta.hint,
+      options: meta.options,
+      default: def,
+      required: (REQUIRED_FIELDS[n.type] || []).includes(name),
+    }
+  }),
 }))
 
 // 按类型取 Schema

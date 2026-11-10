@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
 import { getNodeDefinition } from '../constants/nodeCatalog'
+import { getNodeSchema } from '../constants/nodeSchemas'
 import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi } from '../api/client'
 import {
   Section,
@@ -870,6 +871,42 @@ function CodeExecuteForm({ node, update }) {
 // toolsList：完整工具对象列表（含 id），供 tool 节点查找 id 并推断 schema
 // agentOptions：动态加载的智能体列表 {value:id, label}，供 ai_agent 节点选择
 // workflowId：当前工作流 ID（webhook URL 用）
+
+// 通用 Schema 渲染器：根据字段类型自动生成表单控件（第 1 项 Schema 化）
+function renderSchemaFields(schema, node, setField) {
+  if (!schema || !schema.fields || schema.fields.length === 0) {
+    return <p className="text-sm text-muted-foreground">该节点暂无字段</p>
+  }
+  return (
+    <>
+      {schema.fields.map((f) => {
+        // 顶部节点概要已处理名称/描述，跳过
+        if (f.name === 'label' || f.name === 'description') return null
+        const value = node.data[f.name]
+        switch (f.type) {
+          case 'number':
+            return <NumberInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} hint={f.hint} />
+          case 'boolean':
+            return <CheckRow key={f.name} label={f.label} checked={value} onChange={setField(f.name)} hint={f.hint} />
+          case 'textarea':
+            return <TextArea key={f.name} label={f.label} value={value} onChange={setField(f.name)} rows={4} hint={f.hint} />
+          case 'select':
+            return <SelectInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} options={f.options || []} hint={f.hint} />
+          case 'array':
+          case 'object':
+            return (
+              <div key={f.name} className="rounded-md border border-border bg-muted px-3 py-2 text-[11px] text-muted-foreground">
+                {f.label}：该字段为复杂结构，暂不支持可视化编辑
+              </div>
+            )
+          default:
+            return <TextInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} hint={f.hint} />
+        }
+      })}
+    </>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -1572,10 +1609,18 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
       )
     }
 
-    default:
+    default: {
+      // Schema 化：无手写表单的节点由 Schema 自动生成表单（第 1 项）
+      const schema = getNodeSchema(node.type)
+      if (!schema) return null
       return (
-        <p className="text-sm text-muted-foreground">未识别的节点类型：{node.type}</p>
+        <>
+          <Section title="参数配置">
+            {renderSchemaFields(schema, node, setField)}
+          </Section>
+        </>
       )
+    }
   }
 }
 
