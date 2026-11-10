@@ -2375,20 +2375,20 @@ function PropertyPanel() {
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {/* 节点概要：节点名称可直接编辑，描述跟随下方（Dify 风格） */}
+            {/* 节点概要：节点名称直接显示（无框，点击可编辑），描述跟随下方（Dify 风格） */}
             <div className="rounded-md border border-border bg-muted p-3">
-              <div className="flex items-start gap-2.5">
-                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground">
+              <div className="flex items-center gap-2.5">
+                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground">
                   {renderNodeIcon(getNodeDefinition(selectedNode.type)?.icon)}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <TextInput
-                    label="节点名称"
+                  <input
+                    className="w-full bg-transparent text-sm font-semibold text-foreground outline-none placeholder:text-muted-foreground"
                     value={selectedNode.data?.label || ''}
-                    onChange={(v) => updateNodeData(selectedNode.id, { label: v })}
-                    placeholder={`默认：${getNodeDefinition(selectedNode.type)?.label || ''}`}
+                    onChange={(e) => updateNodeData(selectedNode.id, { label: e.target.value })}
+                    placeholder={getNodeDefinition(selectedNode.type)?.label || ''}
                   />
-                  <div className="mt-1 truncate text-[11px] text-muted-foreground">
+                  <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
                     ID: {selectedNode.id} · {selectedNode.type}
                   </div>
                 </div>
