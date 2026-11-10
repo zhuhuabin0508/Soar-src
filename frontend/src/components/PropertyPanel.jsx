@@ -16,6 +16,8 @@ import {
   NumberInput,
   SelectInput,
   TextArea,
+  PromptTextArea,
+  FieldWithPicker,
   CheckRow,
   CheckboxGroup,
   KeyValueEditor,
@@ -184,19 +186,12 @@ function ErrorHandlingSection({ data, update }) {
       </div>
       <SelectInput
         label="失败时"
-        value={data.on_failure ?? 'continue'}
+        value={data.on_failure ?? 'stop'}
         onChange={setField('on_failure')}
         options={[
           { value: 'continue', label: '继续 (continue)' },
           { value: 'stop', label: '停止 (stop)' },
-          { value: 'branch', label: '走失败分支 (branch)' },
         ]}
-      />
-      <CheckRow
-        label="失败时是否继续执行下游节点"
-        checked={!!data.continue_on_error}
-        onChange={setField('continue_on_error')}
-        hint="开启后即使本节点失败也会继续，失败信息可在下游通过 {{node_id.error}} 引用"
       />
     </CollapsibleSection>
   )
@@ -1031,24 +1026,20 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             title="输入 Prompt"
             hint="作为所选智能体的用户输入。支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮选择变量。留空则用上游节点的原始输入。"
           >
-            <div className="flex items-start gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextArea
-                  label="User Prompt"
-                  value={node.data.user_prompt}
-                  onChange={setField('user_prompt')}
-                  rows={5}
-                  placeholder="例如：请分析以下告警数据并给出处置建议：${webhook_xxx.payload}"
-                  hint="支持 ${node_id.field} 引用上游节点输出；留空则透传上游输入。"
-                />
-              </div>
-              <div className="pt-[22px]">
+            <PromptTextArea
+              label="User Prompt"
+              value={node.data.user_prompt}
+              onChange={setField('user_prompt')}
+              rows={5}
+              placeholder="例如：请分析以下告警数据并给出处置建议：${webhook_xxx.payload}"
+              hint="支持 ${node_id.field} 引用上游节点输出；留空则透传上游输入。"
+              picker={
                 <NodeOutputPicker
                   currentNodeId={node.id}
                   onPick={(ref) => setField('user_prompt')(node.data.user_prompt ? `${node.data.user_prompt} ${ref}` : ref)}
                 />
-              </div>
-            </div>
+              }
+            />
           </Section>
 
           <Section title="输出变量" hint="智能体执行后输出以下变量，可供下游节点通过 ${本节点ID.变量名} 引用。">
@@ -1082,38 +1073,38 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               onChange={setField('model')}
               placeholder="留空则用 LLM 配置中的模型名"
             />
-            <div className="grid grid-cols-2 gap-2">
-              <NumberInput label="温度 Temperature" value={node.data.temperature} onChange={setField('temperature')} min={0} max={2} step={0.1} hint="0=确定，2=发散" />
-              <NumberInput label="Max Tokens" value={node.data.max_tokens} onChange={setField('max_tokens')} min={1} max={8192} />
-            </div>
+            <CollapsibleSection title="高级设置" defaultOpen={false}>
+              <div className="grid grid-cols-2 gap-2">
+                <NumberInput label="温度 Temperature" value={node.data.temperature} onChange={setField('temperature')} min={0} max={2} step={0.1} hint="0=确定，2=发散" />
+                <NumberInput label="Max Tokens" value={node.data.max_tokens} onChange={setField('max_tokens')} min={1} max={8192} />
+              </div>
+            </CollapsibleSection>
           </Section>
 
-          <Section title="提示词 Prompt" hint="支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮选择变量。">
-            <TextArea
-              label="System Prompt"
-              value={node.data.system_prompt}
-              onChange={setField('system_prompt')}
-              rows={4}
-              placeholder="例如：你是一名翻译专家，请将输入文本翻译为英文。"
-            />
-            <div className="flex items-start gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextArea
-                  label="User Prompt"
-                  value={node.data.user_prompt}
-                  onChange={setField('user_prompt')}
-                  rows={6}
-                  placeholder="输入需要处理的文本：${node_xxx.output}"
-                  hint="支持用 ${node_id.field} 引用上游节点输出"
-                />
-              </div>
-              <div className="pt-[22px]">
+          <Section title="提示词 Prompt" hint="支持用 ${node_id.field} 引用上游节点输出，点击右上角按钮选择变量。">
+            <PromptTextArea
+              label="提示词模板"
+              value={node.data.user_prompt}
+              onChange={setField('user_prompt')}
+              rows={6}
+              placeholder="输入需要处理的文本：${node_xxx.output}"
+              hint="支持用 ${node_id.field} 引用上游节点输出"
+              picker={
                 <NodeOutputPicker
                   currentNodeId={node.id}
                   onPick={(ref) => setField('user_prompt')(node.data.user_prompt ? `${node.data.user_prompt} ${ref}` : ref)}
                 />
-              </div>
-            </div>
+              }
+            />
+            <CollapsibleSection title="System Prompt" defaultOpen={false}>
+              <TextArea
+                label="系统提示词"
+                value={node.data.system_prompt}
+                onChange={setField('system_prompt')}
+                rows={4}
+                placeholder="例如：你是一名翻译专家，请将输入文本翻译为英文。"
+              />
+            </CollapsibleSection>
           </Section>
 
           <Section title="输出变量">
@@ -1332,33 +1323,31 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           )}
 
           <Section title="通知内容">
-            <div className="flex items-end gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextInput label="主题" value={node.data.subject} onChange={setField('subject')} placeholder="【安全告警】检测到恶意 IP 活动" />
-              </div>
-              <NodeOutputPicker
-                currentNodeId={node.id}
-                onPick={(ref) => setField('subject')(node.data.subject ? `${node.data.subject}${ref}` : ref)}
-              />
-            </div>
-            <div className="flex items-start gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextArea
-                  label="正文"
-                  value={node.data.body}
-                  onChange={setField('body')}
-                  rows={6}
-                  placeholder={'检测到来自 ${node_xxx.output} 的攻击行为，已自动封禁。\n点击右侧按钮可选择上游节点输出。'}
-                  hint="支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮快速选择。"
+            <FieldWithPicker
+              label="主题"
+              picker={
+                <NodeOutputPicker
+                  currentNodeId={node.id}
+                  onPick={(ref) => setField('subject')(node.data.subject ? `${node.data.subject}${ref}` : ref)}
                 />
-              </div>
-              <div className="pt-[22px]">
+              }
+            >
+              <TextInput value={node.data.subject} onChange={setField('subject')} placeholder="【安全告警】检测到恶意 IP 活动" />
+            </FieldWithPicker>
+            <PromptTextArea
+              label="正文"
+              value={node.data.body}
+              onChange={setField('body')}
+              rows={6}
+              placeholder={'检测到来自 ${node_xxx.output} 的攻击行为，已自动封禁。\n点击右上角按钮可选择上游节点输出。'}
+              hint="支持用 ${node_id.field} 引用上游节点输出，点击右上角按钮快速选择。"
+              picker={
                 <NodeOutputPicker
                   currentNodeId={node.id}
                   onPick={(ref) => setField('body')(node.data.body ? `${node.data.body}\n${ref}` : ref)}
                 />
-              </div>
-            </div>
+              }
+            />
             <TextInput label="附件（可选）" value={node.data.attachments} onChange={setField('attachments')} placeholder="附件URL，多个用逗号分隔" />
           </Section>
 
@@ -2397,7 +2386,7 @@ function PropertyPanel() {
               </div>
             </div>
 
-            {/* 节点名称与描述（统一编辑区，位于表单顶部） */}
+            {/* 节点名称与描述（节点名称紧凑，描述默认收起） */}
             <Section
               title="节点名称与描述"
               hint="双击节点也可快速改名"
@@ -2408,14 +2397,16 @@ function PropertyPanel() {
                 onChange={(v) => updateNodeData(selectedNode.id, { label: v })}
                 placeholder={`默认：${getNodeDefinition(selectedNode.type)?.label || ''}`}
               />
-              <TextInput
-                label="节点描述"
-                value={selectedNode.data?.description || ''}
-                onChange={(v) =>
-                  updateNodeData(selectedNode.id, { description: v })
-                }
-                placeholder="可选，备注此节点的用途"
-              />
+              <CollapsibleSection title="节点描述" defaultOpen={false}>
+                <TextInput
+                  label="节点描述"
+                  value={selectedNode.data?.description || ''}
+                  onChange={(v) =>
+                    updateNodeData(selectedNode.id, { description: v })
+                  }
+                  placeholder="可选，备注此节点的用途"
+                />
+              </CollapsibleSection>
             </Section>
 
             {/* 类型对应表单（含各节点专属的输入/输出变量说明） */}

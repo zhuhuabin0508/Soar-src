@@ -213,37 +213,48 @@ def execute_workflow(
                 )
 
             # 执行节点
+            exec_ok = True
+            node_error: Optional[str] = None
             try:
                 output = _execute_node(node_type, node_data, context, payload, log=log)
                 logger.info("节点执行成功: id=%s, output=%s", node_id, output)
                 log(node_id, "info", f"节点执行成功: {output}")
             except Exception as exc:
+                exec_ok = False
+                node_error = str(exc)
                 logger.exception("节点执行异常: id=%s, error=%s", node_id, exc)
                 log(node_id, "error", f"节点执行异常: {exc}")
                 if trace is not None:
                     trace.status = "failed"
-                    trace.output = {"error": str(exc)}
+                    trace.output = {"error": node_error}
                     trace.finished_at = beijing_now()
                     db.commit()
-                _persist_logs(execution_id, logs)
-                _finalize_execution(
-                    execution_id,
-                    status="failed",
-                    result={"error": str(exc), "context": _safe_context(context)},
-                )
-                return {"status": "failed", "context": _safe_context(context)}
 
-            # 写回轨迹输出
-            if trace is not None:
-                trace.status = "success"
-                trace.output = output
-                trace.finished_at = beijing_now()
-                db.commit()
-                logger.debug(
-                    "轨迹记录已更新: trace_id=%s, status=success", trace.id
-                )
+            # 失败处理：on_failure（continue=继续执行下游；stop=中断，默认，保持现状）
+            if not exec_ok:
+                on_failure = node_data.get("on_failure", "stop")
+                if on_failure != "continue":
+                    _persist_logs(execution_id, logs)
+                    _finalize_execution(
+                        execution_id,
+                        status="failed",
+                        result={"error": node_error, "context": _safe_context(context)},
+                    )
+                    return {"status": "failed", "context": _safe_context(context)}
+                log(node_id, "warning", f"节点执行失败，但 on_failure=continue，继续执行下游")
+                context[node_id] = {"error": node_error}
+            else:
+                # 写回轨迹输出
+                if trace is not None:
+                    trace.status = "success"
+                    trace.output = output
+                    trace.finished_at = beijing_now()
+                    db.commit()
+                    logger.debug(
+                        "轨迹记录已更新: trace_id=%s, status=success", trace.id
+                    )
 
-            context[node_id] = output
+                context[node_id] = output
 
             # 确定下游节点
             decision_value: Optional[str] = None

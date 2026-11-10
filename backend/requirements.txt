@@ -48,6 +48,6 @@ scapy==2.6.1
 # 文件跟踪可选加速（file_tail 默认手写轮询 tail，无此依赖也可运行）
 watchdog==6.0.0
 # 可选：Grok 模式预处理插件（策略正则增强）
-pygrok==0.11.0
+pygrok==1.0.0
 # 可选：JDBC 适配器拉取 MySQL 数据源
 PyMySQL==1.1.1
