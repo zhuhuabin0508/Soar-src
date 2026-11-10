@@ -191,7 +191,14 @@ function ErrorHandlingSection({ data, update }) {
         options={[
           { value: 'continue', label: '继续 (continue)' },
           { value: 'stop', label: '停止 (stop)' },
+          { value: 'branch', label: '走失败分支 (branch)' },
         ]}
+      />
+      <CheckRow
+        label="失败时是否继续执行下游节点"
+        checked={!!data.continue_on_error}
+        onChange={setField('continue_on_error')}
+        hint="开启后即使本节点失败也会继续，失败信息可在下游通过 {{node_id.error}} 引用"
       />
     </CollapsibleSection>
   )
