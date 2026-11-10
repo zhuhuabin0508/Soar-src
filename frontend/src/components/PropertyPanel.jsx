@@ -2375,44 +2375,35 @@ function PropertyPanel() {
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {/* 节点概要 */}
+            {/* 节点概要：节点名称可直接编辑，描述跟随下方（Dify 风格） */}
             <div className="rounded-md border border-border bg-muted p-3">
-              <div className="flex items-center gap-2.5">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground">
+              <div className="flex items-start gap-2.5">
+                <span className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground">
                   {renderNodeIcon(getNodeDefinition(selectedNode.type)?.icon)}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-semibold text-foreground">
-                    {selectedNode.data?.label ||
-                      getNodeDefinition(selectedNode.type)?.label}
-                  </div>
-                  <div className="truncate text-[11px] text-muted-foreground">
+                  <TextInput
+                    label="节点名称"
+                    value={selectedNode.data?.label || ''}
+                    onChange={(v) => updateNodeData(selectedNode.id, { label: v })}
+                    placeholder={`默认：${getNodeDefinition(selectedNode.type)?.label || ''}`}
+                  />
+                  <div className="mt-1 truncate text-[11px] text-muted-foreground">
                     ID: {selectedNode.id} · {selectedNode.type}
                   </div>
                 </div>
               </div>
+              <div className="mt-2">
+                <TextInput
+                  label="节点描述"
+                  value={selectedNode.data?.description || ''}
+                  onChange={(v) =>
+                    updateNodeData(selectedNode.id, { description: v })
+                  }
+                  placeholder="可选，备注此节点的用途"
+                />
+              </div>
             </div>
-
-            {/* 节点名称与描述（节点名称紧凑，描述默认收起） */}
-            <Section
-              title="节点名称与描述"
-              hint="双击节点也可快速改名"
-            >
-              <TextInput
-                label="节点名称"
-                value={selectedNode.data?.label || ''}
-                onChange={(v) => updateNodeData(selectedNode.id, { label: v })}
-                placeholder={`默认：${getNodeDefinition(selectedNode.type)?.label || ''}`}
-              />
-              <TextInput
-                label="节点描述"
-                value={selectedNode.data?.description || ''}
-                onChange={(v) =>
-                  updateNodeData(selectedNode.id, { description: v })
-                }
-                placeholder="可选，备注此节点的用途"
-              />
-            </Section>
 
             {/* 类型对应表单（含各节点专属的输入/输出变量说明） */}
             {renderForm(selectedNode, updateNodeData, toolOptions, toolsList, llmOptions, agentOptions, workflowId)}
