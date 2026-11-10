@@ -2404,16 +2404,14 @@ function PropertyPanel() {
                 onChange={(v) => updateNodeData(selectedNode.id, { label: v })}
                 placeholder={`默认：${getNodeDefinition(selectedNode.type)?.label || ''}`}
               />
-              <CollapsibleSection title="节点描述" defaultOpen={false}>
-                <TextInput
-                  label="节点描述"
-                  value={selectedNode.data?.description || ''}
-                  onChange={(v) =>
-                    updateNodeData(selectedNode.id, { description: v })
-                  }
-                  placeholder="可选，备注此节点的用途"
-                />
-              </CollapsibleSection>
+              <TextInput
+                label="节点描述"
+                value={selectedNode.data?.description || ''}
+                onChange={(v) =>
+                  updateNodeData(selectedNode.id, { description: v })
+                }
+                placeholder="可选，备注此节点的用途"
+              />
             </Section>
 
             {/* 类型对应表单（含各节点专属的输入/输出变量说明） */}
