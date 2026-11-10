@@ -882,7 +882,9 @@ function renderSchemaFields(schema, node, setField) {
       {schema.fields.map((f) => {
         // 顶部节点概要已处理名称/描述，跳过
         if (f.name === 'label' || f.name === 'description') return null
-        const value = node.data[f.name]
+        // 空值防护：节点 data 可能为 null/undefined（如手工构造的节点），不能崩
+        const data = node.data || {}
+        const value = data[f.name]
         switch (f.type) {
           case 'number':
             return <NumberInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} hint={f.hint} />
