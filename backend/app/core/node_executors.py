@@ -1474,7 +1474,7 @@ async def execute_ticket_create(
     return {
         "ticket_id": ticket_id,
         "title": title,
-        "priority": node_data.get("priority") or "normal",
+        "priority": node_data.get("priority") or "medium",
         "assignee": node_data.get("assignee") or "",
         "description": node_data.get("description_content") or "",
         "status": "open",

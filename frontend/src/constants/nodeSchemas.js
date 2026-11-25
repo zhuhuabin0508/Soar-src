@@ -67,7 +67,7 @@ export const FIELD_META = {
   },
   ticket_create: {
     title: { label: '标题', type: 'string' },
-    priority: { label: '优先级', type: 'select', options: [{ value: 'low', label: '低' }, { value: 'normal', label: '普通' }, { value: 'high', label: '高' }, { value: 'urgent', label: '紧急' }] },
+    priority: { label: '优先级', type: 'select', options: [{ value: 'low', label: '低' }, { value: 'medium', label: '中' }, { value: 'high', label: '高' }, { value: 'critical', label: '紧急' }] },
     assignee: { label: '处理人', type: 'string' },
     description_content: { label: '描述内容', type: 'textarea' },
   },

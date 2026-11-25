@@ -441,7 +441,7 @@ export const nodeCatalog = [
       label: '',
       description: '',
       title: '',
-      priority: 'normal', // low | normal | high | urgent
+      priority: 'medium', // low | medium | high | critical
       assignee: '',
       description_content: '',
     },

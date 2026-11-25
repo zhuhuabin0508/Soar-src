@@ -310,9 +310,9 @@ function NodeLibrary() {
   const hasKeyword = keyword.trim().length > 0
   const triggerNodes = groupedNodes['trigger'] || []
 
-  // 渲染一组节点卡片（两列网格）
+  // 渲染一组节点卡片（单列，名称完整显示）
   const renderNodeGrid = (list) => (
-    <div className="grid grid-cols-2 gap-1.5">
+    <div className="grid grid-cols-1 gap-1.5">
       {list.map((n) => (
         <NodeCard
           key={n.type}
@@ -430,7 +430,7 @@ function NodeLibrary() {
         ) : toolList.length === 0 ? (
           <EmptyTip text="暂无已注册工具" />
         ) : (
-          <div className="grid grid-cols-2 gap-1.5">
+          <div className="grid grid-cols-1 gap-1.5">
             {toolList.map((t) => (
               <ToolCard
                 key={t.id ?? t.name}

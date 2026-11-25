@@ -620,48 +620,58 @@ function ConditionBranchForm({ node, update }) {
         </div>
 
         {/* 条件规则积木列表 */}
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-3">
           {conditions.length === 0 && (
             <p className="text-[11px] text-muted-foreground">暂无条件，默认走「否」分支</p>
           )}
           {conditions.map((item, idx) => (
             <div
               key={idx}
-              className="flex flex-col gap-1 rounded-md border border-border bg-muted p-1.5"
+              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3"
             >
-              {/* 变量选择器 + 操作符 + 删除 */}
-              <div className="flex items-center gap-1.5">
-                <div className="min-w-0 flex-1">
-                  <input
-                    className={`${inputBaseCls} w-full`}
-                    placeholder="变量名 如 severity 或 {{payload.severity}}"
-                    value={item.variable}
-                    onChange={(e) => updateCondition(idx, { variable: e.target.value })}
-                  />
-                </div>
-                <VariablePicker
-                  currentNodeId={node.id}
-                  onPick={(insert) =>
-                    updateCondition(idx, {
-                      variable: item.variable ? `${item.variable} ${insert}` : insert,
-                    })
-                  }
-                />
+              {/* 条件序号 + 删除 */}
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  条件 {idx + 1}
+                </span>
                 <button
                   type="button"
                   onClick={() => removeCondition(idx)}
-                  className="flex h-[34px] w-8 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground transition hover:border-destructive hover:text-destructive"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
                   title="删除条件"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-              {/* 操作符 + 值 */}
-              <div className="flex items-center gap-1.5">
+
+              {/* 变量 */}
+              <div>
+                <label className={labelCls}>变量</label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    className={`${inputBaseCls} min-w-0 flex-1`}
+                    placeholder="变量名 如 severity 或 {{payload.severity}}"
+                    value={item.variable}
+                    onChange={(e) => updateCondition(idx, { variable: e.target.value })}
+                  />
+                  <VariablePicker
+                    currentNodeId={node.id}
+                    onPick={(insert) =>
+                      updateCondition(idx, {
+                        variable: item.variable ? `${item.variable} ${insert}` : insert,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              {/* 操作符 */}
+              <div>
+                <label className={labelCls}>操作符</label>
                 <CompactSelect
                   size="lg"
                   block
-                  className="min-w-0 flex-1"
+                  className="w-full"
                   value={item.operator}
                   onChange={(e) => updateCondition(idx, { operator: e.target.value })}
                 >
@@ -671,15 +681,20 @@ function ConditionBranchForm({ node, update }) {
                     </option>
                   ))}
                 </CompactSelect>
-                {!['is_empty', 'is_not_empty'].includes(item.operator) && (
+              </div>
+
+              {/* 值 */}
+              {!['is_empty', 'is_not_empty'].includes(item.operator) && (
+                <div>
+                  <label className={labelCls}>比较值</label>
                   <input
-                    className={`${inputBaseCls} min-w-0 flex-1`}
+                    className={`${inputBaseCls} w-full`}
                     placeholder="比较值"
                     value={item.value}
                     onChange={(e) => updateCondition(idx, { value: e.target.value })}
                   />
-                )}
-              </div>
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -928,20 +943,18 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
       return (
         <>
           <Section title="请求设置">
-            <div className="grid grid-cols-[110px_1fr] gap-2">
-              <SelectInput
-                label="Method"
-                value={node.data.method}
-                onChange={setField('method')}
-                options={['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']}
-              />
-              <TextInput
-                label="URL"
-                value={node.data.url}
-                onChange={setField('url')}
-                placeholder="https://api.example.com/endpoint"
-              />
-            </div>
+            <SelectInput
+              label="Method"
+              value={node.data.method}
+              onChange={setField('method')}
+              options={['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']}
+            />
+            <TextInput
+              label="URL"
+              value={node.data.url}
+              onChange={setField('url')}
+              placeholder="https://api.example.com/endpoint"
+            />
           </Section>
 
           <Section title="认证 Authentication">
