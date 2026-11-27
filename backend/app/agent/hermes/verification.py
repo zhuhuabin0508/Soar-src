@@ -43,6 +43,7 @@ __all__ = [
 WRITE_TOOLS_REQUIRING_VERIFICATION = frozenset({
     "block_ip_on_firewall",
     "trigger_workflow_skill",
+    "execute_device_action",
 })
 
 
@@ -127,8 +128,9 @@ def verify_write_tool(
     if tool_name == "trigger_workflow_skill" and config.verify_trigger_workflow:
         return _verify_trigger_workflow(arguments, context, config)
 
-    # 设备工具（投影 device_{id}_{action_id} / 门面 device_action）统一走设备校验
-    if tool_name.startswith("device_") and config.verify_device_action:
+    # 设备工具（投影 device_{id}_{action_id} / 门面 device_action /
+    # 门面 execute_device_action）统一走设备校验
+    if (tool_name.startswith("device_") or tool_name == "execute_device_action") and config.verify_device_action:
         return _verify_device_action(tool_name, arguments, context, config)
 
     return VerificationResult(approved=True, code="approved", message="验证已禁用")

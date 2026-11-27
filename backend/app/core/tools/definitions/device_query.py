@@ -295,6 +295,13 @@ DEVICE_QUERY_TOOLS.extend([
         "enabled": True,
         "is_preset": True,
         "tool_source": TOOL_SOURCE_DEVICE,
+        # 治理标注：执行设备动作可封禁 IP/隔离主机/变更配置，属写操作。
+        # mutating + verification → danger_level=high：
+        #   智能体对话调用需人工确认（L3），MCP 对外不暴露。
+        "mutating": True,
+        "risk_level": "high",
+        "parallel_safe": False,
+        "verification": "device_action",
     },
 ])
 

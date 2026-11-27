@@ -35,16 +35,18 @@ def reset_engine():
 
 
 def _get_engine():
-    """惰性初始化全量 HermesToolEngine（复用平台执行路径，与智能体同一套）。
+    """惰性初始化 MCP HermesToolEngine（复用平台执行路径，与智能体同一套）。
 
-    用一个「全量 agent」构造（SimpleNamespace，不落库），enabled_tools 为
-    DB 中全部启用+active 的工具，使 MCP 暴露平台全部工具。
+    安全策略：危险工具先不对外。用 ToolRegistryBuilder 构建工具清单，
+    过滤掉 danger_level=high 的工具（会改数据的写工具），只暴露安全工具
+    给 MCP 外部系统调用。
     """
     global _engine
     if _engine is None:
         with _engine_lock:
             if _engine is None:
                 from app.agent.hermes.tool_engine import HermesToolEngine
+                from app.core.tools.registry_builder import ToolRegistryBuilder
                 from app.database import SessionLocal
                 from app.models.tool import Tool
                 from sqlalchemy import or_
@@ -60,17 +62,43 @@ def _get_engine():
                     .all()
                 )
                 names = [t.name for t in tools]
-                # 全量 agent：仅用于构造工具注册表，不落库、不参与业务
+                # 全量 agent：仅用于构建工具注册表，不落库、不参与业务
                 agent = SimpleNamespace(
                     id=0,
                     enabled_tools=names,
                     enabled_kbs=[],
                     enabled_asset_types=[],
+                    enabled_workflows=[],
+                    enabled_devices=[],
                     tool_configs=None,
                 )
-                _engine = HermesToolEngine(db, agent)
+                # 用 Builder 构建描述符，按危险等级过滤：high 不对外
+                builder = ToolRegistryBuilder(db, agent)
+                descriptors = builder.build()
+                safe_names = [
+                    n
+                    for n, d in descriptors.items()
+                    if (d.danger_level or "low").lower() != "high"
+                ]
                 logger.info(
-                    "MCP HermesToolEngine 初始化完成（全量模式）: tools=%s",
+                    "MCP 工具过滤: 全部=%s, 安全暴露=%s, 危险不对外=%s",
+                    len(descriptors),
+                    len(safe_names),
+                    len(descriptors) - len(safe_names),
+                )
+                # 用安全名单构造 agent（enabled_tools 白名单过滤）
+                safe_agent = SimpleNamespace(
+                    id=0,
+                    enabled_tools=safe_names,
+                    enabled_kbs=[],
+                    enabled_asset_types=[],
+                    enabled_workflows=[],
+                    enabled_devices=[],
+                    tool_configs=None,
+                )
+                _engine = HermesToolEngine(db, safe_agent)
+                logger.info(
+                    "MCP HermesToolEngine 初始化完成（安全模式）: tools=%s",
                     len(_engine.list_tools()),
                 )
     return _engine
