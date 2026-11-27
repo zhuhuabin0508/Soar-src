@@ -232,6 +232,10 @@ class HermesAgentExecutor:
         self.middleware_registry = MiddlewareRegistry.from_agent_config(tool_configs)
         self.guardrail_config = ToolCallGuardrailConfig.from_mapping(tool_configs.get("guardrails"))
         self.verification_config = VerificationConfig.from_mapping(tool_configs.get("verification"))
+        from app.core.tools.policy import ConfirmationConfig
+        self.confirmation_config = ConfirmationConfig.from_mapping(
+            tool_configs.get("confirmation") if isinstance(tool_configs, dict) else None
+        )
         # P4 模型分层（可选）：tool_configs.fast_model_config_id 指定快模型时，
         # ReAct 工具迭代用快模型、grace 收尾仍用主模型；未配置/创建失败则全用主模型
         self.llm_fast = self._build_fast_llm(tool_configs)
@@ -257,6 +261,7 @@ class HermesAgentExecutor:
             guardrail_config=self.guardrail_config,
             budget_config=self.budget_config,
             verification_config=self.verification_config,
+            confirmation_config=self.confirmation_config,
         )
 
         # 绑定工具到 LLM
@@ -278,11 +283,14 @@ class HermesAgentExecutor:
         from app.agent.hermes.builder import BUILDER_TOOL_NAMES
         from app.agent.workflow_as_tool import GLOBAL_WORKFLOW_TOOL_NAMES
 
+        from app.core.tools.governance_legacy import FRAMEWORK_REQUIRES_EXPLICIT_ENABLE
+
         enabled_tool_names = set(agent.enabled_tools or [])
         framework_tools = [
             t for t in framework_tools
             if (t.name not in BUILDER_TOOL_NAMES or t.name in enabled_tool_names)
             and (t.name not in GLOBAL_WORKFLOW_TOOL_NAMES or t.name in enabled_tool_names)
+            and (t.name not in FRAMEWORK_REQUIRES_EXPLICIT_ENABLE or t.name in enabled_tool_names)
         ]
         extra_tool_defs = [
             {
@@ -347,6 +355,7 @@ class HermesAgentExecutor:
             user=user,
             log_handler=log_handler,
             child_max_iterations=min(self.max_iterations, 5),
+            blocked_extra=self.tool_engine._mutating_tool_names,
         )
         # 中间件上下文（per-turn，由 _react_loop 构造并注入 tool_engine）
         self.middleware_ctx: Optional[MiddlewareContext] = None
@@ -363,9 +372,9 @@ class HermesAgentExecutor:
 
     def _build_llm(self):
         """创建 LLM 实例。"""
-        from app.api.v1.agents import _create_llm
+        from app.core.llm_helper import create_llm_for_agent
 
-        llm, err = _create_llm(self.agent, self.db, override=self.override)
+        llm, err = create_llm_for_agent(self.agent, self.db, override=self.override)
         if llm is None:
             logger.error("LLM 创建失败: %s", err)
             return None
@@ -477,6 +486,44 @@ class HermesAgentExecutor:
         start = 1 + self._history_len
         return self.messages[start:]
 
+    def _inject_approval_results(self, *, session_id: str) -> None:
+        """把本会话已审批完毕的 agent_tool 工单结果注入 context（每张单只注入一次）。"""
+        if not session_id:
+            return
+        try:
+            from app.models.workflow_ban import ApprovalTicket
+
+            rows = (
+                self.db.query(ApprovalTicket)
+                .filter(
+                    ApprovalTicket.kind == "agent_tool",
+                    ApprovalTicket.agent_id == getattr(self.agent, "id", None),
+                    ApprovalTicket.session_id == session_id,
+                    ApprovalTicket.status.in_(("approved", "rejected")),
+                    ApprovalTicket.result.isnot(None),
+                    ApprovalTicket.result_delivered.is_(False),
+                )
+                .order_by(ApprovalTicket.id.asc())
+                .limit(5)
+                .all()
+            )
+            if not rows:
+                return
+            lines = [
+                f"- 工单 #{t.id}（工具 {t.tool_name}，审批结果 {t.status}）：{t.result}"
+                for t in rows
+            ]
+            for t in rows:
+                t.result_delivered = True
+            self.db.commit()
+            self.messages.append({
+                "role": "system",
+                "content": "[人工审批结果]\n" + "\n".join(lines),
+            })
+            self._log("info", f"注入审批结果 {len(rows)} 条")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("注入审批结果失败: %s", exc)
+
     def _log(self, level: str, message: str) -> None:
         """输出日志并回调。"""
         logger.log(getattr(logging, level.upper(), logging.INFO), message)
@@ -534,7 +581,10 @@ class HermesAgentExecutor:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("记忆预取失败: %s", exc)
 
-        # 2. 追加用户消息
+        # 2. 注入上一轮被闸拦下、现已审批完毕的工具调用结果
+        self._inject_approval_results(session_id=session_id)
+
+        # 3. 追加用户消息（原编号顺延）
         user_content = user_input
         if memory_block:
             user_content = f"{user_input}\n\n[相关记忆]\n{memory_block}"
@@ -1479,8 +1529,26 @@ class HermesAgentExecutor:
                 message=f"工具 {tc.name} 完成" + ("（错误）" if result.is_error else ""),
             )
 
-            # 工具生成的输出文件（如 expand_risk_detail 的展开表）：追加 file 事件，
-            # 前端在消息气泡内渲染下载卡片
+            pending = None
+            raw_for_pending = result.content
+            if isinstance(raw_for_pending, str):
+                try:
+                    pending = json.loads(raw_for_pending)
+                except Exception:  # noqa: BLE001
+                    pending = None
+            elif isinstance(raw_for_pending, dict):
+                pending = raw_for_pending
+            if isinstance(pending, dict) and pending.get("status") == "pending_approval":
+                yield make_event(
+                    "tool_confirm",
+                    tool_name=tc.name,
+                    tool_call_id=tc.id,
+                    message=pending.get("message") or f"高危工具 {tc.name} 待确认",
+                    args=pending.get("arguments") if isinstance(pending.get("arguments"), dict) else tc.arguments,
+                    ticket_id=pending.get("ticket_id"),
+                    danger_level=pending.get("danger_level") or "",
+                )
+
             if getattr(result, "generated_file", None):
                 yield make_event("file", **result.generated_file)
 
@@ -1559,6 +1627,74 @@ class HermesAgentExecutor:
                 "content": '{"error": "missing workflow_id"}',
             })
             return
+
+        if (
+            not resume_token
+            and self.confirmation_config is not None
+            and self.confirmation_config.enabled
+        ):
+            import json
+
+            from app.agent.workflow_as_tool import workflow_danger, workflow_self_gates
+            from app.core.tools.policy import SCENARIO_AGENT, requires_confirmation
+            from app.models.workflow import Workflow
+            from app.platform.approval import create_tool_approval
+
+            try:
+                _wf_id = int(workflow_id)
+            except (TypeError, ValueError):
+                _wf_id = None
+            if _wf_id is not None:
+                _wf = self.db.query(Workflow).filter(Workflow.id == _wf_id).first()
+                if _wf is not None:
+                    _danger = workflow_danger(_wf.graph_config)
+                    if requires_confirmation(_danger, SCENARIO_AGENT) and not workflow_self_gates(_wf.graph_config):
+                        _ticket = create_tool_approval(
+                            self.db,
+                            tool_name=tc.name,
+                            arguments=tc.arguments if isinstance(tc.arguments, dict) else {},
+                            danger_level=_danger,
+                            agent_id=getattr(self.agent, "id", None),
+                            user_id=getattr(self.user, "id", None),
+                            session_id=self.session_id or None,
+                        )
+                        pending = {
+                            "status": "pending_approval",
+                            "ticket_id": _ticket.id,
+                            "tool": tc.name,
+                            "workflow_id": _wf_id,
+                            "danger_level": _danger,
+                            "arguments": tc.arguments if isinstance(tc.arguments, dict) else {},
+                            "message": (
+                                f"该工作流危险等级为 {_danger}，"
+                                f"需您在对话中确认后才会执行（工单 #{_ticket.id}）。"
+                            ),
+                            "hint": "请在对话界面点击「确认」或「拒绝」。",
+                        }
+                        content = json.dumps(pending, ensure_ascii=False)
+                        self.messages.append({
+                            "role": "tool",
+                            "tool_call_id": tc.id,
+                            "name": tc.name,
+                            "content": content,
+                        })
+                        yield make_event(
+                            "tool_end",
+                            tool_name=tc.name,
+                            tool_call_id=tc.id,
+                            result=content,
+                            message=f"工具 {tc.name} 待确认",
+                        )
+                        yield make_event(
+                            "tool_confirm",
+                            tool_name=tc.name,
+                            tool_call_id=tc.id,
+                            message=pending["message"],
+                            args=pending["arguments"],
+                            ticket_id=_ticket.id,
+                            danger_level=_danger,
+                        )
+                        return
 
         try:
             if resume_token:

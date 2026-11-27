@@ -9,7 +9,7 @@ from app.devices.as_tool import policy_for_action_id
 
 
 def _device(**kwargs):
-    base = dict(api_url="https://10.1.1.8", api_key="", username="u", password="p", id=1)
+    base = dict(api_url="https://10.1.1.8", api_key="", username="u", password="***", id=1, name="test-dev")
     base.update(kwargs)
     return SimpleNamespace(**base)
 
@@ -18,6 +18,7 @@ def _action(**kwargs):
     base = dict(
         id=2, api_path="v1/assets/{agentId}", http_method="GET",
         headers="{}", auth_type="none", body_template=None, name="q",
+        params_schema=[],
     )
     base.update(kwargs)
     return SimpleNamespace(**base)

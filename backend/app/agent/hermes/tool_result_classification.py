@@ -20,12 +20,14 @@ from typing import Any
 
 # SOAR 写工具：会改变外部状态（防火墙、设备、通知、工作流）
 SOAR_WRITE_TOOL_NAMES = frozenset({
+    "block_ip_on_firewall",
     "block_ip", "send_notification", "device_action", "execute_device_action",
     "trigger_workflow_skill", "delegate_task", "memory_write", "execute_code",
 })
 
 # 文件变更工具（Hermes 原生概念，SOAR 中对应写 Execution.variables 的工具）
 FILE_MUTATING_TOOL_NAMES = frozenset({
+    "block_ip_on_firewall",
     "block_ip", "device_action", "execute_device_action",
     "trigger_workflow_skill", "memory_write",
 })
@@ -64,19 +66,29 @@ def is_idempotent_tool(tool_name: str) -> bool:
     return tool_name in NO_EFFECT_TOOL_NAMES
 
 
-def is_mutating_tool(tool_name: str) -> bool:
-    """工具是否变更外部状态。"""
-    return tool_name in SOAR_WRITE_TOOL_NAMES
+def is_mutating_tool(
+    tool_name: str,
+    *,
+    mutating_names: frozenset[str] | None = None,
+) -> bool:
+    names = mutating_names if mutating_names is not None else SOAR_WRITE_TOOL_NAMES
+    return tool_name in names
 
 
-def file_mutation_result_landed(tool_name: str, result: Any) -> bool:
+def file_mutation_result_landed(
+    tool_name: str,
+    result: Any,
+    *,
+    file_mutating_names: frozenset[str] | None = None,
+) -> bool:
     """返回 True 当写工具的结果证明操作已落地。
 
     用于 guardrail 判断：写工具返回成功 ≠ 操作真正生效。
     例如 ``block_ip`` 应返回 ``{"blocked": true, "ip": "..."}``；
     若返回 ``{"error": ...}`` 或缺少 ``blocked`` 字段，视为未落地。
     """
-    if tool_name not in FILE_MUTATING_TOOL_NAMES:
+    fm_names = file_mutating_names if file_mutating_names is not None else FILE_MUTATING_TOOL_NAMES
+    if tool_name not in fm_names:
         return False
 
     # result 可能是 str（JSON）/ dict / 其他
@@ -95,6 +107,8 @@ def file_mutation_result_landed(tool_name: str, result: Any) -> bool:
 
     if tool_name == "block_ip":
         return data.get("blocked") is True or data.get("success") is True
+    if tool_name == "block_ip_on_firewall":
+        return data.get("status") == "success"
     if tool_name in DEVICE_ACTION_TOOL_NAMES:
         return data.get("executed") is True or data.get("success") is True
     if tool_name == "trigger_workflow_skill":
@@ -126,12 +140,21 @@ def result_error_message(result: Any) -> str | None:
     return None
 
 
-def classify_tool_failure(tool_name: str, result: Any) -> tuple[bool, str]:
+def classify_tool_failure(
+    tool_name: str,
+    result: Any,
+    *,
+    file_mutating_names: frozenset[str] | None = None,
+) -> tuple[bool, str]:
     """安全回退分类器：判断工具结果是否表示失败。
 
     供 guardrail 在调用方未显式传 ``failed=`` 时使用。
     生产路径（``tool_engine._execute_one``）应显式传 ``failed=``，
     此函数供独立调用方（测试、工具）保持一致行为。
+
+    Args:
+        file_mutating_names: 派生的文件/状态变更工具名集合（可选，默认用
+            ``FILE_MUTATING_TOOL_NAMES``）
 
     Returns:
         ``(is_failed, hint_message)``。``hint_message`` 为简短失败提示
@@ -141,7 +164,9 @@ def classify_tool_failure(tool_name: str, result: Any) -> tuple[bool, str]:
         return False, ""
 
     # 写工具：检查是否真正落地
-    if file_mutation_result_landed(tool_name, result):
+    if file_mutation_result_landed(
+        tool_name, result, file_mutating_names=file_mutating_names
+    ):
         return False, ""
 
     # 字符串结果：先按 JSON 解析（工具结果通常是 JSON 字符串），

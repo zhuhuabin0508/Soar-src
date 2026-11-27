@@ -40,9 +40,9 @@ __all__ = [
 ]
 
 
-# 需要验证的写工具
 WRITE_TOOLS_REQUIRING_VERIFICATION = frozenset({
-    "block_ip", "device_action", "send_notification", "trigger_workflow_skill",
+    "block_ip_on_firewall",
+    "trigger_workflow_skill",
 })
 
 
@@ -100,6 +100,7 @@ def verify_write_tool(
     *,
     context: dict,
     config: Optional[VerificationConfig] = None,
+    write_tools: Optional[frozenset[str]] = None,
 ) -> VerificationResult:
     """验证写工具的执行证据是否充分。
 
@@ -114,18 +115,21 @@ def verify_write_tool(
         VerificationResult
     """
     config = config or VerificationConfig()
+    effective_write_tools = (
+        write_tools if write_tools is not None else WRITE_TOOLS_REQUIRING_VERIFICATION
+    )
 
-    if tool_name not in WRITE_TOOLS_REQUIRING_VERIFICATION:
+    if tool_name not in effective_write_tools:
         return VerificationResult(approved=True, code="approved", message="非写工具，跳过验证")
 
-    if tool_name == "block_ip" and config.verify_block_ip:
+    if tool_name in ("block_ip_on_firewall", "block_ip") and config.verify_block_ip:
         return _verify_block_ip(arguments, context, config)
-    if tool_name == "device_action" and config.verify_device_action:
-        return _verify_device_action(arguments, context, config)
-    if tool_name == "send_notification" and config.verify_send_notification:
-        return _verify_send_notification(arguments, context, config)
     if tool_name == "trigger_workflow_skill" and config.verify_trigger_workflow:
         return _verify_trigger_workflow(arguments, context, config)
+
+    # 设备工具（投影 device_{id}_{action_id} / 门面 device_action）统一走设备校验
+    if tool_name.startswith("device_") and config.verify_device_action:
+        return _verify_device_action(tool_name, arguments, context, config)
 
     return VerificationResult(approved=True, code="approved", message="验证已禁用")
 
@@ -135,31 +139,27 @@ def _verify_block_ip(
     context: dict,
     config: VerificationConfig,
 ) -> VerificationResult:
-    """验证 block_ip 的证据链。
-
-    要求：
-    - 参数含 ip（非空、合法格式）
-    - 已查 whitelist（确认 IP 不在白名单）
-    - asset 已确认（IP 属于已知资产）
-    - 若 require_threat_intel=True，需已查 threat_intel
-    - 若有 duration 参数，需为合法时长
-    """
+    """验证 block_ip_on_firewall 的证据链，证据必须绑定目标 IP。"""
     missing: list[str] = []
     ip = arguments.get("ip") or arguments.get("target_ip")
     if not ip:
         missing.append("目标 IP 未指定")
     elif not _is_valid_ip(ip):
         missing.append(f"目标 IP 格式不合法: {ip}")
+    else:
+        ip = str(ip)
 
     tool_history: list[dict] = context.get("tool_history", [])
-    tool_names_called = {t.get("name") for t in tool_history}
+    valid_ip = isinstance(ip, str) and ip
 
-    # whitelist 检查
-    if "check_whitelist" not in tool_names_called:
-        missing.append("未查询白名单（应先调用 check_whitelist 确认 IP 不在白名单）")
+    wl_entry = _find_tool_entry_for_ip(tool_history, "check_whitelist", ip) if valid_ip else None
+    if wl_entry is None:
+        if any(e.get("name") == "check_whitelist" for e in tool_history):
+            missing.append(f"白名单查询的 IP 与封禁目标 IP（{ip}）不一致，证据未绑定")
+        else:
+            missing.append("未查询白名单（应先调用 check_whitelist 确认 IP 不在白名单）")
     else:
-        # 检查 whitelist 结果是否确认不在白名单
-        wl_result = _find_tool_result(tool_history, "check_whitelist")
+        wl_result = wl_entry.get("result")
         if isinstance(wl_result, dict) and wl_result.get("in_whitelist"):
             return VerificationResult(
                 approved=False,
@@ -168,15 +168,18 @@ def _verify_block_ip(
                 missing_evidence=missing,
             )
 
-    # asset 确认
-    if "get_asset_info" not in tool_names_called:
-        missing.append("未查询资产信息（应先调用 get_asset_info 确认 IP 属于已知资产）")
+    asset_entry = _find_tool_entry_for_ip(tool_history, "get_asset_info", ip) if valid_ip else None
+    if asset_entry is None:
+        if any(e.get("name") == "get_asset_info" for e in tool_history):
+            missing.append(f"资产查询的 IP 与封禁目标 IP（{ip}）不一致，证据未绑定")
+        else:
+            missing.append("未查询资产信息（应先调用 get_asset_info 确认 IP 属于已知资产）")
 
-    # threat_intel（可选）
-    if config.require_threat_intel and "get_threat_intel" not in tool_names_called:
-        missing.append("未查询威胁情报（require_threat_intel=True 时必须先查 get_threat_intel）")
+    if config.require_threat_intel:
+        ti_entry = _find_tool_entry_for_ip(tool_history, "get_threat_intel", ip) if valid_ip else None
+        if ti_entry is None:
+            missing.append("未查询威胁情报（require_threat_intel=True 时必须先查 get_threat_intel）")
 
-    # duration 校验
     duration = arguments.get("duration")
     if duration is not None:
         if not _is_valid_duration(duration):
@@ -196,29 +199,65 @@ def _verify_block_ip(
 
 
 def _verify_device_action(
+    tool_name: str,
     arguments: dict,
     context: dict,
     config: VerificationConfig,
 ) -> VerificationResult:
-    """验证 device_action 的证据链。"""
-    missing: list[str] = []
-    device_id = arguments.get("device_id") or arguments.get("device")
-    action = arguments.get("action") or arguments.get("action_name")
+    """验证设备动作的证据/前提。
 
-    if not device_id:
-        missing.append("设备 ID 未指定")
-    if not action:
-        missing.append("设备动作未指定")
+    - 门面 ``device_action``：``device_id`` + ``action_type`` 由 LLM 传入 → 校验两者齐全；
+    - 投影 ``device_{device_id}_{action_id}``：设备/动作在构建期固化，改为按参数做证据校验
+      （含 IP 的写动作复用封禁证据链：白名单 + 资产）。
+    """
+    if tool_name == "device_action":
+        missing: list[str] = []
+        if not (arguments.get("device_id") or arguments.get("device")):
+            missing.append("设备 ID 未指定")
+        if not (arguments.get("action_type") or arguments.get("action")):
+            missing.append("设备动作未指定")
+        if missing:
+            return VerificationResult(
+                approved=False,
+                code="blocked",
+                message="设备操作参数不全: " + "; ".join(missing),
+                missing_evidence=missing,
+            )
+        action_type = str(
+            arguments.get("action_type") or arguments.get("action") or ""
+        ).lower()
+        params = arguments.get("params") if isinstance(arguments.get("params"), dict) else {}
+        merged = {**arguments, **params}
+        # 封禁类动作 → 走封禁证据链（显式前缀，天然排除 unblock*）
+        if config.verify_block_ip and (
+            action_type in ("block", "block_ip") or action_type.startswith("block_")
+        ):
+            return _verify_block_ip(merged, context, config)
+        # 其余动作（unblock_ip / unblock / query / quarantine …）只校验参数完整
+        return VerificationResult(approved=True, code="approved", message="device_action 参数完整")
 
-    if missing:
+    # ② 投影：设备/动作固化；若参数含 IP，复用封禁证据链（白名单 + 资产）
+    target_ip = (
+        arguments.get("ip") or arguments.get("target_ip")
+        or arguments.get("target") or arguments.get("src_ip")
+    )
+    if target_ip:
+        normalized = (
+            arguments
+            if (arguments.get("ip") or arguments.get("target_ip"))
+            else {**arguments, "ip": target_ip}
+        )
+        return _verify_block_ip(normalized, context, config)
+
+    # ③ 投影 · 非 IP 类动作：要求业务参数非空
+    if not any(v not in (None, "", [], {}) for v in arguments.values()):
         return VerificationResult(
             approved=False,
-            code="blocked",
-            message="设备操作参数不全: " + "; ".join(missing),
-            missing_evidence=missing,
+            code="needs_clarification",
+            message=f"设备动作 {tool_name} 未提供任何参数，请补充后重试。",
+            missing_evidence=["动作参数为空"],
         )
-
-    return VerificationResult(approved=True, code="approved", message="device_action 参数完整")
+    return VerificationResult(approved=True, code="approved", message="device 动作参数完整")
 
 
 def _verify_send_notification(
@@ -279,11 +318,25 @@ def _verify_trigger_workflow(
     return VerificationResult(approved=True, code="approved", message="trigger_workflow_skill 参数完整")
 
 
-def _find_tool_result(tool_history: list[dict], name: str) -> Any:
-    """从工具历史中找最近一次某工具的结果。"""
+def _entry_ip(entry: dict) -> Optional[str]:
+    args = entry.get("arguments") or {}
+    ip = args.get("ip") or args.get("target_ip")
+    if ip:
+        return str(ip)
+    result = entry.get("result")
+    if isinstance(result, dict):
+        ip = result.get("ip")
+        if ip:
+            return str(ip)
+    return None
+
+
+def _find_tool_entry_for_ip(tool_history: list[dict], name: str, ip: str) -> Optional[dict]:
     for entry in reversed(tool_history):
-        if entry.get("name") == name:
-            return entry.get("result")
+        if entry.get("name") != name:
+            continue
+        if _entry_ip(entry) == ip:
+            return entry
     return None
 
 

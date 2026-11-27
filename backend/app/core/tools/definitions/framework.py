@@ -20,6 +20,11 @@ HERMES_FRAMEWORK_TOOLS: list[dict[str, Any]] = [
         "category": "task_delegation",
         "code": None,
         "enabled": True,
+        "mutating": True,
+        "risk_level": "high",
+        "parallel_safe": False,
+        "deferrable": False,
+        "verification": "trigger_workflow",
     },
     {
         "name": "list_workflow_skills",
@@ -73,6 +78,10 @@ HERMES_FRAMEWORK_TOOLS: list[dict[str, Any]] = [
         "category": "task_delegation",
         "code": None,
         "enabled": True,
+        "mutating": True,
+        "risk_level": "high",
+        "parallel_safe": False,
+        "deferrable": False,
     },
     {
         "name": "clarify",
@@ -175,6 +184,10 @@ HERMES_FRAMEWORK_TOOLS: list[dict[str, Any]] = [
         "category": "cron_jobs",
         "code": None,
         "enabled": True,
+        "mutating": True,
+        "risk_level": "high",
+        "parallel_safe": False,
+        "deferrable": False,
     },
     # computer_use 工具已按用户要求退役：定义移除，名称加入
     # definitions/legacy.py 的 REMOVED_BUILTIN_TOOLS（启动时物理删除 DB 记录）。

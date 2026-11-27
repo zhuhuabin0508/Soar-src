@@ -11,8 +11,6 @@
 import logging
 from typing import Any, Callable
 
-from app.devices.firewall import block_ip_on_firewall
-
 logger = logging.getLogger(__name__)
 
 # 日志级别常量
@@ -32,19 +30,6 @@ _UNIT_ABBR = {
 def _node_id(node_data: dict) -> str:
     """从 node_data 安全取节点 id（由 runner 注入）。"""
     return str(node_data.get("id", "") or node_data.get("node_id", "") or "unknown")
-
-
-def _run_sync_call(func, *args, **kwargs):
-    """在事件循环的默认执行器里运行同步函数，返回其结果。
-
-    供异步节点执行器调用同步 IO 密集逻辑（如设备动作 HTTP 调用），
-    避免阻塞事件循环。
-    """
-    import asyncio
-
-    loop = asyncio.get_event_loop()
-    return loop.run_in_executor(None, lambda: func(*args, **kwargs))
-
 
 
 def _resolve_variable(ctx: dict, path: str) -> Any:
@@ -390,10 +375,72 @@ async def execute_block_ip(
         return {"status": "logged", "action": "unblock", "ip": target_ip, "reason": reason}
 
     log(nid, _INFO, f"封禁 IP: {target_ip}, duration={duration}, reason={reason}")
-    result = await block_ip_on_firewall(target_ip, duration, reason)
-    log(nid, _INFO, f"封禁结果: {result.get('status')}, rule_id={result.get('rule_id')}")
-    ctx["block_result"] = result
-    return result
+
+    from app.database import SessionLocal
+    from app.devices.as_tool import resolve_default_block_device
+    from app.devices.gateway import DeviceGateway, build_idempotency_key
+
+    db = SessionLocal()
+    try:
+        # 设备解析：节点显式 device_id 优先；否则走默认解析（O1=Y：唯一即用 / 多台 tags 消歧）
+        explicit_id = node_data.get("device_id")
+        if explicit_id:
+            from types import SimpleNamespace
+            resolver_agent = SimpleNamespace(variables={"default_device_id": int(explicit_id)})
+            res = resolve_default_block_device(db, resolver_agent, None)
+        else:
+            res = resolve_default_block_device(db, None, None)   # 工作流无 agent 作用域
+
+        if not res.ok:
+            log(nid, _ERROR, f"封禁设备解析失败: {res.error}")
+            return {
+                "status": "failed", "success": False, "action": "block",
+                "ip": target_ip, "error": res.error, "hint": res.hint,
+            }
+
+        params = {"ip": target_ip, "duration": duration, "reason": reason}
+        workflow_id = ctx.get("workflow_id")
+        result = await DeviceGateway.invoke(
+            db,
+            res.device.id,
+            action_id=res.action.id,
+            params=params,
+            source="workflow",
+            workflow_id=workflow_id,
+            correlation_id=f"wf-{workflow_id}-{nid}" if workflow_id else None,
+            idempotency_key=build_idempotency_key(
+                source="workflow",
+                device_id=res.device.id,
+                action_type=res.action.action_type,
+                params=params,
+                workflow_id=workflow_id,
+            ),
+        )
+    finally:
+        db.close()
+
+    ok = bool(result.get("success"))
+    out = {
+        "status": "success" if ok else "failed",
+        "success": ok,
+        "action": "block",
+        "ip": target_ip,
+        "duration": duration,
+        "reason": reason,
+        "device_id": res.device.id,
+        "device_name": getattr(res.device, "name", ""),
+        "status_code": result.get("status_code"),
+        "error": result.get("error"),
+        "response_body": result.get("response_body"),
+        # 兼容旧字段：mock 曾返回 rule_id；真实值在 response_body 里
+        "rule_id": None,
+        "idempotent_replay": result.get("idempotent_replay", False),
+    }
+    log(nid, _INFO if ok else _ERROR,
+        f"封禁{'成功' if ok else '失败'}: device={out['device_name']}, "
+        f"status_code={out['status_code']}, err={out['error']}")
+    ctx["block_result"] = out
+    return out
 
 
 async def execute_send_notification(
@@ -613,7 +660,8 @@ async def execute_tool_node(
 
     node_data 字段：``tool_name`` (str) 与 ``parameters`` (dict)。
     ``parameters`` 中的值若为 ``"{{path}}"`` 形式则从 ``ctx`` 按点号路径解析变量，
-    否则原样传递。查 DB 找到启用工具后调 ``run_tool`` 执行。
+    否则原样传递。查 DB 找到启用工具后经 ``invoke_tool`` 统一入口执行
+    （与 Agent 共用注册表 + 治理链，架构 §7.1）。
 
     返回 ``{"result": <工具返回>, "error": <错误或 None>, "tool_name": <名>}``。
     """
@@ -621,6 +669,7 @@ async def execute_tool_node(
     from app.core.tool_runner import run_tool
     from app.database import LinkageSessionLocal
     from app.models.tool import Tool
+    from app.platform.tool_runtime import invoke_tool
 
     nid = _node_id(node_data)
     tool_name = node_data.get("tool_name") or ""
@@ -639,20 +688,33 @@ async def execute_tool_node(
 
     db = LinkageSessionLocal()
     try:
+        # 前置校验：工具存在且启用（错误信息比注册表检查更具体）
         tool = db.query(Tool).filter(Tool.name == tool_name, Tool.enabled.is_(True)).first()
+        if tool is None:
+            log(nid, _ERROR, f"工具未找到或未启用: {tool_name}")
+            return {"error": f"工具未找到或未启用: {tool_name}", "tool_name": tool_name}
+
+        # 统一入口（C2-2）：与 Agent 共用注册表 + 治理链
+        # verify=False：工作流 SOP 即保证，无对话证据上下文（与 device_action 节点一致）
+        inv = await invoke_tool(
+            tool_name,
+            resolved,
+            db=db,
+            log_handler=lambda level, message: log(nid, level, message),
+            verify=False,
+        )
     finally:
         db.close()
 
-    if tool is None:
-        log(nid, _ERROR, f"工具未找到或未启用: {tool_name}")
-        return {"error": f"工具未找到或未启用: {tool_name}", "tool_name": tool_name}
+    if not inv.ok:
+        log(nid, _ERROR, f"工具执行失败: {inv.error}")
+        return {"error": inv.error or str(inv.content), "tool_name": tool_name}
 
-    result = await run_tool(tool, resolved)
-    if "error" in result:
-        log(nid, _ERROR, f"工具执行失败: {result['error']}")
-        return {"error": result["error"], "tool_name": tool_name}
-    log(nid, _INFO, f"工具执行完成: {result.get('result')}")
-    return {"result": result.get("result"), "tool_name": tool_name}
+    # 用 raw_content（结构化）保证下游 {{node.result.字段}} 引用不断；
+    # content 是 LLM 视角的不可信包装字符串，节点侧不需要
+    result_value = inv.raw_content if inv.raw_content is not None else inv.content
+    log(nid, _INFO, f"工具执行完成: {result_value}")
+    return {"result": result_value, "tool_name": tool_name}
 
 
 async def execute_human_review_node(
@@ -762,7 +824,8 @@ async def execute_device_action(
 
     from app.database import LinkageSessionLocal
     from app.models.device import Device, DeviceAction
-    from app.devices.action_executor import execute_device_action
+    from app.devices.gateway import DeviceGateway, build_idempotency_key
+    from app.devices.as_tool import is_write_action
 
     db = LinkageSessionLocal()
     try:
@@ -800,14 +863,26 @@ async def execute_device_action(
 
         log(nid, _INFO, f"设备动作: device={device.name}, action={action.name}, url={device.api_url}/{action.api_path}, method={action.http_method}")
 
-        # 统一执行引擎（复用 devices/action_executor，含超时/TLS/重试配置与调用日志）
-        result = await _run_sync_call(
-            execute_device_action,
-            device,
-            action,
-            resolved_params,
-            db=db,
+        # 统一执行缝：经 DeviceGateway（幂等键 + correlation_id + 统一调用日志）
+        # 已是 async，无需线程池包装；幂等键仅对写动作生效（读动作每次都要真实查询）
+        workflow_id = ctx.get("workflow_id")
+        result = await DeviceGateway.invoke(
+            db,
+            device_id,
+            action_id=action_id,
+            params=resolved_params,
             source="workflow",
+            workflow_id=workflow_id,
+            correlation_id=f"wf-{workflow_id}-{nid}" if workflow_id else None,
+            idempotency_key=(
+                build_idempotency_key(
+                    source="workflow",
+                    device_id=device_id,
+                    action_type=action.action_type,
+                    params=resolved_params,
+                    workflow_id=workflow_id,
+                ) if is_write_action(action) else None
+            ),
         )
         try:
             resp_body = result.get("response_body")

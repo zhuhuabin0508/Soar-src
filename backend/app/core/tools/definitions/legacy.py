@@ -1,6 +1,8 @@
 # 退役预置工具名单：启动时由 seed_service._cleanup_removed_and_legacy
 # 从 tools 表物理删除，且各定义源按此名单过滤、不再播种。
 REMOVED_BUILTIN_TOOLS: set[str] = {
+    # ---- 旧版 mock 封禁（同事分支退役：真实封禁走 DeviceGateway/设备动作）----
+    "block_ip_on_firewall",
     "discover_new_kbs",
     "fetch_kb_content",
     "query_asset",

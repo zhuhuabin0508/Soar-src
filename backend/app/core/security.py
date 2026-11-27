@@ -11,8 +11,10 @@
 """
 import base64
 import hashlib
+import ipaddress
 import logging
 import secrets
+import socket
 from datetime import datetime, timedelta, timezone
 from typing import Optional
 from urllib.parse import urlsplit
@@ -293,6 +295,36 @@ _METADATA_HOSTS = {
     "metadata.google.internal",  # GCE 元数据（域名形式）
     "metadata.goog",
 }
+
+
+def validate_public_fetch_url(url: str, *, field: str = "URL") -> None:
+    """用户提供的拉取地址：在出站基线之上再拒绝环回、链路本地和私网。"""
+    validate_outbound_url(url, field=field)
+    host = (urlsplit(str(url).strip()).hostname or "").lower()
+    addresses: list[str] = []
+    try:
+        ipaddress.ip_address(host)
+        addresses = [host]
+    except ValueError:
+        try:
+            infos = socket.getaddrinfo(host, None)
+        except socket.gaierror as exc:
+            raise ValueError(f"{field} 无法解析主机: {host}") from exc
+        addresses = [item[4][0] for item in infos if item[4]]
+    for raw in addresses:
+        try:
+            ip = ipaddress.ip_address(raw)
+        except ValueError:
+            continue
+        if (
+            ip.is_private
+            or ip.is_loopback
+            or ip.is_link_local
+            or ip.is_multicast
+            or ip.is_reserved
+            or ip.is_unspecified
+        ):
+            raise ValueError(f"{field} 指向非公网地址，已被拒绝")
 
 
 def validate_outbound_url(url: str, *, field: str = "URL") -> str:

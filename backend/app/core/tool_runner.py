@@ -2077,6 +2077,22 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     except ImportError:  # pragma: no cover
         logger.debug("xdr_action_tools 未安装，工具命名空间不注入 run_xdr_action")
     try:
+        from app.devices.action_executor import execute_device_action_by_id
+
+        async def _execute_device_action_by_id(action_id, params=None, device_id=None, timeout=None):
+            return await execute_device_action_by_id(
+                action_id,
+                params=params,
+                device_id=device_id,
+                timeout=timeout,
+                agent_id=agent_id,
+                user_id=user_id,
+            )
+
+        namespace["execute_device_action_by_id"] = _execute_device_action_by_id
+    except ImportError:  # pragma: no cover
+        logger.debug("action_executor 未安装，工具命名空间不注入 execute_device_action_by_id")
+    try:
         import openpyxl  # noqa: F401
         namespace["openpyxl"] = openpyxl
     except ImportError:  # pragma: no cover
@@ -2134,12 +2150,49 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         from app.models.asset import Asset
         from app.models.device import Device, DeviceAction
         from app.core.timezone import beijing_now
+        from sqlalchemy import func
         namespace["SessionLocal"] = SessionLocal
         namespace["BannedIP"] = BannedIP
         namespace["BanRecord"] = BanRecord
         namespace["KnowledgeBase"] = KnowledgeBase
         namespace["KnowledgeSegment"] = KnowledgeSegment
         namespace["Asset"] = Asset
+        namespace["func"] = func
+
+        # 供 record_ban 工具调用：把智能体聊天发起的封禁也同步写入封禁记录表（ban_source=chat），
+        # 使「人工通过智能体聊天封禁」与工作流/手动封禁统一展示在工作台封禁记录中。
+        def record_chat_ban(ip, ban_level, ban_duration, is_permanent, expire_time, reason, region):
+            """在封禁记录表记录一次聊天封禁；IP 已有 active 记录则不重复创建。"""
+            s = SessionLocal()
+            try:
+                existing = (
+                    s.query(BanRecord)
+                    .filter(BanRecord.ip == ip, BanRecord.status == "active")
+                    .first()
+                )
+                if existing:
+                    return {"ok": True, "ip": ip, "action": "skipped", "why": "active record exists"}
+                rec = BanRecord(
+                    ip=ip,
+                    ban_level=ban_level,
+                    ban_duration=ban_duration if not is_permanent else 0,
+                    is_permanent=is_permanent,
+                    expire_time=expire_time,
+                    reason=reason or "智能体聊天发起封禁",
+                    region=region or "",
+                    ban_source="chat",
+                    status="active",
+                )
+                s.add(rec)
+                s.commit()
+                return {"ok": True, "ip": ip, "action": "created"}
+            except Exception as exc:  # noqa: BLE001
+                s.rollback()
+                return {"ok": False, "error": str(exc)}
+            finally:
+                s.close()
+
+        namespace["record_chat_ban"] = record_chat_ban
         namespace["Device"] = Device
         namespace["DeviceAction"] = DeviceAction
     except ImportError:  # pragma: no cover
