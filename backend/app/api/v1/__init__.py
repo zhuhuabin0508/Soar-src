@@ -35,6 +35,7 @@ from app.api.v1 import (
     llm_config,
     log_center,
     log_receivers,
+    mcp,
     monitor,
     notification_rules,
     notifications,
@@ -78,6 +79,8 @@ api_router.include_router(bigscreen.router)
 api_router.include_router(bigscreen.router2)
 # 工具能力（IP 综合查询 / 封禁）
 api_router.include_router(tools.router)
+# MCP 工具查看（只读）
+api_router.include_router(mcp.router)
 # 工具管理（可编辑 Python 工具）
 api_router.include_router(tools_manage.router)
 # LLM 配置

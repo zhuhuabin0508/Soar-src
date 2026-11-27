@@ -48,7 +48,7 @@ RUN if [ -n "$HTTP_PROXY" ]; then \
 # --only-binary psutil：强制 psutil 使用 wheel（5.9.8 有 aarch64 abi3 wheel），避免 ~15min 的 C 编译
 # 使用国内 pip 镜像源加速下载（离线构建环境无法直连 pypi.org）
 COPY requirements.txt .
-RUN pip install --no-cache-dir -r requirements.txt -i https://mirrors.aliyun.com/pypi/simple/ --trusted-host mirrors.aliyun.com
+RUN pip install --no-cache-dir -r requirements.txt -i https://mirrors.huaweicloud.com/repository/pypi/simple/ --trusted-host mirrors.huaweicloud.com
 
 # 构建时间戳（用于破坏缓存，确保每次构建都使用最新代码）
 ARG BUILD_DATE=unknown

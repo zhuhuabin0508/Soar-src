@@ -49,6 +49,7 @@ export const NAV_GROUPS = [
       },
       { to: '/skills', icon: Library, label: '技能库', perm: ['skill', 'view'] },
       { to: '/tools', icon: Wrench, label: '工具', perm: ['tool', 'view'] },
+      { to: '/mcp-tools', icon: Radio, label: 'MCP工具', perm: ['tool', 'view'] },
       { to: '/knowledge-base', icon: BookOpen, label: '知识库', perm: ['knowledge_base', 'view'] },
     ],
   },

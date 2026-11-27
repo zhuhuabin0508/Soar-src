@@ -10,6 +10,7 @@
 - 启动时种子默认 admin 用户（首次启动）。
 """
 import logging
+import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -419,7 +420,15 @@ async def lifespan(app: FastAPI):
         start_loop_watchdog()
     except Exception as exc:  # noqa: BLE001
         logger.warning("事件循环看门狗启动失败（忽略）: %s", exc)
-    yield
+    # MCP Server 会话管理器（挂载的子应用不跑自己的 lifespan，必须由宿主进入）
+    try:
+        from app.mcp.server import server as mcp_server
+
+        async with mcp_server.session_manager.run():
+            yield
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("MCP 会话管理器启动失败（MCP 不可用，平台其余功能不受影响）: %s", exc)
+        yield
     # 停止通知 WebSocket 订阅协程
     try:
         from app.core.notification_ws import stop_notification_ws_listener
@@ -550,6 +559,36 @@ async def _file_receive_access_middleware(request, call_next):
 
 # 所有业务路由统一前缀 /api/v1
 app.include_router(api_router, prefix="/api/v1")
+
+# ============ MCP 传输边界鉴权（X-API-Key）============
+# 阶段一：传输鉴权。/mcp 端点校验 X-API-Key 请求头。
+# - 未配置 MCP_API_KEY（环境变量为空）时跳过鉴权（降级，与平台其他鉴权降级策略一致）。
+# - 配置后：X-API-Key 头不匹配返回 401。
+# - OPTIONS 预检请求放行（CORS 预检不带业务头）。
+@app.middleware("http")
+async def _mcp_auth_middleware(request, call_next):
+    if request.url.path.startswith("/mcp") and request.method != "OPTIONS":
+        expected = os.getenv("MCP_API_KEY", "")
+        if expected:
+            provided = request.headers.get("X-API-Key", "")
+            if provided != expected:
+                return JSONResponse(
+                    status_code=401,
+                    content={"detail": "Invalid X-API-Key"},
+                )
+    return await call_next(request)
+
+
+# ============ MCP Server 挂载（Streamable HTTP，路径 /mcp）============
+# 阶段一：MCP 通路。把平台工具暴露为 MCP 标准工具，供外部 MCP 客户端/智能体调用。
+# mcp 包缺失或挂载失败时跳过，不影响平台其余功能。
+try:
+    from app.mcp.server import server as mcp_server
+
+    app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/"))
+    logger.info("MCP Server 已挂载: /mcp")
+except Exception as exc:  # noqa: BLE001
+    logger.warning("MCP Server 挂载失败（跳过）: %s", exc)
 
 
 # ============ 公开端点：版本号（供前端左下角显示，无需认证）============

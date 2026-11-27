@@ -1,10 +1,15 @@
 fastapi==0.115.0
-uvicorn[standard]==0.30.6
+# starlette 必须锁定：fastapi 0.115 要求 <0.39；mcp 2.3.0 兼容 >=0.27，但 pip 默认装 1.x 会让 fastapi 崩（on_startup 参数被移除）
+starlette==0.38.6
+uvicorn[standard]>=0.31.1
+# MCP 工具接入（阶段一：MCP 通路；官方 SDK v2，Streamable HTTP）
+mcp==2.3.0
 # 设备日志接收（kafka 消费，被动接入）；未安装时 kafka 渠道会提示安装
 aiokafka==0.11.0
 sqlalchemy==2.0.35
 psycopg2-binary==2.9.9
-pydantic==2.9.2
+# pydantic 需 >=2.12（mcp 2.3.0 要求）；容器实测 2.14.4 平台代码兼容正常
+pydantic>=2.12.0,<3.0.0
 pydantic-settings==2.5.2
 celery==5.4.0
 # kombu 5.7.0 要求 redis-py>=6.1.0，与下方 redis==5.1.1 冲突（worker 连 Redis 崩溃）；锁定到已验证兼容版本
@@ -37,7 +42,7 @@ numpy==1.26.4
 passlib[bcrypt]==1.7.4
 bcrypt==4.2.0
 cryptography==43.0.3
-PyJWT==2.9.0
+PyJWT>=2.10.1
 slowapi==0.1.9
 email-validator==2.2.0
 psutil==6.1.1

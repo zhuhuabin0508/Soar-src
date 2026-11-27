@@ -93,6 +93,8 @@ services:
       ENABLE_DEV_CODE: ${ENABLE_DEV_CODE:-false}
       WORKFLOW_SOC_AGENT_ID: ${WORKFLOW_SOC_AGENT_ID:-0}
       WORKFLOW_SYSTEM_USER_ID: ${WORKFLOW_SYSTEM_USER_ID:-0}
+      # MCP 传输鉴权：/mcp 端点访问密钥（.env.dev 里配置，留空跳过鉴权）
+      MCP_API_KEY: ${MCP_API_KEY:-}
       BAN_ANALYST_AGENT_ID: ${BAN_ANALYST_AGENT_ID:-0}
       # 封禁联动并发：触发消费线程数 / 全局在途实例上限（Redis 计数）
       WORKFLOW_TRIGGER_CONCURRENCY: ${WORKFLOW_TRIGGER_CONCURRENCY:-2}

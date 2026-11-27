@@ -1,0 +1,125 @@
+"""SOAR 平台 MCP Server：把平台工具暴露为 MCP 标准工具。
+
+阶段一：MCP 通路。
+- 用低层 Server API（on_list_tools / on_call_tool）动态注册，
+  适配平台工具是「数据」（ToolCatalog 注册表 + DB）而非「静态函数」的特点。
+- 工具来源：全量注册（DB 中启用+active 的全部工具）。framework 类型工具
+  （clarify/delegate_task/plan 等）为智能体 ReAct 循环设计，不暴露给 MCP。
+- 执行：走平台 HermesToolEngine（与智能体同一执行路径，含分段并行/审计/守卫）。
+
+挂载方式（在 main.py 中）：
+    from app.mcp.server import server as mcp_server
+    # lifespan 中：async with mcp_server.session_manager.run(): yield
+    # app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/"))
+"""
+import json
+import logging
+import threading
+from types import SimpleNamespace
+from typing import Any
+
+import mcp.types as types
+from mcp.server.lowlevel import Server
+
+logger = logging.getLogger(__name__)
+
+_engine = None
+_engine_lock = threading.Lock()
+
+
+def reset_engine():
+    """清除 MCP 引擎缓存（切换暴露开关后调用，使下次 tools/list 生效）。"""
+    global _engine
+    with _engine_lock:
+        _engine = None
+
+
+def _get_engine():
+    """惰性初始化全量 HermesToolEngine（复用平台执行路径，与智能体同一套）。
+
+    用一个「全量 agent」构造（SimpleNamespace，不落库），enabled_tools 为
+    DB 中全部启用+active 的工具，使 MCP 暴露平台全部工具。
+    """
+    global _engine
+    if _engine is None:
+        with _engine_lock:
+            if _engine is None:
+                from app.agent.hermes.tool_engine import HermesToolEngine
+                from app.database import SessionLocal
+                from app.models.tool import Tool
+                from sqlalchemy import or_
+
+                db = SessionLocal()
+                tools = (
+                    db.query(Tool)
+                    .filter(
+                        Tool.enabled.is_(True),
+                        or_(Tool.status.is_(None), Tool.status == "active"),
+                        Tool.mcp_exposed.is_(True),
+                    )
+                    .all()
+                )
+                names = [t.name for t in tools]
+                # 全量 agent：仅用于构造工具注册表，不落库、不参与业务
+                agent = SimpleNamespace(
+                    id=0,
+                    enabled_tools=names,
+                    enabled_kbs=[],
+                    enabled_asset_types=[],
+                    tool_configs=None,
+                )
+                _engine = HermesToolEngine(db, agent)
+                logger.info(
+                    "MCP HermesToolEngine 初始化完成（全量模式）: tools=%s",
+                    len(_engine.list_tools()),
+                )
+    return _engine
+
+
+async def _on_list_tools(ctx, params) -> types.ListToolsResult:
+    """MCP tools/list：返回平台工具（agent 实际注册的，与智能体一致）。"""
+    engine = _get_engine()
+    tools: list[types.Tool] = []
+    for t in engine.get_openai_tools():
+        fn = t.get("function", {})
+        tools.append(
+            types.Tool(
+                name=fn.get("name", ""),
+                description=fn.get("description", ""),
+                input_schema=fn.get("parameters", {"type": "object", "properties": {}}),
+            )
+        )
+    return types.ListToolsResult(tools=tools)
+
+
+async def _on_call_tool(ctx, params) -> types.CallToolResult:
+    """MCP tools/call：执行平台工具。"""
+    from app.agent.hermes.types import ToolCall
+
+    name = params.name
+    arguments: dict[str, Any] = params.arguments or {}
+    engine = _get_engine()
+    results = await engine.execute_tool_calls(
+        [
+            ToolCall(
+                original_index=0,
+                id=f"mcp-{name}",
+                name=name,
+                arguments=arguments,
+            )
+        ]
+    )
+    if not results:
+        content = [types.TextContent(type="text", text="工具执行无返回")]
+    else:
+        r = results[0]
+        text = json.dumps(r.content, ensure_ascii=False, default=str)
+        content = [types.TextContent(type="text", text=text)]
+    return types.CallToolResult(content=content)
+
+
+server = Server(
+    "SOAR Platform Tools",
+    on_list_tools=_on_list_tools,
+    on_call_tool=_on_call_tool,
+)

@@ -59,6 +59,9 @@ class Tool(Base):
     # deprecated（已弃用，保留历史数据，不注册）。与 enabled（快速开关）正交：
     # 只有 enabled=True 且 status=active 的工具才会被注册进智能体工具表。
     status = Column(String(32), nullable=False, default="active", server_default="active")
+    # 是否通过 MCP 对外暴露：默认 True（自定义工具默认对外），
+    # framework 工具恒为 False（内部机制，不暴露）。供 MCP 工具页开关。
+    mcp_exposed = Column(Boolean, nullable=False, default=True, server_default="true")
 
     def __repr__(self) -> str:
         return f"<Tool id={self.id} name={self.name!r} type={self.tool_type!r} enabled={self.enabled} status={self.status!r}>"
