@@ -234,15 +234,18 @@ def _flush_values(
     """分块 upsert；增量模式跳过内容未变化的行，降低写放大。"""
     if not values:
         return
-    inserted, updated = bulk_upsert(
-        db,
-        TianqingSoftwareAsset,
-        values,
-        update_cols=TIANQING_SOFTWARE_UPDATE_COLS,
-        skip_unchanged=skip_unchanged,
-    )
-    stats["inserted"] = stats.get("inserted", 0) + inserted
-    stats["updated"] = stats.get("updated", 0) + updated
+    # 单终端软件可达数万条，必须按块写入，避免超出 PostgreSQL 绑定参数上限
+    for start in range(0, len(values), UPSERT_CHUNK):
+        chunk = values[start:start + UPSERT_CHUNK]
+        inserted, updated = bulk_upsert(
+            db,
+            TianqingSoftwareAsset,
+            chunk,
+            update_cols=TIANQING_SOFTWARE_UPDATE_COLS,
+            skip_unchanged=skip_unchanged,
+        )
+        stats["inserted"] = stats.get("inserted", 0) + inserted
+        stats["updated"] = stats.get("updated", 0) + updated
 
 
 def sync_device_software(
@@ -424,6 +427,9 @@ def sync_device_software(
 
         if len(failed_clients) == total:
             raise RuntimeError("所有终端软件拉取失败，已保留旧数据")
+        # 全部终端都返回空清单时更可能是接口/过滤条件异常，避免全量删除清空旧数据
+        if import_mode == "full" and not limit and not unique_count:
+            raise RuntimeError("所有终端均未返回有效软件记录，已保留旧数据")
 
         # 全量对齐：删除本次未出现的旧记录；拉取失败的终端保留旧数据
         deleted = 0

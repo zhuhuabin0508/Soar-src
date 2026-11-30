@@ -15,7 +15,7 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, text
+from sqlalchemy import String, cast, func, or_, text
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
@@ -162,7 +162,7 @@ RESOURCE_TYPES = {
         "filename_hints": (),
         "search_fields": (
             "name", "name_norm", "version", "machine_name", "intranet_ip",
-            "protocol", "path", "module", "jiaotu_device_name",
+            "protocol", "port", "path", "module", "jiaotu_device_name",
         ),
         "api_sync": True,
     },
@@ -338,7 +338,11 @@ def _keyword_clauses(model, meta: dict, kw: str) -> list:
             continue
         col = getattr(model, excel_attr(field), None)
         if col is not None:
-            clauses.append(col.ilike(like))
+            # 非字符串列（如端口）先转文本再模糊匹配，列表与导出口径一致
+            if isinstance(col.type, String):
+                clauses.append(col.ilike(like))
+            else:
+                clauses.append(cast(col, String).ilike(like))
     extra = getattr(model, "extra_excel", None)
     if extra is not None:
         for key in (*EXTRA_IP_KEYS, *EXTRA_NAME_KEYS):

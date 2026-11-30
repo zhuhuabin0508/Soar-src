@@ -20,10 +20,12 @@ import pytest  # noqa: E402
 from fastapi import HTTPException  # noqa: E402
 
 from app.api.v1.govcloud import _columns, _resolve_type  # noqa: E402
+from app.core import tianqing_asset_sync as tq_sync  # noqa: E402
 from app.core.tianqing_asset_sync import (  # noqa: E402
     _fmt_ts,
     _row_to_values,
     _sign_headers,
+    fetch_all_terminals,
 )
 from app.models.device import Device  # noqa: E402
 
@@ -83,6 +85,31 @@ def test_fmt_ts_utc_to_beijing():
     assert _fmt_ts("2026-11-25T12:18:16.000604820Z") == "2026-11-25 20:18:16"
     assert _fmt_ts("2025-11-21T05:35:47Z") == "2025-11-21 13:35:47"
     assert _fmt_ts("") == ""
+
+
+def test_fetch_all_terminals_continues_short_page(monkeypatch):
+    # 服务端单页可能少于 PAGE_SIZE，但 total 未拉满时必须继续翻页
+    pages = [
+        {"free_clients": {"count": 3, "relation_entitys": [{"key": {"id": "a"}}, {"key": {"id": "b"}}]}},
+        {"free_clients": {"count": 3, "relation_entitys": [{"key": {"id": "c"}}]}},
+    ]
+    monkeypatch.setattr(tq_sync, "_get_root_path", lambda *a, **k: "/root")
+    monkeypatch.setattr(tq_sync, "_gql", lambda *a, **k: pages.pop(0))
+    rows, total = fetch_all_terminals(_device(), "oid", "asset")
+    assert total == 3
+    assert [r["key"]["id"] for r in rows] == ["a", "b", "c"]
+
+
+def test_fetch_all_terminals_incomplete_raises(monkeypatch):
+    # total=5 但只拉到 1 条即空页：必须中止，避免全量删除其余终端
+    pages = [
+        {"free_clients": {"count": 5, "relation_entitys": [{"key": {"id": "a"}}]}},
+        {"free_clients": {"count": 5, "relation_entitys": []}},
+    ]
+    monkeypatch.setattr(tq_sync, "_get_root_path", lambda *a, **k: "/root")
+    monkeypatch.setattr(tq_sync, "_gql", lambda *a, **k: pages.pop(0))
+    with pytest.raises(RuntimeError):
+        fetch_all_terminals(_device(), "oid", "asset")
 
 
 def test_row_to_values_mapping():

@@ -231,6 +231,7 @@ def fetch_all_terminals(
     rows: list[dict] = []
     total = 0
     offset = 0
+    completed = False
     for _ in range(MAX_PAGES):
         data = _gql(
             device,
@@ -246,8 +247,23 @@ def fetch_all_terminals(
         total = int(payload.get("count") or 0)
         rows.extend(page_rows)
         offset += len(page_rows)
-        if not page_rows or len(page_rows) < PAGE_SIZE or (total and offset >= total):
+        if not page_rows:
+            completed = True
             break
+        if total and offset >= total:
+            completed = True
+            break
+        # 接口未报告 total 时短页视为最后一页；total 已知时不能凭短页结束，
+        # 否则服务端限制单页条数会提前终止，并在全量同步中误删其余终端。
+        if not total and len(page_rows) < PAGE_SIZE:
+            completed = True
+            break
+    if total and offset < total:
+        raise RuntimeError(
+            f"天擎终端拉取不完整：已拉取 {offset}/{total} 条，已保留旧数据"
+        )
+    if not total and not completed:
+        raise RuntimeError("天擎终端分页达到上限仍未结束，已保留旧数据")
     logger.info("天擎终端拉取完成: device=%s total=%s fetched=%d", device.name, total, len(rows))
     return rows, total
 
@@ -355,6 +371,9 @@ def sync_device_endpoints(
         entries, api_total = fetch_all_terminals(
             device, oid, asset_id, timeout=timeout, verify=verify
         )
+        if not entries:
+            # 空结果可能来自接口过滤条件异常，直接全量删除会清空该设备终端
+            raise RuntimeError("天擎未返回任何终端，已保留旧数据")
 
         phase = "写入数据库"
         now = beijing_now()

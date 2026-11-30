@@ -272,7 +272,7 @@ function DeviceManagement() {
   // 刷新页面后恢复展开设备：等待设备列表首次加载完成，先剔除已删除设备再拉动作，
   // 避免对历史缓存中的失效设备 ID 发请求产生「Device not found」
   useEffect(() => {
-    if (restoredExpandedRef.current || loading) return
+    if (restoredExpandedRef.current || loading || error) return
     restoredExpandedRef.current = true
     const validIds = new Set(devices.map((d) => d.id))
     const kept = expandedIds.filter((id) => validIds.has(id))

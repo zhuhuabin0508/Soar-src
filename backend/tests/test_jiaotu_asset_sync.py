@@ -169,6 +169,21 @@ def test_fetch_hosts_paginates(monkeypatch):
     assert [r["uuid"] for r in rows] == ["a", "b", "c"]
 
 
+def test_fetch_hosts_incomplete_raises(monkeypatch):
+    # 接口报告 total=5 但实际只返回 2 台：必须中止，避免全量删除其余主机
+    pages = {
+        1: {"total": 5, "list": [{"uuid": "a"}, {"uuid": "b"}]},
+        2: {"total": 5, "list": []},
+    }
+
+    def fake_post(device, path, payload, **kwargs):
+        return pages[payload["currentPage"]]
+
+    monkeypatch.setattr(sync_mod, "_post", fake_post)
+    with pytest.raises(RuntimeError):
+        fetch_hosts(_device())
+
+
 def test_fetch_host_detail_empty_raises(monkeypatch):
     monkeypatch.setattr(sync_mod, "_post", lambda device, path, payload, **kwargs: {})
     with pytest.raises(RuntimeError):

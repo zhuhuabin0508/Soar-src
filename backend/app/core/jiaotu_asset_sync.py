@@ -239,6 +239,7 @@ def fetch_hosts(
     seen: set[str] = set()
     total = 0
     page = 1
+    completed = False
     for _ in range(MAX_PAGES):
         data = _post(
             device,
@@ -261,15 +262,26 @@ def fetch_hosts(
             if limit and len(rows) >= limit:
                 break
         if limit and len(rows) >= limit:
+            completed = True
             break
         if not page_rows:
+            completed = True
             break
         # 不依赖单页条数（服务端可能限制 maxResults），按 total 或空页结束
         if total and len(rows) >= total:
+            completed = True
             break
         if added == 0:
+            completed = True
             break
         page += 1
+    # 全量模式下分页不完整会触发后续全量删除，必须中止并保留旧数据
+    if not limit and total and len(rows) < total:
+        raise RuntimeError(
+            f"椒图主机拉取不完整：已拉取 {len(rows)}/{total} 台，已保留旧数据"
+        )
+    if not limit and not completed:
+        raise RuntimeError("椒图主机分页达到上限仍未结束，已保留旧数据")
     logger.info("椒图主机拉取完成: device=%s total=%s fetched=%d", device.name, total, len(rows))
     return rows, total
 
