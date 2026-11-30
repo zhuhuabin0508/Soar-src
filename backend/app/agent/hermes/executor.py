@@ -539,12 +539,20 @@ class HermesAgentExecutor:
             return
         from app.database import close_db_session
 
+        # 兜底：释放主会话后挂上 SessionLocal 工厂，执行期权限闸/高危审批/网关
+        # 仍需查库（user_may_call / create_tool_approval / authorize_tool_call），
+        # 用 _acquire_exec_session 按需临时建会话，避免 NoneType 查库崩溃。
+        from app.database import SessionLocal as _SL
+
         if self.db is not None:
             close_db_session(self.db)
             self.db = None
-        if self.tool_engine is not None and self.tool_engine.db is not None:
-            close_db_session(self.tool_engine.db)
-            self.tool_engine.db = None
+        if self.tool_engine is not None:
+            if self.tool_engine.db is not None:
+                close_db_session(self.tool_engine.db)
+                self.tool_engine.db = None
+            if getattr(self.tool_engine, "_session_factory", None) is None:
+                self.tool_engine._session_factory = _SL
 
     # ========================================================================
     # 主循环

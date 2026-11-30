@@ -464,6 +464,25 @@ class HermesToolEngine:
 
         return results  # type: ignore[return-value]
 
+    def _acquire_exec_session(self):
+        """执行期查库用会话。
+
+        主会话在（普通对话、注册期）直接复用；已被 _release_db_for_io 释放
+        （长 I/O 后、联动链路）时用 _session_factory 临时新建，由调用方关闭。
+        Returns:
+            (session, owned)；都无法提供时返回 (None, False)。
+        """
+        if self.db is not None:
+            return self.db, False
+        factory = getattr(self, "_session_factory", None)
+        if factory is None:
+            return None, False
+        try:
+            return factory(), True
+        except Exception:  # noqa: BLE001
+            logger.exception("执行期临时会话创建失败")
+            return None, False
+
     async def _execute_one(self, tc: ToolCall) -> ToolResult:
         """执行单个工具调用（Stage B 完整版）。
 
@@ -601,15 +620,25 @@ class HermesToolEngine:
         if effective_name == "execute_device_action" and isinstance(tc.arguments, dict):
             from app.devices.as_tool import policy_for_action_id
 
-            _policy = policy_for_action_id(self.db, tc.arguments.get("action_id"))
-            if _policy is not None:
-                _danger, _need = _policy
+            _s, _owned = self._acquire_exec_session()
+            if _s is not None:
+                try:
+                    _policy = policy_for_action_id(_s, tc.arguments.get("action_id"))
+                finally:
+                    if _owned:
+                        _s.close()
+                if _policy is not None:
+                    _danger, _need = _policy
 
         # ===== 确认闸（阶段 6b）=====
         if self.user is not None:
             from app.core.tools.authz import user_may_call
 
-            if not user_may_call(self.user, self.db, _need):
+            _perm_s, _perm_owned = self._acquire_exec_session()
+            _allowed = True if _perm_s is None else user_may_call(self.user, _perm_s, _need)
+            if _perm_owned:
+                _perm_s.close()
+            if not _allowed:
                 duration_ms = int((time.time() - start_time) * 1000)
                 module, action = _need or ("", "")
                 self._log_tool("warning", f"工具 {effective_name} 因角色权限被拒绝")
@@ -658,8 +687,9 @@ class HermesToolEngine:
 
                 from app.platform.approval import create_tool_approval
 
+                _appr_s, _appr_owned = self._acquire_exec_session()
                 _ticket = create_tool_approval(
-                    self.db,
+                    _appr_s,
                     tool_name=effective_name,
                     arguments=tc.arguments,
                     danger_level=_danger,
@@ -667,6 +697,8 @@ class HermesToolEngine:
                     user_id=self.user_id,
                     session_id=getattr(self.middleware_ctx, "session_id", None),
                 )
+                if _appr_owned:
+                    _appr_s.close()
                 _msg = {
                     "status": "pending_approval",
                     "ticket_id": _ticket.id,
@@ -705,8 +737,9 @@ class HermesToolEngine:
             # 纯数字字符串 → int，浮点字符串 → float，"true"/"false" → bool
             call_args = _coerce_primitive_args(call_args)
 
+        _authz_s, _authz_owned = self._acquire_exec_session()
         _decision = authorize_tool_call(
-            self.db,
+            _authz_s,
             tool_name=effective_name,
             arguments=tc.arguments if isinstance(tc.arguments, dict) else {},
             danger_level=_danger,
