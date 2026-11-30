@@ -6,7 +6,10 @@
 - ``GET /ban-workflow/approvals`` + ``POST .../approve|reject|escalate``：封禁审批中心
 - ``GET /ban-workflow/anbotong/blacklist`` + ``GET .../blacklist/query``：安博通黑名单
   分页拉取与单个 IP 精确查询（需 ban_workflow:view）；
+  ``GET .../blacklist/search`` 完整 IP 走设备精确查询、IP 前缀/域名片段走全量快照模糊匹配；
   ``POST .../blacklist/unban`` 行内解封（需 ban_workflow:edit）
+- ``GET /ban-workflow/ip-region``：手动封禁归属地区自动识别（IP 地址库点查，
+  需 ban_workflow:view）
 - ``GET /ban-workflow/asset-match``：手动封禁弹窗资产匹配预检（资产发现 +
   资产清单双源并行查询，复用工单安全上下文匹配规则，需 ban_workflow:view）
 - ``GET /ban-workflow/banned-ips`` + ``POST .../{id}/unban``：封禁工作台（已封禁 IP 模块；
@@ -35,6 +38,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.core.ip_region import lookup_ip_region, resolve_ban_region
 from app.core.timezone import BEIJING_TZ, beijing_now
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
@@ -846,64 +850,94 @@ def escalate_ticket(
                            comment=str(body.get("comment") or "升级转人工调查"))
 
 
-# 安博通黑名单总条数缓存：设备列表接口不返回 total，需一次性拉全量在内存计数
-# （实测约 1 万条、2~3 秒）；缓存 60 秒，避免每次分页/自动刷新都触发全量扫描。
-_BLACKLIST_TOTAL_SCAN_LIMIT = 100000
-_BLACKLIST_TOTAL_TTL_SECONDS = 60.0
-_BLACKLIST_TOTAL_CACHE: dict = {}
-_BLACKLIST_TOTAL_LOCK = threading.Lock()
+# 安博通黑名单快照缓存：设备列表接口不支持关键词过滤、也不返回总条数，
+# 模糊查询与总条数统计都需要全量扫描。设备全量扫描约 10~20 秒且抖动明显，
+# 因此两类请求共用同一份快照：TTL 内直接命中，过期后单飞刷新。
+_BLACKLIST_SNAPSHOT_TTL_SECONDS = 120.0
+_BLACKLIST_SNAPSHOT_CACHE_MAX_ENTRIES = 20000
+_BLACKLIST_SNAPSHOT_CACHE: dict = {}
+_BLACKLIST_SNAPSHOT_LOCK = threading.Lock()
+# 单飞锁：缓存过期时仅一个请求真正扫描设备，其余请求等待并复用新快照，
+# 避免并发查询 / 自动刷新各自触发全量扫描把设备拖垮。
+_BLACKLIST_SNAPSHOT_FETCH_LOCK = threading.Lock()
 
 
-def _invalidate_blacklist_total() -> None:
-    with _BLACKLIST_TOTAL_LOCK:
-        _BLACKLIST_TOTAL_CACHE.clear()
+def _invalidate_blacklist_snapshot() -> None:
+    """封禁/解封后失效黑名单快照（下次查询重新扫描设备）。"""
+    with _BLACKLIST_SNAPSHOT_LOCK:
+        _BLACKLIST_SNAPSHOT_CACHE.clear()
+
+
+def _blacklist_entries_snapshot(db: Session) -> dict:
+    """全量拉取设备黑名单条目并缓存 120 秒（模糊查询与总条数统计共用）。
+
+    缓存 TTL 内直接返回；过期后通过单飞锁保证同一时刻只有一个请求扫描
+    设备，其余请求阻塞等待并复用新快照。
+    """
+    with _BLACKLIST_SNAPSHOT_LOCK:
+        cached = _BLACKLIST_SNAPSHOT_CACHE.get("default")
+        if cached and (time.monotonic() - cached["_mono"]) < _BLACKLIST_SNAPSHOT_TTL_SECONDS:
+            return {**cached, "cached": True}
+
+    with _BLACKLIST_SNAPSHOT_FETCH_LOCK:
+        # 等待期间可能已被其他请求刷新，进入单飞后再检查一次
+        with _BLACKLIST_SNAPSHOT_LOCK:
+            cached = _BLACKLIST_SNAPSHOT_CACHE.get("default")
+            if cached and (time.monotonic() - cached["_mono"]) < _BLACKLIST_SNAPSHOT_TTL_SECONDS:
+                return {**cached, "cached": True}
+
+        from app.devices.anbotong import fetch_all_blacklist_entries
+
+        # 设备单页 1 万条约 10 秒（1000/页 0.5~10 秒波动大），用 1 万/页把
+        # 扫描请求数压到最少（当前黑名单约 1.5 万条 → 2 页）。单请求超时放宽
+        # 到设备配置值（30 秒）：仍按 10 秒上限会频繁超时重试，反而更慢；
+        # max_seconds 覆盖两页（典型 15~30 秒），仅设备极端异常时才截断。
+        result = fetch_all_blacklist_entries(
+            db, source="workbench", page_size=10000,
+            max_seconds=40.0, request_timeout=30.0,
+        )
+        if not result.get("success"):
+            raise HTTPException(
+                status_code=502,
+                detail=result.get("error") or "安博通阻断器黑名单拉取失败",
+            )
+        entries = [e for e in (result.get("entries") or []) if isinstance(e, dict)]
+        payload = {
+            "device": result.get("device"),
+            "entries": entries,
+            "scanned_entries": len(entries),
+            "scan_truncated": bool(result.get("truncated")),
+            "fetched_at": result.get("fetched_at") or beijing_now().isoformat(),
+            "cached": False,
+        }
+        if len(entries) <= _BLACKLIST_SNAPSHOT_CACHE_MAX_ENTRIES:
+            with _BLACKLIST_SNAPSHOT_LOCK:
+                _BLACKLIST_SNAPSHOT_CACHE["default"] = {
+                    **payload, "_mono": time.monotonic(),
+                }
+        return payload
 
 
 @router.get("/anbotong/blacklist/count", dependencies=[Depends(require_permission("ban_workflow", "view"))])
 def get_anbotong_blacklist_count(
-    request: Request,
     db: Session = Depends(get_db),
-    user: User = Depends(get_current_user),
 ) -> dict:
     """统计安博通阻断器黑名单总条数（黑名单页分页栏「总页数/总条数」展示）。
 
-    设备列表接口不返回 total：这里一次性按大页拉取全量条目后计数，结果缓存
-    60 秒（解封成功后主动失效）。条目数超过单次扫描上限时 total 返回 null，
-    前端降级为「第 X 页」展示，不影响列表本身。
+    设备列表接口不返回 total：复用模糊查询的全量快照计数（TTL 120 秒），
+    不再单独发起一次全量扫描。快照被截断时 total 返回 null，前端降级为
+    「第 X 页」展示，不影响列表本身。
     """
-    from app.devices.anbotong import list_blacklist_on_anbotong
-
-    now_mono = time.monotonic()
-    with _BLACKLIST_TOTAL_LOCK:
-        cached = _BLACKLIST_TOTAL_CACHE.get("default")
-        if cached and (now_mono - cached["_mono"]) < _BLACKLIST_TOTAL_TTL_SECONDS:
-            return {**{k: v for k, v in cached.items() if k != "_mono"}, "cached": True}
-
-    started = time.perf_counter()
-    result = list_blacklist_on_anbotong(
-        db,
-        page=1,
-        count=_BLACKLIST_TOTAL_SCAN_LIMIT,
-        source="workbench",
-        user_id=user.id,
-        source_ip=request.client.host if request.client else "",
-    )
-    if not result["success"]:
-        raise HTTPException(status_code=502, detail=result.get("error") or "安博通阻断器黑名单统计失败")
-
-    items = result.get("items") or []
-    exceeds_limit = bool(result.get("paginated", True) and result.get("page_full"))
-    payload = {
-        "device": result.get("device"),
-        "total": None if exceeds_limit else len(items),
-        "paginated": result.get("paginated", True),
-        "note": "设备条目数超过单次统计上限，暂无法统计总条数" if exceeds_limit else None,
-        "fetched_at": result.get("fetched_at"),
-        "took_ms": round((time.perf_counter() - started) * 1000),
+    snapshot = _blacklist_entries_snapshot(db)
+    truncated = bool(snapshot.get("scan_truncated"))
+    return {
+        "device": snapshot.get("device"),
+        "total": None if truncated else int(snapshot.get("scanned_entries") or 0),
+        "paginated": True,
+        "note": "设备条目数超过单次扫描上限，暂无法统计总条数" if truncated else None,
+        "fetched_at": snapshot.get("fetched_at"),
+        "cached": bool(snapshot.get("cached")),
     }
-    with _BLACKLIST_TOTAL_LOCK:
-        _BLACKLIST_TOTAL_CACHE["default"] = {**payload, "_mono": time.monotonic()}
-    return {**payload, "cached": False}
 
 
 @router.get("/anbotong/blacklist", dependencies=[Depends(require_permission("ban_workflow", "view"))])
@@ -943,6 +977,93 @@ def get_anbotong_blacklist(
         "items": result.get("items", []),
         "note": result.get("note"),
         "fetched_at": result.get("fetched_at"),
+    }
+
+
+@router.get("/anbotong/blacklist/search", dependencies=[Depends(require_permission("ban_workflow", "view"))])
+def search_anbotong_blacklist(
+    keyword: str = Query(
+        ..., min_length=1, max_length=253,
+        description="模糊查询关键词（IP 前缀 / 域名片段，按黑名单条目匹配）",
+    ),
+    limit: int = Query(200, ge=1, le=1000, description="最多返回条数"),
+    db: Session = Depends(get_db),
+) -> dict:
+    """安博通黑名单查询（黑名单页查询框）。
+
+    分两条链路：
+
+    - **完整 IPv4**：走设备「查询指定黑名单」精确接口（约 0.2 秒），直接返回
+      ``query_mode="exact"``；未命中即设备 404（未封禁），无需全量扫描。
+      IPv6 仍走全量快照，避免设备精确接口对 IPv6 支持不一致导致漏判；
+    - **片段关键词**（IP 前缀 / 域名片段等）：设备列表接口不支持过滤，全量拉取
+      设备黑名单（120 秒快照缓存 + 单飞刷新）后在本地匹配，返回
+      ``query_mode="fuzzy"``：
+      IP 片段（仅数字与点，如 ``10.0.0``）按条目 **前缀** 匹配，避免
+      ``10.`` 命中 ``205.210.31.52`` 这类中间片段造成噪音；其他关键词
+      （域名片段等）按条目 **包含** 匹配（大小写不敏感）。
+
+    命中数超过 ``limit`` 或设备条目超过单次扫描上限时 ``truncated=True``，
+    并通过 ``note`` 说明结果可能不完整。
+    """
+    needle = keyword.strip().lower()
+    if not needle:
+        raise HTTPException(status_code=400, detail="查询关键词不能为空")
+
+    # 完整 IPv4：走设备精确接口，避免为一次“是否封禁”判定触发全量扫描
+    try:
+        ipaddress.IPv4Address(needle)
+        is_exact_ip = True
+    except ValueError:
+        is_exact_ip = False
+    if is_exact_ip:
+        from app.devices.anbotong import query_blacklist_on_anbotong
+
+        result = query_blacklist_on_anbotong(db, needle, source="workbench")
+        if not result.get("success"):
+            raise HTTPException(
+                status_code=502,
+                detail=result.get("error") or "安博通阻断器查询失败",
+            )
+        entry = result.get("entry") if result.get("found") else None
+        return {
+            "device": result.get("device"),
+            "keyword": keyword.strip(),
+            "query_mode": "exact",
+            "matched": 1 if entry else 0,
+            "entries": [entry] if entry else [],
+            "truncated": False,
+            "scanned_entries": 1,
+            "scan_truncated": False,
+            "note": result.get("note"),
+            "fetched_at": beijing_now().isoformat(),
+        }
+
+    snapshot = _blacklist_entries_snapshot(db)
+    ip_fragment = all(ch.isdigit() or ch == "." for ch in needle)
+    matched = []
+    for entry in snapshot["entries"]:
+        blist = str(entry.get("blist") or "").strip().lower()
+        if not blist:
+            continue
+        if (blist.startswith(needle) if ip_fragment else needle in blist):
+            matched.append(entry)
+    notes: list[str] = []
+    if snapshot["scan_truncated"]:
+        notes.append("设备黑名单条目超过单次扫描上限，结果可能不完整")
+    if len(matched) > limit:
+        notes.append(f"命中结果超过展示上限，仅返回前 {limit} 条")
+    return {
+        "device": snapshot.get("device"),
+        "keyword": keyword.strip(),
+        "query_mode": "fuzzy",
+        "matched": len(matched),
+        "entries": matched[:limit],
+        "truncated": len(matched) > limit or snapshot["scan_truncated"],
+        "scanned_entries": snapshot["scanned_entries"],
+        "scan_truncated": snapshot["scan_truncated"],
+        "note": "；".join(notes) if notes else None,
+        "fetched_at": beijing_now().isoformat(),
     }
 
 
@@ -1049,7 +1170,7 @@ def unban_anbotong_blacklist_ip(
         legacy.status = "unbanned"
     db.commit()
     # 设备黑名单条目已变化：失效总条数缓存，下一次统计重新计算
-    _invalidate_blacklist_total()
+    _invalidate_blacklist_snapshot()
 
     write_audit(
         db, action="unban", resource_type="anbotong_blacklist", resource_id=target,
@@ -1446,6 +1567,54 @@ def match_anbotong_whitelist(
     return result
 
 
+# ======================================================================
+# 手动封禁归属地区自动识别（IP 地址库）
+# ======================================================================
+# 归属地区查询已抽到 app.core.ip_region（工单/工作流/导入等封禁来源共用），
+# 本模块的 /ip-region 端点只负责参数校验与多目标汇总。
+
+
+@router.get("/ip-region", dependencies=[Depends(require_permission("ban_workflow", "view"))])
+def query_ip_region(
+    ips: str = Query(
+        ..., min_length=1, max_length=512,
+        description="IPv4 列表（逗号分隔，最多 20 个）",
+    ),
+    db: Session = Depends(get_db),
+) -> dict:
+    """手动封禁弹窗的归属地区自动识别：按 IP 地址库点查返回国家/省/市。
+
+    仅支持 IPv4（地址库仅收录 IPv4，IPv6 / 域名 / 网段不做归属识别）；
+    ``region`` 仅在全部目标识别结果一致时返回；多目标地区不一致时为空、
+    ``mixed=True``，由前端汇总展示并按目标分别落库。
+    """
+    tokens = [t.strip() for t in ips.replace("，", ",").split(",") if t.strip()]
+    if not tokens:
+        raise HTTPException(status_code=400, detail="IP 列表不能为空")
+    # 输入去重：同一 IP 只查一次，结果顺序按输入首次出现顺序
+    uniq = list(dict.fromkeys(tokens))
+    if len(uniq) > 20:
+        raise HTTPException(status_code=400, detail="IP 数量超过上限（20 个）")
+    for t in uniq:
+        try:
+            ipaddress.IPv4Address(t)
+        except ValueError:
+            raise HTTPException(status_code=400, detail=f"'{t}' 不是合法的 IPv4 地址")
+
+    items = []
+    for ip in uniq:
+        region, label = lookup_ip_region(db, ip)
+        items.append({"ip": ip, "region": region, "library_label": label})
+    regions = [item["region"] for item in items]
+    common = regions[0] if regions and all(r and r == regions[0] for r in regions) else ""
+    return {
+        "items": items,
+        "region": common,
+        "mixed": len({r for r in regions if r}) > 1,
+        "fetched_at": beijing_now().isoformat(),
+    }
+
+
 @router.get("/asset-match", dependencies=[Depends(require_permission("ban_workflow", "view"))])
 def query_asset_match(
     ips: str = Query(..., min_length=1, max_length=512, description="要匹配资产的 IP 列表（逗号分隔，最多 20 个）"),
@@ -1797,6 +1966,9 @@ def sync_banned_ips_to_device(
         # 下发成功后才更新平台记录，避免设备失败却展示为生效中
         now = beijing_now()
         expire_time = None if r.is_permanent else now + timedelta(seconds=duration_seconds)
+        if not (r.region or "").strip():
+            # 兼容历史待同步记录：台账地区不允许为空
+            r.region = resolve_ban_region(db, r.ip)
         r.status = "active"
         r.ban_device = target_device.name
         r.expire_time = expire_time
@@ -1811,7 +1983,7 @@ def sync_banned_ips_to_device(
         legacy.ban_level = r.ban_level
         legacy.ban_duration = int(r.ban_duration or 3600)
         legacy.expired_at = expire_time or (now + timedelta(days=36500))
-        legacy.region = r.region or ""
+        legacy.region = r.region
         legacy.reason = r.reason or ""
         legacy.status = "active"
         legacy.source = "import"
@@ -1830,7 +2002,7 @@ def sync_banned_ips_to_device(
     used_devices = sorted({i.get("device_name") for i in items if i.get("device_name")})
     if success_n:
         # 设备黑名单新增条目：失效总条数缓存
-        _invalidate_blacklist_total()
+        _invalidate_blacklist_snapshot()
     write_audit(
         db, action="sync_ban", resource_type="ban_record", resource_id="",
         detail={
@@ -2516,9 +2688,24 @@ def _issue_manual_ban(
 
     now = beijing_now()
     expire_time = None if is_permanent else now + timedelta(seconds=duration_seconds)
+
+    # 归属地区自动识别：未填写时按 IP 地址库逐目标点查并落库。
+    # 多目标可能属于不同地区，因此按目标分别计算，避免共用同一条地区文本；
+    # 域名 / CIDR / 范围在地址库中没有单一归属，保持为空。
+    auto_regions: dict[str, str] = {}
+
+    def _target_region(target: str) -> str:
+        if region:
+            return region
+        if target not in auto_regions:
+            # 无法识别（IPv6 / 网段 / 域名）时兜底「未知」，保证台账地区非空
+            auto_regions[target] = resolve_ban_region(db, target)
+        return auto_regions[target]
+
     records: list = []
     for target, result in dispatched:
         record_id = ban_target.extract_record_id(result.get("response_body"))
+        record_region = _target_region(target)
         record = BanRecord(
             ip=target,
             ban_level=ban_level,
@@ -2526,7 +2713,7 @@ def _issue_manual_ban(
             is_permanent=is_permanent,
             expire_time=expire_time,
             reason=reason,
-            region=region,
+            region=record_region,
             ban_source="manual",
             ban_device=device.name,
             record_id=record_id,
@@ -2541,7 +2728,7 @@ def _issue_manual_ban(
         legacy.ban_level = ban_level
         legacy.ban_duration = ban_duration
         legacy.expired_at = expire_time or (now + timedelta(days=36500))
-        legacy.region = region
+        legacy.region = record_region
         legacy.reason = reason
         legacy.status = "active"
         legacy.source = "manual"
@@ -2550,6 +2737,8 @@ def _issue_manual_ban(
         legacy.action_response = ban_target.summarize_response(result)
         records.append(record)
     db.commit()
+    # 新条目已下发设备：失效黑名单统计 / 模糊查询快照，避免页面查询到旧数据
+    _invalidate_blacklist_snapshot()
 
     for record, (_, result) in zip(records, dispatched):
         write_audit(
@@ -2557,7 +2746,8 @@ def _issue_manual_ban(
             detail={
                 "ip": record.ip, "ban_plan": {
                     "ban_level": ban_level, "ban_duration": ban_duration,
-                    "is_permanent": is_permanent, "reason": reason, "region": region,
+                    "is_permanent": is_permanent, "reason": reason,
+                    "region": _target_region(record.ip),
                 },
                 "record_id": record.record_id, "device": device.name,
                 "status_code": result.get("status_code"),
@@ -2867,7 +3057,7 @@ def import_banned_ips_csv(
             is_permanent=data["is_permanent"],
             expire_time=None,
             reason=data["reason"],
-            region=data["region"],
+            region=data["region"] or resolve_ban_region(db, ip),
             ban_device=data["ban_device"] or None,
             ban_source="import",
             status=_PENDING_SYNC_STATUS,
