@@ -29,8 +29,23 @@ def _build_args_model(tool_name: str, parameters_schema: list[dict] | None):
     """根据 parameters_schema 动态构造 pydantic 入参模型。
 
     schema 元素结构：``{name, type, required, description}``。
+    兼容 JSON Schema 对象格式 ``{type: object, properties: {name: {...}}, required: [...]}``
+    （http 工具常用该格式定义参数）。
     """
     schema = parameters_schema or []
+    # 兼容 JSON Schema 对象格式：转成平台数组格式
+    if isinstance(schema, dict) and schema.get("type") == "object" and isinstance(schema.get("properties"), dict):
+        props = schema["properties"]
+        req = set(schema.get("required") or [])
+        schema = [
+            {
+                "name": k,
+                "type": v.get("type", "String").capitalize() if isinstance(v, dict) else "String",
+                "required": k in req,
+                "description": v.get("description", "") if isinstance(v, dict) else "",
+            }
+            for k, v in props.items()
+        ]
     fingerprint = json.dumps(schema, sort_keys=True, ensure_ascii=False)
     key = (tool_name, fingerprint)
     cached = _args_model_cache.get(key)
