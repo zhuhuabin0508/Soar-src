@@ -272,7 +272,7 @@ def test_save_document_docx_gb9704(fake_file_store):
     assert len(doc.tables) == 1
     cell_run = doc.tables[0].cell(1, 1).paragraphs[0].runs[0]
     assert cell_run.text == "张三"
-    assert cell_run.font.size.pt == 12
+    assert cell_run.font.size.pt == 16  # 三号（与 govdoc SIZE_TABLE_PT 一致）
     assert cell_run._element.rPr.rFonts.get(qn("w:eastAsia")) == "仿宋_GB2312"
 
 

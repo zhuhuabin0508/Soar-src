@@ -35,8 +35,9 @@ def test_clamp_limit():
 def test_resolve_resource_types():
     codes, error = resolve_resource_types("")
     assert error is None
-    # 青藤主机（API 同步）接入后同为资产发现可检索类型
-    assert codes == ["cloud_host", "bare_metal", "e_government_network", "elastic_ip", "qingteng_host"]
+    # 全部可检索资源类型（青藤/椒图/天擎接入后动态扩展，与 RESOURCE_TYPES 一致）
+    from app.api.v1.govcloud import RESOURCE_TYPES
+    assert codes == list(RESOURCE_TYPES.keys())
     codes, error = resolve_resource_types("cloud_host")
     assert error is None and codes == ["cloud_host"]
     codes, error = resolve_resource_types("qingteng_host")

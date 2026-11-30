@@ -450,11 +450,11 @@ def test_requery_upgrades_entry_and_stats(monkeypatch):
         "errors": [],
     })
     result = te.requery_ticket_enrichment(_FakeDB(), ticket, ["1.1.1.1"])
-    assert result == {"updated": 1, "unknown": [], "pending": False}
+    assert result == {"updated": 1, "unknown": [], "pending": False, "agent_ips": ["1.1.1.1"]}
     entry = ticket.enrichment_data["ips"][0]
     assert entry["detail"] == "full"
     assert entry["threat"]["is_malicious"] is True
-    assert entry["agent"] == {"risk_level": "low"}  # 原智能体结果保留
+    assert entry["agent"] == {"pending": True}  # 重研判时 agent 重置为 pending，由后台重跑
     assert ticket.enrichment_data["stats"]["malicious"] == 1
     assert ticket.enrichment_data["stats"]["asset_matched"] == 1
 

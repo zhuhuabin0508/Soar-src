@@ -32,9 +32,12 @@ from app.database import Base, get_db
 from app.dependencies import get_current_user
 from app.models.audit_log import AuditLog
 from app.models.notification import Notification
+from app.models.system_config import SystemConfig
 from app.models.ticket import (
-    Ticket, TicketCc, TicketFlow, TicketGroup, TicketGroupMember, TicketNodeRecord,
+    Ticket, TicketCc, TicketDeviceRun, TicketFlow, TicketGroup, TicketGroupMember,
+    TicketNodeRecord, TicketPause,
 )
+from app.models.ticket_score import TicketScore, TicketScoreRuleVersion
 from app.models.user import User
 
 # ============ 测试基础设施：内存 SQLite + 依赖覆盖 ============
@@ -50,7 +53,9 @@ Base.metadata.create_all(_engine, tables=[
     User.__table__, TicketFlow.__table__, Ticket.__table__,
     TicketNodeRecord.__table__, TicketCc.__table__,
     TicketGroup.__table__, TicketGroupMember.__table__,
-    Notification.__table__, AuditLog.__table__,
+    TicketDeviceRun.__table__, TicketPause.__table__,
+    TicketScore.__table__, TicketScoreRuleVersion.__table__,
+    Notification.__table__, AuditLog.__table__, SystemConfig.__table__,
 ])
 
 _app = FastAPI()

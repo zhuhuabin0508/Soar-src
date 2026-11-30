@@ -315,7 +315,7 @@ def test_strip_blocked_tools():
         "memory_write", "block_ip", "trigger_workflow_skill",
         "send_notification", "get_threat_intel",
     ]
-    child_tools = _strip_blocked_tools(parent_tools)
+    child_tools = _strip_blocked_tools(parent_tools, DELEGATE_BLOCKED_TOOLS)
 
     # 子代理保留了普通工具
     assert "search_knowledge_base" in child_tools
@@ -546,9 +546,14 @@ def test_executor_assembles_delegate_tool_schema():
     from app.agent.hermes import executor as executor_mod
 
     src = inspect.getsource(executor_mod)
-    assert "get_delegate_tool_schema" in src
+    # delegate_task 的 schema 现由 delegator.py 提供（get_delegate_tool_schema），
+    # executor 从 DB 加载框架级工具作为 extra_tool_defs，并标记 delegate 类型
+    from app.agent.hermes import delegator as delegator_mod
+
+    dsrc = inspect.getsource(delegator_mod)
+    assert "get_delegate_tool_schema" in dsrc
     assert "delegate_task" in src
-    assert '"delegate": "delegate"' in src or "'delegate': 'delegate'" in src or '"delegate"' in src
+    assert '"delegate" if t.name == "delegate_task" else "builtin"' in src
 
 
 def test_executor_has_handle_delegate_call():

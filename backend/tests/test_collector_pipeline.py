@@ -218,7 +218,7 @@ class TestPipelineConfig:
         cfg = get_default_config()
         assert cfg["preprocessors"] == ["json", "qingteng_syslog", "plain_message"]
         assert cfg["filter"]["enabled"] is False     # 默认禁用（等价保证）
-        assert cfg["enricher"]["enrichers"] == []    # 默认无富化
+        assert cfg["enricher"]["enrichers"] == ["asset_lib"]  # 默认资产富化
         assert cfg["translator"]["maps"] == {}       # 默认无词表
 
     def test_runner_builds_six_stages(self):
