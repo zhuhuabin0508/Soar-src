@@ -62,12 +62,21 @@ def _get_engine():
                     .all()
                 )
                 names = [t.name for t in tools]
+                # MCP 通用入口：暴露全部资产类型，使资产查询工具 search_assets 注册
+                from app.models.asset import AssetTypeTemplate
+
+                asset_types = [
+                    t.code
+                    for t in db.query(AssetTypeTemplate)
+                    .order_by(AssetTypeTemplate.code)
+                    .all()
+                ]
                 # 全量 agent：仅用于构建工具注册表，不落库、不参与业务
                 agent = SimpleNamespace(
                     id=0,
                     enabled_tools=names,
                     enabled_kbs=[],
-                    enabled_asset_types=[],
+                    enabled_asset_types=asset_types,
                     enabled_workflows=[],
                     enabled_devices=[],
                     tool_configs=None,
@@ -91,7 +100,7 @@ def _get_engine():
                     id=0,
                     enabled_tools=safe_names,
                     enabled_kbs=[],
-                    enabled_asset_types=[],
+                    enabled_asset_types=asset_types,
                     enabled_workflows=[],
                     enabled_devices=[],
                     tool_configs=None,
