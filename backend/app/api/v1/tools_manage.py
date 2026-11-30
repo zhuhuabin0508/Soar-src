@@ -235,6 +235,17 @@ def _propagate_tool_rename(db: Session, old_name: str, new_name: str) -> list[st
     return affected
 
 
+def _find_tool_refs(db: Session, name: str) -> list[str]:
+    """查找仍挂载该工具的智能体名列表（只查不改，用于删除前拦截）。"""
+    refs: list[str] = []
+    for agent in db.query(Agent).all():
+        tools = agent.enabled_tools or []
+        configs = agent.tool_configs or {}
+        if name in tools or name in configs:
+            refs.append(agent.name or f"#{agent.id}")
+    return refs
+
+
 def _remove_tool_refs(db: Session, name: str) -> list[str]:
     """删除工具后从智能体中移除名称引用，返回受影响的智能体名列表。"""
     affected: list[str] = []
@@ -661,9 +672,76 @@ def update_tool(
     return result
 
 
+class ToolGrayBody(BaseModel):
+    """灰度发布设置。"""
+    enabled: bool
+    percent: int = Field(default=100, ge=0, le=100)
+
+
+@router.put("/{tool_id:int}/gray", dependencies=[Depends(require_permission("tool", "edit"))])
+def set_tool_gray(
+    tool_id: int,
+    body: ToolGrayBody,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(get_current_user),
+) -> dict:
+    """设置工具灰度发布（治理：新版本先对部分智能体生效，观察后放量）。
+
+    开启时 baseline_version=当前最新版本快照（灰度外智能体用该快照的旧代码执行）；
+    关闭灰度=全量用当前版本。percent 为按智能体确定性分流的比例。
+    """
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if tool is None:
+        raise HTTPException(status_code=404, detail="Tool not found")
+    check_resource_ownership(current_user, db, "tool", tool_id, tool)
+    if body.enabled:
+        latest = (
+            db.query(func.max(ToolVersion.version))
+            .filter(ToolVersion.tool_id == tool_id)
+            .scalar()
+        ) or 0
+        if latest == 0:
+            raise HTTPException(
+                status_code=400,
+                detail="该工具还没有历史版本快照（baseline）。先编辑一次工具产生快照，再开启灰度",
+            )
+        tool.gray_config = {
+            "enabled": True, "percent": body.percent, "baseline_version": latest,
+        }
+    else:
+        tool.gray_config = {"enabled": False, "percent": 100, "baseline_version": None}
+    db.commit()
+    clear_tool_cache(tool.name)
+    logger.info("灰度发布设置: tool=%s gray=%s", tool.name, tool.gray_config)
+    return {"tool_id": tool_id, "gray_config": tool.gray_config}
+
+
+@router.post("/health-check-all", dependencies=[Depends(require_permission("tool", "edit"))])
+def health_check_all_tools(db: Session = Depends(get_db)) -> dict:
+    """手动触发全部工具健康检查（治理：连通性探测/自动下线/恢复）。"""
+    from app.core.tool_health import check_all_tools_health
+
+    return check_all_tools_health(db)
+
+
+@router.post("/{tool_id:int}/health-check", dependencies=[Depends(require_permission("tool", "view"))])
+def health_check_one_tool(
+    tool_id: int,
+    db: Session = Depends(get_db),
+) -> dict:
+    """手动检查单个工具健康状态。"""
+    from app.core.tool_health import check_tool_health
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if tool is None:
+        raise HTTPException(status_code=404, detail="Tool not found")
+    return check_tool_health(db, tool)
+
+
 @router.delete("/{tool_id:int}", dependencies=[Depends(require_permission("tool", "delete"))])
 def delete_tool(
     tool_id: int,
+    force: bool = False,
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
 ) -> dict:
@@ -671,6 +749,9 @@ def delete_tool(
 
     内置工具（is_preset=True）不可硬删除，防止容器重启后种子逻辑重新插入。
     用户可通过「禁用」（PUT enabled=False）来停用内置工具。
+
+    生命周期治理：删除前检查智能体关联——仍有智能体挂载该工具时拦截（400），
+    提示先移除；?force=true 才允许强制删除（自动移除引用并返回受影响列表）。
     """
     logger.info("删除工具: id=%s", tool_id)
     tool = db.query(Tool).filter(Tool.id == tool_id).first()
@@ -684,6 +765,14 @@ def delete_tool(
             detail="内置工具不可删除，请使用「禁用」功能（编辑工具将启用状态设为关）",
         )
     name = tool.name
+    # 生命周期治理：删除前检查智能体关联，有则拦截（force=true 才强制删）
+    refs = _find_tool_refs(db, name)
+    if refs and not force:
+        raise HTTPException(
+            status_code=400,
+            detail=f"该工具仍被 {len(refs)} 个智能体挂载（{', '.join(refs[:5])}），"
+            "请先在智能体中移除该工具，或使用 ?force=true 强制删除",
+        )
     # 删除前先从智能体中移除名称引用（enabled_tools / tool_configs），
     # 返回受影响智能体列表供前端提示「已从 N 个智能体移除该工具」
     affected = _remove_tool_refs(db, name)

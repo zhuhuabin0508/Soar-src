@@ -91,6 +91,11 @@ celery_app.conf.beat_schedule = {
         "task": "scan_file_receive_alerts",
         "schedule": 60.0,
     },
+    # 工具健康检查（治理层）：探测 http 工具连通性，连续失败 3 次自动下线，恢复自动上线
+    "check-tool-health": {
+        "task": "check_tool_health",
+        "schedule": crontab(minute="*/15"),
+    },
     # 文件接收：每 10 分钟清理过期会话、孤儿临时目录、无引用对象与旧访问日志
     "cleanup-file-receive": {
         "task": "cleanup_file_receive",

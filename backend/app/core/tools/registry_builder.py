@@ -126,6 +126,56 @@ class ToolRegistryBuilder:
 
         return _safe_coroutine
 
+    def _maybe_gray_snapshot(self, tool) -> object:
+        """灰度分流（治理层）：智能体不在灰度范围时返回 baseline 快照构成的临时工具。
+
+        规则：gray_config.enabled 且有 baseline_version 时，按 agent_id 确定性分流
+        （乘法散列取模，同一智能体每次结果一致）；灰度内的智能体用当前（新）代码，
+        灰度外用 baseline_version 快照的旧代码。系统级装配（agent=None）始终用新版本。
+        """
+        gray = getattr(tool, "gray_config", None) or {}
+        if not gray.get("enabled"):
+            return tool
+        baseline_v = gray.get("baseline_version")
+        if not baseline_v:
+            return tool
+        agent_id = getattr(self.agent, "id", None)
+        if agent_id is None:
+            return tool
+        try:
+            percent = int(gray.get("percent") or 0)
+        except (TypeError, ValueError):
+            percent = 0
+        if percent >= 100:
+            return tool
+        bucket = (int(agent_id) * 2654435761) % 100  # Knuth 乘法散列，稳定分流
+        if bucket < percent:
+            return tool
+        from app.models.tool import Tool
+        from app.models.tool_version import ToolVersion
+
+        snap_row = (
+            self.db.query(ToolVersion)
+            .filter(ToolVersion.tool_id == tool.id, ToolVersion.version == baseline_v)
+            .first()
+        )
+        if snap_row is None:
+            logger.warning("灰度快照缺失: tool=%s version=%s，退回新版本", tool.name, baseline_v)
+            return tool
+        snap = snap_row.snapshot or {}
+        return Tool(
+            id=tool.id, name=tool.name,
+            description=snap.get("description"),
+            parameters_schema=snap.get("parameters_schema"),
+            code=snap.get("code"),
+            enabled=True,
+            tool_type=snap.get("tool_type") or tool.tool_type,
+            category=snap.get("category"), tags=snap.get("tags"),
+            http_config=snap.get("http_config"),
+            is_preset=tool.is_preset, tool_source=tool.tool_source,
+            status="active", mcp_exposed=tool.mcp_exposed,
+        )
+
     def _register_db_tools(self, registry: dict[str, ToolDescriptor]) -> None:
         from app.models.tool import Tool
 
@@ -144,6 +194,7 @@ class ToolRegistryBuilder:
                 continue
             if (tool.tool_type or "code").lower() == "framework":
                 continue
+            tool = self._maybe_gray_snapshot(tool)  # 灰度分流：灰度外智能体用 baseline 快照
             if name == "search_assets":
                 continue
             try:

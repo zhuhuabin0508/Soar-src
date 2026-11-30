@@ -62,6 +62,18 @@ class Tool(Base):
     # 是否通过 MCP 对外暴露：默认 True（自定义工具默认对外），
     # framework 工具恒为 False（内部机制，不暴露）。供 MCP 工具页开关。
     mcp_exposed = Column(Boolean, nullable=False, default=True, server_default="true")
+    # ===== 健康检查（治理层：连通性探测/自动下线/恢复）=====
+    # healthy | unhealthy | auto_disabled（连续失败被自动下线）| unknown
+    health_status = Column(String(16), nullable=False, default="unknown", server_default="unknown")
+    last_check_at = Column(DateTime, nullable=True)
+    consecutive_failures = Column(Integer, nullable=False, default=0, server_default="0")
+    # 是否被健康检查自动下线（区别于人工禁用；恢复后自动上线）
+    auto_disabled = Column(Boolean, nullable=False, default=False, server_default="false")
+    # ===== 灰度发布（治理层：新版本先对部分智能体生效）=====
+    # {enabled: bool, percent: int(0-100), baseline_version: int|null}
+    # enabled=true 时：按 agent_id 确定性分流，前 percent% 的智能体用当前（新）代码，
+    # 其余智能体用 baseline_version 快照的旧代码执行；关闭灰度=全量用当前版本。
+    gray_config = Column(JSON, nullable=True)
 
     def __repr__(self) -> str:
         return f"<Tool id={self.id} name={self.name!r} type={self.tool_type!r} enabled={self.enabled} status={self.status!r}>"
