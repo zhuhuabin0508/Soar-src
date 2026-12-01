@@ -24,8 +24,14 @@ from app.models.unified_asset_sync import UnifiedAssetReconcileRun
 
 logger = logging.getLogger(__name__)
 
+
+class ReconcileError(RuntimeError):
+    """归集失败（供 API / Celery 感知）。"""
+
+
 _FLUSH_SIZE = 500
 _HOST_GROUP = frozenset({"host", "terminal"})
+_AGENT_SOURCES = frozenset({"qingteng_host", "tianqing_endpoint", "jiaotu_host"})
 
 _STR_FIELDS = (
     "name",
@@ -96,6 +102,46 @@ def _fill_empty(asset: UnifiedAsset, rec: SourceRecord) -> None:
     _merge_attrs(asset, rec)
 
 
+def _refresh_dynamic(asset: UnifiedAsset, rec: SourceRecord) -> None:
+    """Agent 类来源覆盖在线状态、最后在线时间与 Agent 版本（未知不覆盖已知在线/离线）。"""
+    if rec.source_type not in _AGENT_SOURCES:
+        return
+    cur_status = (asset.status or "unknown").lower()
+    new_status = (rec.status or "unknown").lower()
+    if new_status in ("online", "offline"):
+        if cur_status not in ("online", "offline"):
+            asset.status = new_status
+        elif new_status != cur_status and rec.last_online_time:
+            cur_lo = asset.last_online_time or ""
+            if not cur_lo or rec.last_online_time >= cur_lo:
+                asset.status = new_status
+        elif new_status != cur_status and not asset.last_online_time:
+            asset.status = new_status
+    if rec.last_online_time:
+        cur_lo = asset.last_online_time or ""
+        if not cur_lo or rec.last_online_time >= cur_lo:
+            asset.last_online_time = rec.last_online_time
+    if (rec.agent_version or "").strip():
+        asset.agent_version = rec.agent_version.strip()
+
+
+def _build_ambiguous_ips(
+    db: Session,
+    *,
+    source_types: list[str] | None,
+    device_ids: list[int] | None,
+) -> set[tuple[str, str]]:
+    """同一来源类型下被多条记录共用的 IP，不得作为 IP 匹配键。"""
+    counts: dict[tuple[str, str], int] = {}
+    for rec in iter_source_records(db, source_types=source_types, device_ids=device_ids):
+        for ip in set(rec.ips):
+            if not ip:
+                continue
+            key = (rec.source_type, ip)
+            counts[key] = counts.get(key, 0) + 1
+    return {key for key, n in counts.items() if n > 1}
+
+
 def _snapshot(rec: SourceRecord) -> dict:
     return {
         "primary_ip": _pick_primary_ip(rec.ips),
@@ -162,11 +208,17 @@ class _MatchIndex:
             return []
         return [self.assets[i] for i in self.mac.get(mac, []) if i in self.assets]
 
-    def candidates_ip(self, rec: SourceRecord) -> list[UnifiedAsset]:
+    def candidates_ip(
+        self,
+        rec: SourceRecord,
+        ambiguous_ips: set[tuple[str, str]],
+    ) -> list[UnifiedAsset]:
         group = _match_group(rec.asset_kind)
         out: list[UnifiedAsset] = []
         seen: set[int] = set()
         for ip in rec.ips:
+            if (rec.source_type, ip) in ambiguous_ips:
+                continue
             for aid in self.ip.get(f"{group}:{ip}", []):
                 if aid in seen:
                     continue
@@ -208,6 +260,7 @@ def reconcile_unified_assets(
     trigger: str = "manual",
     dry_run: bool = False,
     deactivate_missing_links: bool = False,
+    raise_on_error: bool = False,
 ) -> dict[str, Any]:
     """归集入口。``deactivate_missing_links`` 仅在全量主机清单对齐成功后开启。"""
     if not dry_run and _running_reconcile_blocks(db):
@@ -226,6 +279,8 @@ def reconcile_unified_assets(
         "conflicts": 0,
         "links": 0,
         "skipped": 0,
+        "ip_ambiguous_skipped": 0,
+        "name_ambiguous_skipped": 0,
         "duration_ms": 0,
         "dry_run": dry_run,
     }
@@ -240,16 +295,40 @@ def reconcile_unified_assets(
         index = _MatchIndex(assets)
         link_rows = db.query(UnifiedAssetLink).all()
         link_map = {(l.source_type, l.source_id): l for l in link_rows}
+        ambiguous_ips = _build_ambiguous_ips(
+            db,
+            source_types=source_types,
+            device_ids=device_ids,
+        )
 
-        new_assets: list[UnifiedAsset] = []
+        pending_new: list[UnifiedAsset] = []
         link_upserts: list[dict] = []
         link_updates: list[UnifiedAssetLink] = []
         seen_scopes: dict[tuple[str, int], set[str]] = {}
         affected_asset_ids: set[int] = set()
         now = beijing_now()
+        dry_run_temp_id = 0
 
         def _scope_key(rec: SourceRecord) -> tuple[str, int]:
             return (rec.source_type, int(rec.device_id or 0))
+
+        def _flush_pending_new(*, force: bool = False) -> None:
+            if dry_run or not pending_new:
+                return
+            if not force and len(pending_new) < _FLUSH_SIZE:
+                return
+            db.add_all(pending_new)
+            db.flush()
+            for a in pending_new:
+                index.register(a)
+            pending_new.clear()
+
+        def _ensure_asset_persisted(asset: UnifiedAsset) -> None:
+            if dry_run or asset.id is not None:
+                return
+            if asset not in pending_new:
+                pending_new.append(asset)
+            _flush_pending_new(force=True)
 
         for rec in iter_source_records(db, source_types=source_types, device_ids=device_ids):
             if not record_is_processable(rec):
@@ -279,20 +358,33 @@ def reconcile_unified_assets(
                 stats["matched"] += 1
             else:
                 for method, getter in (
-                    ("mac", index.candidates_mac),
-                    ("ip", index.candidates_ip),
-                    ("name", index.candidates_name),
+                    ("mac", lambda r: index.candidates_mac(r)),
+                    ("ip", lambda r: index.candidates_ip(r, ambiguous_ips)),
+                    ("name", lambda r: index.candidates_name(r)),
                 ):
                     cands = getter(rec)
                     cands = [c for c in cands if _match_group(c.asset_kind or "") == _match_group(rec.asset_kind)]
                     if not cands:
+                        if method == "ip" and any((rec.source_type, ip) in ambiguous_ips for ip in rec.ips):
+                            stats["ip_ambiguous_skipped"] += 1
                         continue
-                    asset, conflict = _choose_asset(cands)
+                    if method in ("ip", "name") and len(cands) != 1:
+                        if method == "ip":
+                            stats["ip_ambiguous_skipped"] += 1
+                        else:
+                            stats["name_ambiguous_skipped"] += 1
+                        stats["conflicts"] += 1
+                        continue
+                    if method == "mac" and len(cands) > 1:
+                        asset, conflict = _choose_asset(cands)
+                        if conflict:
+                            stats["conflicts"] += 1
+                            match_note = f"多候选命中，取 asset_id={asset.id}"
+                    else:
+                        asset = cands[0]
+                        conflict = False
                     match_method = method
                     stats["matched"] += 1
-                    if conflict:
-                        stats["conflicts"] += 1
-                        match_note = f"多候选命中，取 asset_id={asset.id}"
                     break
 
             created = False
@@ -323,24 +415,28 @@ def reconcile_unified_assets(
                     last_seen_at=now,
                 )
                 _merge_attrs(asset, rec)
-                new_assets.append(asset)
+                if dry_run:
+                    dry_run_temp_id -= 1
+                    asset.id = dry_run_temp_id
+                    index.register(asset)
+                else:
+                    pending_new.append(asset)
             else:
-                if rec.asset_kind == "terminal" and (asset.asset_kind or "") == "host":
-                    pass
-                elif rec.asset_kind == "host" and (asset.asset_kind or "") == "terminal":
-                    asset.asset_kind = "host"
-                _fill_empty(asset, rec)
-                asset.last_seen_at = now
-                if match_note:
-                    pass
+                if not dry_run:
+                    if rec.asset_kind == "terminal" and (asset.asset_kind or "") == "host":
+                        pass
+                    elif rec.asset_kind == "host" and (asset.asset_kind or "") == "terminal":
+                        asset.asset_kind = "host"
+                    _fill_empty(asset, rec)
+                    _refresh_dynamic(asset, rec)
+                    asset.last_seen_at = now
 
             if dry_run:
                 continue
 
+            _ensure_asset_persisted(asset)
             if asset.id is None:
-                db.add(asset)
-                db.flush()
-                index.register(asset)
+                continue
 
             affected_asset_ids.add(int(asset.id))
 
@@ -374,11 +470,7 @@ def reconcile_unified_assets(
                 link_upserts.clear()
 
         if not dry_run:
-            if new_assets:
-                db.add_all(new_assets)
-                db.flush()
-                for a in new_assets:
-                    index.register(a)
+            _flush_pending_new(force=True)
             if link_upserts:
                 _flush_links(db, link_upserts)
 
@@ -438,8 +530,16 @@ def reconcile_unified_assets(
                 logger.warning("归集审计写入失败: %s", exc)
         else:
             stats["duration_ms"] = int((time.perf_counter() - started) * 1000)
+            db.rollback()
 
-        return {"status": run.status if run else "dry_run", "stats": stats, "run_id": run.id if run else None}
+        out = {
+            "status": run.status if run else "dry_run",
+            "stats": stats,
+            "run_id": run.id if run else None,
+        }
+        if out["status"] == "failed" and raise_on_error:
+            raise ReconcileError(str(out.get("error", "failed")))
+        return out
     except Exception as exc:  # noqa: BLE001
         db.rollback()
         logger.exception("归集失败: %s", exc)
@@ -453,7 +553,10 @@ def reconcile_unified_assets(
                 db.commit()
             except Exception:  # noqa: BLE001
                 db.rollback()
-        return {"status": "failed", "error": str(exc), "stats": stats}
+        payload = {"status": "failed", "error": str(exc), "stats": stats, "run_id": run.id if run else None}
+        if raise_on_error:
+            raise ReconcileError(str(exc)) from exc
+        return payload
 
 
 def _flush_links(db: Session, rows: list[dict]) -> None:
