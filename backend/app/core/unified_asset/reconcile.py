@@ -32,6 +32,22 @@ class ReconcileError(RuntimeError):
 _FLUSH_SIZE = 500
 _HOST_GROUP = frozenset({"host", "terminal"})
 _AGENT_SOURCES = frozenset({"qingteng_host", "tianqing_endpoint", "jiaotu_host"})
+_MATCH_CONFIDENCE = {
+    "link": "high",
+    "mac": "high",
+    "ip": "medium",
+    "name": "low",
+    "create": "high",
+}
+
+
+def _match_confidence(method: str, conflict: bool) -> str:
+    base = _MATCH_CONFIDENCE.get(method, "medium")
+    if conflict and base == "high":
+        return "medium"
+    if conflict and base == "medium":
+        return "low"
+    return base
 
 _STR_FIELDS = (
     "name",
@@ -448,7 +464,7 @@ def reconcile_unified_assets(
                 "device_name": rec.device_name,
                 "source_key": rec.source_key,
                 "match_method": match_method,
-                "match_confidence": "high" if not conflict else "medium",
+                "match_confidence": _match_confidence(match_method, conflict),
                 "match_note": match_note,
                 "is_active": True,
                 "last_seen_at": now,

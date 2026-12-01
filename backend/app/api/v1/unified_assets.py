@@ -28,7 +28,7 @@ def unified_assets_list(
     status: str = Query(""),
     department: str = Query(""),
     source_type: str = Query("", description="按来源类型过滤"),
-    keyword: str = Query(""),
+    keyword: str = Query("", max_length=128),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -69,3 +69,51 @@ def unified_assets_reconcile_runs(
 ) -> dict:
     """与 ``/unified-asset-sync`` 共用读层，便于前端只调 ``/unified-assets`` 前缀。"""
     return list_reconcile_runs(db, limit=limit)
+
+
+def _not_implemented(feature: str) -> None:
+    raise HTTPException(status_code=501, detail=f"{feature} 依赖 M3/M4，尚未实现")
+
+
+@router.get(
+    "/assets/{asset_id}/coverage",
+    dependencies=[Depends(require_permission("asset_discovery", "view"))],
+)
+def unified_assets_coverage(asset_id: int) -> None:
+    _ = asset_id
+    _not_implemented("覆盖度查询")
+
+
+@router.get(
+    "/assets/{asset_id}/facts",
+    dependencies=[Depends(require_permission("asset_discovery", "view"))],
+)
+def unified_assets_facts(asset_id: int) -> None:
+    _ = asset_id
+    _not_implemented("事实层")
+
+
+@router.get(
+    "/assets/{asset_id}/realtime",
+    dependencies=[Depends(require_permission("asset_discovery", "view"))],
+)
+def unified_assets_realtime(asset_id: int) -> None:
+    _ = asset_id
+    _not_implemented("实时查询")
+
+
+@router.get(
+    "/assets/{asset_id}/observations",
+    dependencies=[Depends(require_permission("asset_discovery", "view"))],
+)
+def unified_assets_observations(asset_id: int) -> None:
+    _ = asset_id
+    _not_implemented("观测历史")
+
+
+@router.get(
+    "/facts/search",
+    dependencies=[Depends(require_permission("asset_discovery", "view"))],
+)
+def unified_assets_facts_search() -> None:
+    _not_implemented("跨资产事实检索")

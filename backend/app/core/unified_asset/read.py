@@ -4,12 +4,47 @@ from __future__ import annotations
 from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
+from app.core.timezone import to_beijing_iso
 from app.core.unified_asset.constants import UNIFIED_ASSET_KIND_LABELS
 from app.models.unified_asset import UnifiedAsset, UnifiedAssetLink
 from app.models.unified_asset_sync import UnifiedAssetReconcileRun, UnifiedAssetSyncPolicy
 
+_LIST_ASSET_KEYS = (
+    "id",
+    "asset_kind",
+    "asset_kind_label",
+    "name",
+    "primary_ip",
+    "os_type",
+    "status",
+    "department",
+    "business_group",
+    "source_count",
+    "last_seen_at",
+)
 
-def links_for_assets(db: Session, asset_ids: list[int]) -> dict[int, list[dict]]:
+
+def _link_summary(link: UnifiedAssetLink) -> dict:
+    return {
+        "id": link.id,
+        "source_type": link.source_type or "",
+        "source_id": link.source_id or "",
+        "device_id": int(link.device_id or 0),
+        "device_name": link.device_name or "",
+        "source_key": link.source_key or "",
+        "match_method": link.match_method or "",
+        "match_confidence": link.match_confidence or "",
+        "is_active": bool(link.is_active),
+        "last_seen_at": to_beijing_iso(link.last_seen_at),
+    }
+
+
+def _asset_list_item(row: UnifiedAsset) -> dict:
+    full = row.to_dict()
+    return {k: full[k] for k in _LIST_ASSET_KEYS if k in full}
+
+
+def links_for_assets(db: Session, asset_ids: list[int], *, slim: bool = False) -> dict[int, list[dict]]:
     if not asset_ids:
         return {}
     rows = (
@@ -23,7 +58,8 @@ def links_for_assets(db: Session, asset_ids: list[int]) -> dict[int, list[dict]]
     )
     out: dict[int, list[dict]] = {}
     for link in rows:
-        out.setdefault(link.asset_id, []).append(link.to_dict())
+        item = _link_summary(link) if slim else link.to_dict()
+        out.setdefault(link.asset_id, []).append(item)
     return out
 
 
@@ -91,7 +127,7 @@ def list_unified_assets(
         q = q.filter(UnifiedAsset.status == status.strip())
     if department:
         q = q.filter(UnifiedAsset.department == department.strip())
-    kw = keyword.strip()
+    kw = (keyword or "").strip()[:128]
     if kw:
         like = f"%{kw}%"
         q = q.filter(
@@ -120,10 +156,10 @@ def list_unified_assets(
         .all()
     )
     asset_ids = [r.id for r in rows]
-    link_map = links_for_assets(db, asset_ids)
+    link_map = links_for_assets(db, asset_ids, slim=True)
     items = []
     for row in rows:
-        data = row.to_dict()
+        data = _asset_list_item(row)
         data["sources"] = link_map.get(row.id, [])
         items.append(data)
     return {
