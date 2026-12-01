@@ -126,6 +126,22 @@ def sync_jiaotu_assets(
         "椒图资产同步任务完成 results=%s",
         [(r.get("device_id"), r.get("asset_status") or r.get("status")) for r in results],
     )
+    ok_ids = [
+        int(r["device_id"])
+        for r in results
+        if r.get("device_id") is not None
+        and str(r.get("asset_status") or "").lower() == "success"
+    ]
+    if ok_ids:
+        from app.core.unified_asset.constants import SOURCE_TYPE_JIAOTU_HOST
+        from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+        dispatch_reconcile_after_sync(
+            source_types=[SOURCE_TYPE_JIAOTU_HOST],
+            device_ids=ok_ids,
+            full_snapshot=mode == "full",
+            trigger="after_sync",
+        )
     return {"results": results}
 
 
@@ -269,6 +285,16 @@ def sync_jiaotu_detail_chunk(
             "椒图详情分批同步完成 device=%s(%d) status=%s rows=%s",
             device.name, device.id, final.get("asset_status"), final.get("asset_rows"),
         )
+        if str(final.get("asset_status") or "").lower() == "success":
+            from app.core.unified_asset.constants import SOURCE_TYPE_JIAOTU_HOST
+            from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+            dispatch_reconcile_after_sync(
+                source_types=[SOURCE_TYPE_JIAOTU_HOST],
+                device_ids=[device_id],
+                full_snapshot=mode == "full",
+                trigger="after_sync",
+            )
         return final
     except Exception as exc:  # noqa: BLE001
         db.rollback()

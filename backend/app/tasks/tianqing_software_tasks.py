@@ -3,6 +3,8 @@
 由 API 派发，API 先按设备创建 pending 批次，再调用本任务；
 任务按设备逐个执行，单设备失败不影响其它设备。
 终端软件逐台拉取耗时较长（万级终端），任务时限放宽到 6 小时。
+
+统一资产：终端软件属 M3 事实层，本任务完成后不派发 ``reconcile_unified_assets``。
 """
 from __future__ import annotations
 
