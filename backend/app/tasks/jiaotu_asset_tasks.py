@@ -9,7 +9,13 @@ from __future__ import annotations
 import logging
 
 from app.core.celery_app import celery_app
-from app.core.jiaotu_asset_sync import sync_device_assets
+from app.core.jiaotu_asset_sync import (
+    DETAIL_CHUNK_SIZE,
+    finalize_device_asset_batch,
+    sync_device_assets,
+    sync_device_detail_chunk,
+    sync_device_host_list,
+)
 from app.database import SessionLocal
 from app.models.device import Device
 from app.models.govcloud_asset import GovCloudImportBatch
@@ -121,3 +127,154 @@ def sync_jiaotu_assets(
         [(r.get("device_id"), r.get("asset_status") or r.get("status")) for r in results],
     )
     return {"results": results}
+
+
+@celery_app.task(name="sync_jiaotu_assets_chunked", soft_time_limit=1800, time_limit=2100)
+def sync_jiaotu_assets_chunked(
+    device_ids: list[int],
+    user_id: int = 0,
+    mode: str = "full",
+    chunk_size: int = 0,
+) -> dict:
+    """分批同步入口：先同步主机清单，再派发第一批详情任务。
+
+    后续详情批次由 ``sync_jiaotu_detail_chunk`` 自动续跑，批次 ID 保持不变。
+    """
+    size = int(chunk_size or DETAIL_CHUNK_SIZE)
+    size = max(1, min(size, 1000))
+    results: list[dict] = []
+    db = SessionLocal()
+    try:
+        devices = (
+            db.query(Device)
+            .filter(
+                Device.id.in_(device_ids or []),
+                Device.auth_type == "jiaotu",
+                Device.enabled.is_(True),
+            )
+            .order_by(Device.id)
+            .all()
+        )
+        if not devices:
+            logger.warning("椒图分批同步未找到可用设备: %s", device_ids)
+            return {"results": []}
+
+        for device in devices:
+            host_batch = _pending_batch(db, device.id, "jiaotu_host")
+            asset_batch = _pending_batch(db, device.id, "jiaotu_asset")
+            if host_batch is None or asset_batch is None:
+                results.append({
+                    "device_id": device.id,
+                    "device_name": device.name,
+                    "status": "skipped",
+                    "error": "没有待执行的同步批次",
+                })
+                continue
+            try:
+                host_result = sync_device_host_list(
+                    db, device, host_batch.id, mode=mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.warning(
+                    "椒图主机清单同步失败 device=%s(%d) err=%s",
+                    device.name, device.id, exc,
+                )
+                db.rollback()
+                _mark_batch_failed(db, host_batch.id, str(exc))
+                _mark_batch_failed(db, asset_batch.id, str(exc))
+                results.append({
+                    "device_id": device.id,
+                    "device_name": device.name,
+                    "status": "failed",
+                    "error": str(exc),
+                })
+                continue
+
+            sync_jiaotu_detail_chunk.apply_async(
+                args=(
+                    device.id, host_batch.id, asset_batch.id,
+                    0, size, user_id, mode,
+                ),
+                countdown=1,
+            )
+            results.append({
+                "device_id": device.id,
+                "device_name": device.name,
+                "status": "dispatched",
+                "host_batch_id": host_batch.id,
+                "asset_batch_id": asset_batch.id,
+                "total_hosts": host_result.get("api_total", 0),
+                "chunk_size": size,
+            })
+    finally:
+        db.close()
+
+    logger.info("椒图分批同步入口完成 results=%s", results)
+    return {"results": results}
+
+
+@celery_app.task(name="sync_jiaotu_detail_chunk", soft_time_limit=1800, time_limit=2100)
+def sync_jiaotu_detail_chunk(
+    device_id: int,
+    host_batch_id: int,
+    asset_batch_id: int,
+    offset: int,
+    chunk_size: int,
+    user_id: int = 0,
+    mode: str = "full",
+) -> dict:
+    """处理一批主机详情；未完成时自动派发下一批，全部完成后收尾。"""
+    size = int(chunk_size or DETAIL_CHUNK_SIZE)
+    db = SessionLocal()
+    try:
+        device = (
+            db.query(Device)
+            .filter(Device.id == device_id, Device.auth_type == "jiaotu")
+            .first()
+        )
+        if device is None:
+            _mark_batch_failed(db, asset_batch_id, "设备不存在或不是椒图设备")
+            return {"status": "failed", "error": "device not found"}
+
+        result = sync_device_detail_chunk(
+            db, device, host_batch_id, asset_batch_id,
+            offset=offset, chunk_size=size, mode=mode,
+        )
+        if not result.get("done"):
+            sync_jiaotu_detail_chunk.apply_async(
+                args=(
+                    device_id, host_batch_id, asset_batch_id,
+                    result["next_offset"], size, user_id, mode,
+                ),
+                countdown=3,
+            )
+            logger.info(
+                "椒图详情分批进度 device=%s(%d) %s/%s",
+                device.name, device.id,
+                result.get("next_offset"), result.get("total_hosts"),
+            )
+            return {
+                "status": "chunk_done",
+                "device_id": device.id,
+                "offset": offset,
+                "next_offset": result.get("next_offset"),
+                "total_hosts": result.get("total_hosts"),
+            }
+
+        final = finalize_device_asset_batch(
+            db, device, host_batch_id, asset_batch_id,
+            mode=mode, user_id=user_id,
+        )
+        logger.info(
+            "椒图详情分批同步完成 device=%s(%d) status=%s rows=%s",
+            device.name, device.id, final.get("asset_status"), final.get("asset_rows"),
+        )
+        return final
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        _mark_batch_failed(
+            db, asset_batch_id, f"详情分批同步失败(offset={offset}): {exc}",
+        )
+        raise
+    finally:
+        db.close()

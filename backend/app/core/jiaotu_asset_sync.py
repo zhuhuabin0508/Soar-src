@@ -2,7 +2,8 @@
 
 凭据复用设备管理（devices 表 auth_type=jiaotu）：
 - ``api_url``：云锁管理中心地址，如 ``https://10.132.0.1:443``（可带 /api，自动去除）；
-- ``api_key``：云锁「产品联动」授权码（加密存储），请求时放入 body.token。
+- ``api_key``：原始 NGSOC Token（加密存储）；每次请求实时生成
+  ``sha256(token&毫秒时间戳) + 毫秒时间戳`` 后放入 body.token。
 
 同步口径与青藤/天擎一致：
 - 批次 ``GovCloudImportBatch``：``jiaotu_host:<设备ID>`` 与 ``jiaotu_asset:<设备ID>``；
@@ -64,6 +65,8 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 
 FETCH_CONCURRENCY = _env_int("JIAOTU_FETCH_CONCURRENCY", 8, 1, 32)
 FETCH_BATCH = FETCH_CONCURRENCY * 4
+# 分批详情同步：每批主机数（每批独立 Celery 任务，避免单任务 3 小时上限）
+DETAIL_CHUNK_SIZE = _env_int("JIAOTU_DETAIL_CHUNK_SIZE", 200, 20, 1000)
 # 进度落库间隔（秒）
 PROGRESS_COMMIT_SECONDS = 5.0
 # 失败主机明细最多保留条数
@@ -182,11 +185,43 @@ def _decrypt_secret_cached(ciphertext: str) -> str:
     return decrypt_device_secret(ciphertext)
 
 
-def _token(device: Device) -> str:
-    token = _decrypt_secret_cached(device.api_key or "").strip()
+# 成品 Token：64 位 sha256 + 13 位毫秒时间戳
+_PROCESSED_TOKEN_RE = re.compile(r"^[0-9a-fA-F]{64}(\d{13})$")
+# 用户直接粘贴成品 Token 时允许的新鲜度窗口（秒）
+TOKEN_MAX_AGE_SECONDS = _env_int("JIAOTU_TOKEN_MAX_AGE_SECONDS", 300, 30, 86400)
+
+
+def _build_signed_token(raw_token: str, *, now_ms: int | None = None) -> str:
+    """把原始 NGSOC Token 转成椒图接口要求的带时间戳签名 Token。
+
+    规则：``sha256(f"{raw}&{timestamp_ms}") + timestamp_ms``。
+    若传入的已经是 64 位 sha256 + 13 位毫秒时间戳的成品 Token：
+    - 未过期（默认 5 分钟内）直接复用；
+    - 已过期抛 ValueError，提示改填原始 Token。
+    """
+    token = (raw_token or "").strip()
     if not token:
-        raise ValueError("设备未配置椒图云锁授权码（产品联动 Token）")
-    return token
+        raise ValueError("设备未配置椒图云锁 NGSOC Token")
+    now = int(now_ms if now_ms is not None else time.time() * 1000)
+    matched = _PROCESSED_TOKEN_RE.match(token)
+    if matched:
+        issued_at = int(matched.group(1))
+        if now - issued_at > TOKEN_MAX_AGE_SECONDS * 1000:
+            raise ValueError(
+                "椒图 Token 已过期（成品 Token 时间戳 "
+                f"{issued_at}），请在设备管理中改填原始 NGSOC Token，"
+                "由系统自动生成时间戳签名"
+            )
+        return token
+    digest = hashlib.sha256(f"{token}&{now}".encode("utf-8")).hexdigest()
+    return f"{digest}{now}"
+
+
+def _token(device: Device) -> str:
+    raw = _decrypt_secret_cached(device.api_key or "").strip()
+    if not raw:
+        raise ValueError("设备未配置椒图云锁 NGSOC Token")
+    return _build_signed_token(raw)
 
 
 def _http_client(timeout: float, verify: bool) -> httpx.Client:
@@ -985,13 +1020,457 @@ def sync_device_assets(
     }
 
 
+def sync_device_host_list(
+    db: Session,
+    device: Device,
+    host_batch_id: int,
+    *,
+    mode: str = "full",
+    limit: int = 0,
+) -> dict[str, Any]:
+    """只同步主机清单阶段（分批详情同步时先执行一次）。"""
+    import_mode = mode if mode in ("full", "incremental") else "full"
+    if limit < 0:
+        limit = 0
+    host_batch = _get_batch(db, host_batch_id, f"jiaotu_host:{device.id}")
+
+    base_url = _normalize_base_url(device)
+    validate_outbound_url(base_url, field="椒图 api_url")
+    timeout = float(device.timeout or 30)
+    verify = bool(device.verify_tls)
+    started = time.perf_counter()
+    limited = bool(limit)
+
+    host_batch.status = "running"
+    host_batch.phase = "拉取主机清单"
+    host_batch.percent = 1
+    host_batch.stats = {}
+    db.commit()
+
+    stats: dict[str, Any] = {"hosts_skipped": 0}
+    host_rows, api_total = fetch_hosts(
+        device, timeout=timeout, verify=verify, limit=limit,
+    )
+    if not host_rows:
+        raise RuntimeError("椒图未返回任何主机，已保留旧数据")
+    now = beijing_now()
+    host_values: dict[str, dict] = {}
+    for row in host_rows:
+        values = _host_values(device, row, host_batch.id, now)
+        if values is None:
+            stats["hosts_skipped"] += 1
+            continue
+        host_values[values["source_id"]] = values
+    unique_hosts = len(host_values)
+    _flush_hosts(db, list(host_values.values()), stats)
+
+    deleted_hosts = 0
+    if import_mode == "full" and not limited:
+        deleted_hosts = (
+            db.query(JiaotuHostAsset)
+            .filter(
+                JiaotuHostAsset.jiaotu_device_id == device.id,
+                JiaotuHostAsset.batch_id != host_batch.id,
+            )
+            .delete(synchronize_session=False)
+        )
+    live_hosts = int(
+        db.query(func.count(JiaotuHostAsset.id))
+        .filter(JiaotuHostAsset.jiaotu_device_id == device.id)
+        .scalar() or 0
+    )
+    host_consistent = (
+        not limited
+        and import_mode == "full"
+        and live_hosts == unique_hosts
+        and stats["hosts_skipped"] == 0
+    )
+    host_batch.excel_rows = len(host_rows)
+    host_batch.unique_source_ids = unique_hosts
+    host_batch.inserted = stats.get("hosts_inserted", 0)
+    host_batch.updated = stats.get("hosts_updated", 0)
+    host_batch.deleted = deleted_hosts
+    host_batch.skipped = stats["hosts_skipped"]
+    host_batch.live_count = live_hosts
+    host_batch.consistent = int(host_consistent)
+    host_batch.status = "partial" if limited else "success"
+    host_batch.phase = "部分完成" if limited else "完成"
+    host_batch.percent = 100
+    host_batch.duration_ms = int((time.perf_counter() - started) * 1000)
+    host_notes = [
+        f"来源设备：{device.name}",
+        f"接口报告主机总数：{api_total}",
+        "增量同步：仅新增/更新" if import_mode == "incremental" else "全量同步",
+    ]
+    if limited:
+        host_notes.append(f"仅同步前 {limit} 台主机，未做全量删除")
+    if stats["hosts_skipped"]:
+        host_notes.append(f"缺少主机 UUID 跳过 {stats['hosts_skipped']} 条")
+    host_batch.note = "；".join(host_notes)
+    host_batch.stats = {"hosts_total": api_total, "hosts_fetched": len(host_rows)}
+    db.commit()
+    return {
+        "api_total": api_total,
+        "host_rows": len(host_rows),
+        "unique_hosts": unique_hosts,
+        "live_hosts": live_hosts,
+        "deleted_hosts": deleted_hosts,
+        "duration_ms": host_batch.duration_ms,
+    }
+
+
+def _detail_stats_defaults() -> dict[str, Any]:
+    return {
+        "hosts_total": 0,
+        "hosts_fetched": 0,
+        "hosts_failed": 0,
+        "hosts_skipped": 0,
+        "failed_hosts": [],
+        "failed_uuids": [],
+        "modules": {},
+        "rows": 0,
+        "inserted": 0,
+        "updated": 0,
+        "skipped": 0,
+        "deleted": 0,
+        "duration_ms": 0,
+    }
+
+
+def sync_device_detail_chunk(
+    db: Session,
+    device: Device,
+    host_batch_id: int,
+    asset_batch_id: int,
+    *,
+    offset: int = 0,
+    chunk_size: int = 0,
+    mode: str = "full",
+) -> dict[str, Any]:
+    """同步一批主机的资产详情。
+
+    ``chunk_size=0`` 表示处理全部剩余主机；分批模式由任务传入 200 左右。
+    进度、统计和失败主机列表持续写回同一个 asset_batch，支持断点续跑。
+    """
+    import_mode = mode if mode in ("full", "incremental") else "full"
+    if offset < 0:
+        offset = 0
+    if chunk_size < 0:
+        chunk_size = 0
+
+    _get_batch(db, host_batch_id, f"jiaotu_host:{device.id}")
+    asset_batch = _get_batch(db, asset_batch_id, f"jiaotu_asset:{device.id}")
+    timeout = float(device.timeout or 30)
+    verify = bool(device.verify_tls)
+    started = time.perf_counter()
+
+    stats = dict(asset_batch.stats or {})
+    for key, default in _detail_stats_defaults().items():
+        stats.setdefault(key, default)
+    if not isinstance(stats.get("modules"), dict):
+        stats["modules"] = {}
+    if not isinstance(stats.get("failed_hosts"), list):
+        stats["failed_hosts"] = []
+    if not isinstance(stats.get("failed_uuids"), list):
+        stats["failed_uuids"] = []
+    failed_uuids: set[str] = set(stats["failed_uuids"])
+
+    base_query = db.query(
+        JiaotuHostAsset.machine_uuid,
+        JiaotuHostAsset.machine_name,
+        JiaotuHostAsset.intranet_ip,
+        JiaotuHostAsset.extranet_ip,
+        JiaotuHostAsset.os_type,
+    ).filter(
+        JiaotuHostAsset.jiaotu_device_id == device.id,
+        JiaotuHostAsset.batch_id == host_batch_id,
+    )
+    total_hosts = int(base_query.count() or 0)
+    stats["hosts_total"] = total_hosts
+    if not total_hosts:
+        raise RuntimeError("库内没有椒图主机，无法同步资产明细")
+
+    hosts_query = base_query.order_by(JiaotuHostAsset.id).offset(offset)
+    if chunk_size:
+        hosts_query = hosts_query.limit(chunk_size)
+    hosts = hosts_query.all()
+    if not hosts:
+        asset_batch.status = "running"
+        asset_batch.phase = f"拉取主机资产明细 {offset}/{total_hosts}"
+        asset_batch.percent = min(96, 2 + int(94 * offset / total_hosts))
+        asset_batch.stats = dict(stats)
+        db.commit()
+        return {
+            "total_hosts": total_hosts,
+            "processed": 0,
+            "next_offset": offset,
+            "done": offset >= total_hosts,
+            "stats": stats,
+        }
+
+    asset_batch.status = "running"
+    asset_batch.phase = f"拉取主机资产明细 {offset}/{total_hosts}"
+    asset_batch.percent = min(96, 2 + int(94 * offset / total_hosts))
+    db.commit()
+
+    buffer: dict[str, dict] = {}
+    last_commit = time.monotonic()
+    finished = offset
+    now = beijing_now()
+    device_snapshot = SimpleNamespace(
+        id=device.id,
+        name=device.name,
+        api_url=device.api_url,
+        api_key=device.api_key,
+        password=device.password,
+    )
+    with ThreadPoolExecutor(max_workers=FETCH_CONCURRENCY) as pool:
+        for start in range(0, len(hosts), FETCH_BATCH):
+            chunk = hosts[start:start + FETCH_BATCH]
+            pending = []
+            for host in chunk:
+                ip = _host_ip(host)
+                if not ip:
+                    pending.append((host, None, "主机无可用内网/出网 IP"))
+                    continue
+                pending.append((
+                    host,
+                    pool.submit(
+                        fetch_host_detail,
+                        device_snapshot, ip,
+                        timeout=timeout, verify=verify,
+                    ),
+                    "",
+                ))
+            for host, future, precheck_error in pending:
+                finished += 1
+                uuid = str(host.machine_uuid or "")
+                if future is None:
+                    failed_uuids.add(uuid)
+                    if len(stats["failed_hosts"]) < MAX_FAILED_DETAILS:
+                        stats["failed_hosts"].append({
+                            "machine_uuid": uuid,
+                            "machine_name": str(host.machine_name or ""),
+                            "error": precheck_error[:200],
+                        })
+                    logger.warning(
+                        "椒图主机详情跳过 device=%s host=%s err=%s",
+                        device.name, host.machine_name, precheck_error,
+                    )
+                else:
+                    try:
+                        detail = future.result()
+                    except Exception as exc:  # noqa: BLE001
+                        failed_uuids.add(uuid)
+                        if len(stats["failed_hosts"]) < MAX_FAILED_DETAILS:
+                            stats["failed_hosts"].append({
+                                "machine_uuid": uuid,
+                                "machine_name": str(host.machine_name or ""),
+                                "error": str(exc)[:200],
+                            })
+                        logger.warning(
+                            "椒图主机详情拉取失败 device=%s host=%s err=%s",
+                            device.name, host.machine_name, exc,
+                        )
+                    else:
+                        _update_host_hardware(db, device_snapshot.id, uuid, detail)
+                        local_ids: set[str] = set()
+                        for module, spec in ASSET_MODULE_SPECS.items():
+                            items = detail.get(spec["key"]) or []
+                            module_count = 0
+                            for item in items:
+                                if not isinstance(item, dict):
+                                    continue
+                                values = _asset_values(
+                                    device_snapshot, host, module, item,
+                                    asset_batch.id, now,
+                                )
+                                if values is None:
+                                    stats["skipped"] += 1
+                                    continue
+                                sid = values["source_id"]
+                                if sid in buffer or sid in local_ids:
+                                    continue
+                                local_ids.add(sid)
+                                buffer[sid] = values
+                                module_count += 1
+                            if module_count:
+                                stats["modules"][module] = (
+                                    stats["modules"].get(module, 0) + module_count
+                                )
+                            stats["rows"] += module_count
+
+                stats["hosts_fetched"] = finished
+                stats["hosts_failed"] = len(failed_uuids)
+                asset_batch.phase = f"拉取主机资产明细 {finished}/{total_hosts}"
+                asset_batch.percent = min(96, 2 + int(94 * finished / total_hosts))
+
+                if len(buffer) >= UPSERT_CHUNK:
+                    _flush_items(
+                        db, list(buffer.values()), stats,
+                        skip_unchanged=import_mode == "incremental",
+                    )
+                    buffer.clear()
+                if (
+                    time.monotonic() - last_commit >= PROGRESS_COMMIT_SECONDS
+                    or finished == total_hosts
+                ):
+                    stats["failed_uuids"] = sorted(failed_uuids)
+                    asset_batch.stats = dict(stats)
+                    db.commit()
+                    last_commit = time.monotonic()
+
+    if buffer:
+        _flush_items(
+            db, list(buffer.values()), stats,
+            skip_unchanged=import_mode == "incremental",
+        )
+        buffer.clear()
+
+    stats["failed_uuids"] = sorted(failed_uuids)
+    stats["hosts_failed"] = len(failed_uuids)
+    stats["hosts_fetched"] = finished
+    stats["duration_ms"] = int(stats.get("duration_ms") or 0) + int(
+        (time.perf_counter() - started) * 1000
+    )
+    asset_batch.stats = dict(stats)
+    asset_batch.phase = f"拉取主机资产明细 {finished}/{total_hosts}"
+    asset_batch.percent = min(96, 2 + int(94 * finished / total_hosts))
+    db.commit()
+
+    next_offset = offset + len(hosts)
+    return {
+        "total_hosts": total_hosts,
+        "processed": len(hosts),
+        "next_offset": next_offset,
+        "done": next_offset >= total_hosts,
+        "stats": stats,
+    }
+
+
+def finalize_device_asset_batch(
+    db: Session,
+    device: Device,
+    host_batch_id: int,
+    asset_batch_id: int,
+    *,
+    mode: str = "full",
+    limit: int = 0,
+    user_id: int = 0,
+) -> dict[str, Any]:
+    """所有详情批次完成后执行全量删除、一致性判断和批次收尾。"""
+    import_mode = mode if mode in ("full", "incremental") else "full"
+    limited = bool(limit)
+    host_batch = _get_batch(db, host_batch_id, f"jiaotu_host:{device.id}")
+    asset_batch = _get_batch(db, asset_batch_id, f"jiaotu_asset:{device.id}")
+    stats = dict(asset_batch.stats or {})
+    for key, default in _detail_stats_defaults().items():
+        stats.setdefault(key, default)
+    failed_uuids = set(stats.get("failed_uuids") or [])
+
+    deleted_items = 0
+    if import_mode == "full" and not limited:
+        delete_query = db.query(JiaotuAssetItem).filter(
+            JiaotuAssetItem.jiaotu_device_id == device.id,
+            JiaotuAssetItem.batch_id != asset_batch.id,
+        )
+        if failed_uuids:
+            delete_query = delete_query.filter(
+                JiaotuAssetItem.machine_uuid.notin_(failed_uuids)
+            )
+        deleted_items = delete_query.delete(synchronize_session=False)
+    stats["deleted"] = deleted_items
+
+    live_items = int(
+        db.query(func.count(JiaotuAssetItem.id))
+        .filter(JiaotuAssetItem.jiaotu_device_id == device.id)
+        .scalar() or 0
+    )
+    live_hosts = int(
+        db.query(func.count(JiaotuHostAsset.id))
+        .filter(JiaotuHostAsset.jiaotu_device_id == device.id)
+        .scalar() or 0
+    )
+    unique_items = int(stats.get("rows") or 0)
+    complete = not failed_uuids
+    asset_consistent = (
+        complete
+        and not limited
+        and import_mode == "full"
+        and stats.get("skipped", 0) == 0
+        and live_items == unique_items
+    )
+    asset_batch.excel_rows = unique_items
+    asset_batch.unique_source_ids = unique_items
+    asset_batch.inserted = stats.get("inserted", 0)
+    asset_batch.updated = stats.get("updated", 0)
+    asset_batch.deleted = deleted_items
+    asset_batch.skipped = stats.get("skipped", 0)
+    asset_batch.live_count = live_items
+    asset_batch.consistent = int(asset_consistent)
+    asset_batch.status = "success" if complete and not limited else "partial"
+    asset_batch.phase = "完成" if complete and not limited else "部分完成"
+    asset_batch.percent = 100
+    asset_batch.stats = dict(stats)
+    asset_batch.duration_ms = int(stats.get("duration_ms") or 0)
+    asset_notes = [
+        f"来源设备：{device.name}",
+        f"主机范围：{stats.get('hosts_total', 0)} 台",
+        "增量同步：仅新增/更新" if import_mode == "incremental" else "全量同步",
+    ]
+    if failed_uuids:
+        asset_notes.append(f"详情拉取失败主机 {len(failed_uuids)} 台（已保留旧数据）")
+    if limited:
+        asset_notes.append(f"仅同步前 {limit} 台主机，未做全量删除")
+    if stats.get("skipped"):
+        asset_notes.append(f"无法识别名称跳过 {stats['skipped']} 条")
+    asset_batch.note = "；".join(asset_notes)
+
+    device.status = "online"
+    device.last_heartbeat = beijing_now()
+    device.last_test_error = None
+    device.last_test_latency_ms = asset_batch.duration_ms
+    db.commit()
+
+    record_device_call(
+        db,
+        device=device,
+        action=None,
+        source="asset_sync",
+        user_id=user_id,
+        request_summary=f"POST {HOST_LIST_PATH} + {HOST_DETAIL_PATH}",
+        response_summary=f"hosts={live_hosts} failed={len(failed_uuids)} items={live_items}",
+        status="success" if asset_batch.status == "success" else "partial",
+        latency_ms=asset_batch.duration_ms,
+    )
+    return {
+        "device_id": device.id,
+        "device_name": device.name,
+        "import_mode": import_mode,
+        "host_status": host_batch.status,
+        "asset_status": asset_batch.status,
+        "hosts_fetched": stats.get("hosts_fetched", 0),
+        "hosts_failed": len(failed_uuids),
+        "host_live_count": live_hosts,
+        "asset_rows": unique_items,
+        "asset_unique": unique_items,
+        "asset_live_count": live_items,
+        "consistent": bool(asset_consistent),
+        "duration_ms": asset_batch.duration_ms,
+        "stats": stats,
+        "note": asset_batch.note,
+        "host_batch": host_batch.to_dict(),
+        "asset_batch": asset_batch.to_dict(),
+    }
+
+
 def test_jiaotu_connection(
     device: Device,
     *,
     timeout: float = 10,
     verify: bool = False,
 ) -> dict:
-    """测试椒图连通性：拉取 1 台主机验证授权码与地址。"""
+    """测试椒图连通性：拉取 1 台主机验证 NGSOC Token 与地址。"""
     started = time.perf_counter()
     data = _post(
         device,

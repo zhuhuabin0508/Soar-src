@@ -411,18 +411,18 @@ export function DeviceFormModal({ open, initial, onClose, onSubmit, saving, onTe
 
           {form.auth_type === 'jiaotu' && (
             <label className="block">
-              <div className="mb-1 text-xs font-medium text-muted-foreground">授权码（产品联动 Token）</div>
+              <div className="mb-1 text-xs font-medium text-muted-foreground">原始 NGSOC Token</div>
               <input
                 className={inputCls}
                 type={showApiKey ? 'text' : 'password'}
                 value={form.api_key}
                 onChange={(e) => set('api_key')(e.target.value)}
-                placeholder="椒图云锁产品联动授权码"
+                placeholder="粘贴原始 NGSOC Token（32 位）"
                 autoComplete="off"
               />
               <div className="mt-1 text-xs text-muted-foreground">
                 API 地址填云锁管理中心地址（如 https://10.132.0.1:443，无需 /api）；
-                Token 在云锁控制台「后台设置 → 产品联动」获取。
+                系统会在每次请求时自动追加毫秒时间戳并做 SHA-256 签名，请勿填写已生成的时间戳 Token。
                 {initial?.id ? ' 编辑时留空表示不修改。' : ''}
               </div>
             </label>

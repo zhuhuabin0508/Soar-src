@@ -94,7 +94,10 @@ from app.tasks.qingteng_component_tasks import (
     sync_qingteng_components,
     sync_qingteng_modules,
 )
-from app.tasks.jiaotu_asset_tasks import sync_jiaotu_assets
+from app.tasks.jiaotu_asset_tasks import (
+    sync_jiaotu_assets,
+    sync_jiaotu_assets_chunked,
+)
 from app.tasks.tianqing_software_tasks import sync_tianqing_software
 
 logger = logging.getLogger(__name__)
@@ -2368,6 +2371,7 @@ def sync_jiaotu_assets_endpoint(
     """异步触发椒图主机与资产明细同步（Celery 任务 + 批次进度轮询）。
 
     - 每台设备创建两个 pending 批次：``jiaotu_host:<ID>`` / ``jiaotu_asset:<ID>``；
+    - 正式同步先拉主机清单，再按批（默认 200 台）续跑详情，批次 ID 保持不变；
     - 同一设备已有 pending/running 批次时拒绝重复派发；
     - 派发失败（Redis/Celery 未就绪）返回 503 并把批次置为 failed。
     """
@@ -2396,15 +2400,15 @@ def sync_jiaotu_assets_endpoint(
         GovCloudImportBatch.resource_type.in_(active_types),
         GovCloudImportBatch.status.in_(("pending", "running")),
     )
-    # 任务上限 3 小时，超过 4 小时仍未完成的批次视为失效
-    stale_before = beijing_now() - timedelta(hours=4)
+    # 详情分批续跑可能持续数小时，超过 24 小时仍未完成的批次才视为失效
+    stale_before = beijing_now() - timedelta(hours=24)
     stale = active_query.filter(GovCloudImportBatch.created_at < stale_before).all()
     if stale:
         for b in stale:
             b.status = "failed"
             b.phase = "超时"
             b.percent = 100
-            b.note = "同步任务超过 4 小时未完成，已标记失败"
+            b.note = "同步任务超过 24 小时未完成，已标记失败"
         db.commit()
     active = active_query.filter(GovCloudImportBatch.created_at >= stale_before).all()
     if active:
@@ -2445,9 +2449,16 @@ def sync_jiaotu_assets_endpoint(
 
     task_id = ""
     try:
-        task = sync_jiaotu_assets.delay(
-            device_ids, user.id, import_mode, payload.limit,
-        )
+        if payload.limit > 0:
+            # 调试用：只同步前 N 台，单任务执行
+            task = sync_jiaotu_assets.delay(
+                device_ids, user.id, import_mode, payload.limit,
+            )
+        else:
+            # 正式同步：主机清单 + 详情分批续跑，避免单任务超过 3 小时
+            task = sync_jiaotu_assets_chunked.delay(
+                device_ids, user.id, import_mode,
+            )
         task_id = str(getattr(task, "id", "") or "")
         for _dev, host_batch, asset_batch in batches:
             for batch in (host_batch, asset_batch):

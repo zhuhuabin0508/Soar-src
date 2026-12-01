@@ -98,7 +98,7 @@ export const DEVICE_AUTH_TYPES = [
   { value: 'mtls', label: 'mTLS 双向证书' },
   { value: 'qingteng', label: '青藤签名 (JWT/Sign)' },
   { value: 'tianqing', label: '奇安信天擎 (ODP)' },
-  { value: 'jiaotu', label: '奇安信椒图云锁 (Token)' },
+  { value: 'jiaotu', label: '奇安信椒图云锁 (NGSOC Token)' },
   { value: 'sangfor_xdr', label: '深信服 XDR 联动码签名 (AK/SK)' },
 ]
 

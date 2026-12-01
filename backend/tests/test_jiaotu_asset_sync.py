@@ -10,6 +10,7 @@
 
 运行：python -m pytest tests/test_jiaotu_asset_sync.py -v
 """
+import hashlib
 import os
 import sys
 import types
@@ -21,7 +22,9 @@ import pytest  # noqa: E402
 from app.api.v1.govcloud import _columns, _resolve_type  # noqa: E402
 from app.core import jiaotu_asset_sync as sync_mod  # noqa: E402
 from app.core.jiaotu_asset_sync import (  # noqa: E402
+    TOKEN_MAX_AGE_SECONDS,
     _asset_values,
+    _build_signed_token,
     _host_values,
     _normalize_base_url,
     _to_port,
@@ -151,6 +154,30 @@ def test_asset_values_port_account_and_connection():
     )
     assert conn_values["path"] == "127.0.0.1:8500->127.0.0.1:49304"
     assert conn_values["status"] == "ESTABLISHED"
+
+
+def test_build_signed_token_sha256_with_timestamp():
+    ts = 1680236396000
+    token = _build_signed_token("raw-token", now_ms=ts)
+    expected = hashlib.sha256(b"raw-token&1680236396000").hexdigest() + str(ts)
+    assert token == expected
+    assert len(token) == 77
+
+
+def test_build_signed_token_accepts_fresh_processed():
+    ts = 1680236396000
+    processed = _build_signed_token("raw-token", now_ms=ts)
+    assert _build_signed_token(processed, now_ms=ts + 1000) == processed
+
+
+def test_build_signed_token_rejects_expired_processed():
+    ts = 1680236396000
+    processed = _build_signed_token("raw-token", now_ms=ts)
+    with pytest.raises(ValueError):
+        _build_signed_token(
+            processed,
+            now_ms=ts + TOKEN_MAX_AGE_SECONDS * 1000 + 1,
+        )
 
 
 def test_fetch_hosts_paginates(monkeypatch):

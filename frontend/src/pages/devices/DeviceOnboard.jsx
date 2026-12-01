@@ -975,10 +975,13 @@ function StepResponse({ form, onChange, needUserPass, needApiKey, apiUrl }) {
             </>
           ) : isJiaotu ? (
             <div className="col-span-2">
-              <label className={labelCls}>授权码（产品联动 Token）<span className="text-destructive">*</span></label>
+              <label className={labelCls}>原始 NGSOC Token<span className="text-destructive">*</span></label>
               <input type="password" className={inputCls} value={form.apiKey}
                 onChange={(e) => onChange({ apiKey: e.target.value })}
-                placeholder="椒图云锁产品联动授权码" autoComplete="off" />
+                placeholder="粘贴原始 NGSOC Token（32 位）" autoComplete="off" />
+              <div className="mt-1 text-xs text-muted-foreground">
+                系统会在每次请求时自动追加毫秒时间戳并做 SHA-256 签名，请勿填写已生成的时间戳 Token。
+              </div>
             </div>
           ) : (
             <>
@@ -1020,7 +1023,7 @@ function StepResponse({ form, onChange, needUserPass, needApiKey, apiUrl }) {
         )}
         {isJiaotu && (
           <div className="mt-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
-            椒图使用云锁产品联动授权码认证；同步入口在「资产发现 → 1.3 椒图云锁主机资产发现」。
+            椒图使用原始 NGSOC Token 认证，系统自动生成时间戳签名；同步入口在「资产发现 → 1.3 椒图云锁主机资产发现」。
           </div>
         )}
         {(form.authType === 'oauth2' || form.authType === 'mtls') && (
