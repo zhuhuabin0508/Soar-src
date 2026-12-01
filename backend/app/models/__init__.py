@@ -118,6 +118,15 @@ from app.models.skill import Skill
 from app.models.system_config import SystemConfig
 from app.models.tianqing_endpoint import TianqingEndpointAsset
 from app.models.tianqing_software import TianqingSoftwareAsset
+from app.models.unified_asset import (
+    UnifiedAsset,
+    UnifiedAssetLink,
+    UnifiedAssetObservation,
+)
+from app.models.unified_asset_sync import (
+    UnifiedAssetReconcileRun,
+    UnifiedAssetSyncPolicy,
+)
 from app.models.tool import Tool
 from app.models.tool_version import ToolVersion
 from app.models.user import User
@@ -185,6 +194,11 @@ __all__ = [
     "GovCloudNetwork",
     "GovCloudElasticIP",
     "TianqingEndpointAsset",
+    "UnifiedAsset",
+    "UnifiedAssetLink",
+    "UnifiedAssetObservation",
+    "UnifiedAssetSyncPolicy",
+    "UnifiedAssetReconcileRun",
     "QingtengHostAsset",
     "QingtengComponentAsset",
     "QingtengAssetItem",
