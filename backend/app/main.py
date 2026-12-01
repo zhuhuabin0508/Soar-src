@@ -141,6 +141,9 @@ def _init_db() -> None:
             # 天擎 ODP 只读动作包：为存量/新增天擎设备幂等补齐动作
             from app.core.tianqing_odp_actions import ensure_tianqing_actions
             ensure_tianqing_actions(db)
+            # 椒图云锁只读动作包：为存量/新增椒图设备幂等补齐动作
+            from app.core.jiaotu_actions import ensure_jiaotu_actions
+            ensure_jiaotu_actions(db)
             db.commit()
         except Exception as exc:  # noqa: BLE001
             logger.warning("内置设备库模板注册失败（忽略）: %s", exc)

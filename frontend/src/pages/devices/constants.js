@@ -109,6 +109,7 @@ export const ACTION_AUTH_TYPES = [
   { value: 'api_key', label: 'API Key' },
   { value: 'bearer', label: 'Bearer Token' },
   { value: 'qingteng', label: '青藤签名 (JWT/Sign)' },
+  { value: 'jiaotu', label: '奇安信椒图云锁 (NGSOC Token)' },
   { value: 'sangfor_xdr', label: '深信服 XDR 联动码签名 (AK/SK)' },
 ]
 

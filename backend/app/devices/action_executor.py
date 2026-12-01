@@ -667,6 +667,43 @@ def execute_device_action(
             {"url": url, "method": method, "auth": "sangfor_xdr"}, ensure_ascii=False
         )
 
+    # 奇安信椒图云锁：NGSOC Token 动态签名，token 必须放在 JSON body。
+    if auth_type == "jiaotu":
+        def _fail_jiaotu(msg: str) -> dict[str, Any]:
+            logger.warning("椒图动作鉴权失败: %s", msg)
+            if not skip_log:
+                _record_device_call_isolated(
+                    dev_snap, act_snap, source=source,
+                    workflow_id=workflow_id, agent_id=agent_id,
+                    user_id=user_id, source_ip=source_ip,
+                    request_summary=request_summary, status="failed",
+                    latency_ms=0, error_message=msg,
+                )
+            return {"success": False, "status_code": None, "response_body": None,
+                    "error": msg, "latency_ms": 0}
+
+        try:
+            from app.core.jiaotu_asset_sync import _build_signed_token
+
+            raw_token = decrypt_device_secret(dev_snap.api_key or "").strip()
+            signed_token = _build_signed_token(raw_token)
+            if req_body is None:
+                req_body = {}
+            elif isinstance(req_body, str):
+                try:
+                    req_body = json.loads(req_body) if req_body.strip() else {}
+                except ValueError as exc:
+                    raise ValueError("椒图动作请求体必须是 JSON 对象") from exc
+            if not isinstance(req_body, dict):
+                raise ValueError("椒图动作请求体必须是 JSON 对象")
+            req_body = {**req_body, "token": signed_token}
+            headers["Content-Type"] = "application/json"
+        except Exception as exc:  # noqa: BLE001
+            return _fail_jiaotu(f"{type(exc).__name__}: {exc}")
+        request_summary = json.dumps(
+            {"url": url, "method": method, "auth": "jiaotu"}, ensure_ascii=False
+        )
+
     def _do_request() -> httpx.Response:
         # 设备对接走本机网络直连，忽略代理环境变量
         with httpx.Client(timeout=timeout, verify=verify, trust_env=False) as client:
@@ -722,6 +759,14 @@ def execute_device_action(
 
     success = r.status_code < 400
     error = None if success else f"HTTP {r.status_code}"
+    # 椒图接口 HTTP 200 也可能返回业务失败（如 code=10 身份认证非法），
+    # 统一按业务码判定，避免设备动作页把失败误报为成功。
+    if auth_type == "jiaotu" and isinstance(resp_body, dict):
+        biz_code = str(resp_body.get("code") or "")
+        if biz_code != "1":
+            success = False
+            biz_msg = resp_body.get("msg") or resp_body.get("message") or ""
+            error = f"椒图业务错误 code={biz_code or '-'}: {biz_msg}"
     logger.info("设备动作执行完成: status=%s, success=%s, device=%s, action=%s",
                 r.status_code, success, dev_snap.id, act_snap.id)
 
