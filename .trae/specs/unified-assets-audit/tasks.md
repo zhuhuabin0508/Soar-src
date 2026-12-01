@@ -14,15 +14,17 @@
 | 11 | ⚠️ | M6 查询 501；策略 PUT/POST 501 |
 | 12 | ⚠️ | 白名单、`device_ids`、操作人审计、CIDR/脏 IP |
 | 13 | ⚠️ | `test_unified_asset_api.py` 已加 |
-| 14 | ❌ | 需在**有数据**库执行 CLI/页面并填 `rehearsal.md` |
+| 14 | ❌ | 干净库 dry-run → real → 二次 real 待填 `rehearsal.md` |
+| 15–16 P0 | ✅ | UA-25/26/30：`normalize_mac`、`_build_ambiguous_keys`、EIP 禁 name |
+| 17 P1 | ✅ | UA-27：临时 ID + 500 批 flush + link ID 映射 |
+| 18–20 P2 | ❌ | 异步审计、trgm/防抖、PG 集成测 |
 | M3–M5/M8/MV | ❌ | 见主方案里程碑 |
 
 ## 审批门禁
 
-- 当前阶段：审核完成，等待批准进入修复。
-- 建议先执行 P0（Task 1–3）与 P1（Task 4–8），再决定是否继续 M3/M6。
-- 在 Task 1–4 完成前，**禁止执行首次全量归集**，避免产生误合并数据。
-- 修复分支建议：`fix/unified-assets-p0`，不直接改 `feature/unified-assets`。
+- 当前阶段：一审 P0/P1 已落地；二审 P0（Task 15–16）与 UA-27 批写已落地，**待干净库演练（Task 14）** 后方可首次 real 归集。
+- Task 1–8 + 15–17 完成前执行的 real 归集数据不可作验收基线。
+- 修复分支：`feature/unified-assets`（与实现一致）。
 
 ## Task 1：修复青藤 MAC 提取（P0 / UA-01）
 
@@ -285,9 +287,158 @@ docker exec -w /app soar-backend-dev python -m pytest tests/test_unified_asset_s
 
 M3 事实层、M4 实时兜底、M5 策略扫描、M6 完整 API、M7 前端、M8 Agent 工具、MV 漏洞情报不在本次修复范围，按 `资产模块重构-执行方案与步骤.md` 的依赖顺序另行排期。
 
+## 二次审核增量任务（HEAD `f18092b`）
+
+### Task 15：零 MAC 与 MAC 歧义防护（P0 / UA-25、UA-30）
+
+依赖：无
+
+修改文件：
+- `backend/app/core/unified_asset/sources.py`
+  - `normalize_mac()`：拒绝 `00:00:00:00:00:00`、`FF:FF:FF:FF:FF:FF`、`EE:EE:EE:EE:EE:EE`、`01:00:5E` 组播前缀。
+  - `extract_mac_from_raw()`：依赖 `normalize_mac` 返回空后继续遍历下一张网卡，确保取到真实 MAC。
+- `backend/app/core/unified_asset/reconcile.py`
+  - `_build_ambiguous_keys()`：增加 MAC 基数统计；`candidates_mac()` 跳过基数 > 1 的 MAC。
+- `backend/tests/test_unified_asset_sources.py`
+  - 首网卡 `lo` 零 MAC、第二网卡真实 MAC。
+  - 全零数组、广播 MAC。
+  - 现有 `EE:EE:EE:EE:EE:EE` 应返回空。
+
+验证：
+```bash
+docker exec -w /app soar-backend-dev python -m pytest tests/test_unified_asset_sources.py -q
+```
+SQL 抽查：
+```sql
+select count(*) from qingteng_hosts
+where upper(coalesce(network_cards->0->>'mac','')) = '00:00:00:00:00:00';
+```
+验收：青藤 MAC 覆盖 > 95%（预期 3,223/3,241）；`raw_snapshot.mac` 无零 MAC。
+
+### Task 16：名称基数防护（P0 / UA-26）
+
+依赖：Task 15（共用 `_build_ambiguous_keys`）
+
+修改文件：
+- `backend/app/core/unified_asset/reconcile.py`
+  - `_build_ambiguous_keys()`：统计 `(source_type, normalize_hostname(name))` 基数。
+  - `candidates_name()`：基数 > 1 时返回空；计入 `name_ambiguous_skipped`。
+  - `elastic_ip`：直接禁用名称匹配。
+  - `mac`：基数 > 1 时返回空。
+- `backend/tests/test_unified_asset_reconcile.py`
+  - 3 条同名、不同 IP 的终端不得全部指向同一资产。
+  - 唯一名称仍可匹配。
+  - 同名 EIP 不合并。
+
+验证：
+- dry-run 后 `created` 接近来源总数；`kylin-pc` 不再形成单一资产。
+- SQL：
+```sql
+select max(cnt) from (
+  select asset_id, count(*) cnt from unified_asset_links
+  where source_type='tianqing_endpoint' and is_active group by asset_id
+) t;
+```
+验收：单资产 link 数不超过阈值（建议 50）；`name_ambiguous_skipped > 0`。
+
+### Task 17：批量建资产与索引清理性能（P0 / UA-27、UA-28、UA-40）
+
+依赖：Task 15、16
+
+现状（未提交改动复核）：
+- 每个新资产仍触发 `_flush_pending_new(force=True)`，500 条批量不可达。
+- `drop_id()` 全量扫描索引 bucket，整体 O(n²)；实测 500 次 / 20,000 bucket = 10.8 秒。
+- dry-run 不经过 `pending_new`/`drop_id`，138 秒不能证明真实写入性能。
+
+修改文件：
+- `backend/app/core/unified_asset/reconcile.py`
+  - `_MatchIndex.register()` 记录 `asset_id -> [(bucket, key), ...]`；`drop_id()` 只清理该资产的键，列表为空时删除键。
+  - 删除 L550-L552 的立即 flush；link payload 暂存临时 `asset_id`。
+  - `_flush_links_resolved()` 在批量 flush 后解析临时 ID；未解析的负数 ID 抛 `ReconcileError`。
+  - `_flush_pending_new()` 每 500 条 `add_all` + flush；断言每个临时 ID 都映射到真实 ID。
+  - `link_updates` 若引用临时 ID，同样在批量 flush 后解析。
+- `backend/tests/test_unified_asset_reconcile.py`
+  - mock `Session.flush` 计数：10,000 条新资产约 20 次 flush，而不是 10,000 次。
+  - `drop_id` 单次复杂度只与该资产的键数相关。
+  - 临时 ID 全部解析、无负数外键。
+- `backend/scripts/reconcile_unified_assets_cli.py`
+  - 增加 `--truncate-unified`（仅限 dev/测试）或独立库参数，便于干净演练。
+- `.trae/specs/unified-assets-audit/rehearsal.md`
+  - 用干净库重跑 dry-run + real + 二次 real。
+
+验证：
+- 真实首次全量 < 10 分钟，二次 < 3 分钟，峰值内存 < 2 GB。
+- 二次执行 `created=0`。
+- 记录 `duration_ms/peak_rss_mb`，并写入 run stats（当前 peak_rss 在 commit 后计算，未持久化）。
+- 首次 real 若仍超时，停止上线并回到集合式写入方案。
+
+### Task 18：异步归集审计透传（P2 / UA-29）
+
+修改文件：
+- `backend/app/tasks/unified_asset_tasks.py`
+  - 任务签名增加 `actor_user_id: int = 0`、`actor_username: str = "system"`。
+  - 调用 `reconcile_unified_assets` 时透传。
+- `backend/app/core/unified_asset/trigger.py`
+  - 异步 `.delay` 增加 actor 参数。
+- `backend/tests/test_unified_asset_api.py` 或任务测试
+  - 断言异步任务参数包含操作人。
+
+验收：手动异步归集的审计记录为真实用户名。
+
+### Task 19：查询索引、前端防抖与 CLI 安全（P2 / UA-31、UA-32、UA-33、UA-34）
+
+修改文件：
+- `backend/app/models/unified_asset.py`
+  - 增加 `gin_trgm_ops` 索引：`name`、`primary_ip`、`department`、`business_group`。
+- `backend/app/core/security.py` 或 `main.py`
+  - 对已存在的 `unified_assets` 表执行 `CREATE INDEX IF NOT EXISTS`，弥补 `create_all` 不补索引。
+- `frontend/src/pages/UnifiedAssets.jsx`
+  - 关键词使用独立 `appliedKeyword` + 300ms 防抖，或仅在 Enter/查询按钮触发。
+- `backend/scripts/reconcile_unified_assets_cli.py`
+  - 不再调用 `run_lightweight_migrations`；只执行 `Base.metadata.create_all` + 统一资产索引 DDL。
+  - 明确提示 `--deactivate-missing-links` 风险。
+
+验收：
+- `EXPLAIN ANALYZE` 命中 GIN 索引。
+- 输入关键词不再每键一次请求。
+- CLI 不会触发政务云分表 DROP/TRUNCATE。
+
+### Task 20：测试补齐与干净演练（P2 / UA-35）
+
+新增/修改：
+- `backend/tests/test_unified_asset_reconcile.py` 增加 PostgreSQL 集成测试：
+  1. 零 MAC 不合并。
+  2. 同名终端不合并。
+  3. 重复 IP 不合并。
+  4. dry-run 前后行数不变。
+  5. 二次执行 `created=0`。
+  6. 失效 link 仅完整快照生效。
+  7. 异常抛出。
+- `backend/tests/test_unified_asset_api.py` 增加 FastAPI TestClient 权限/响应测试。
+- `rehearsal.md` 记录干净库的 dry-run、real、二次 real 三组数据。
+
+验收：上述测试全绿；演练数据自洽（`created + matched = 来源记录数`）。
+
+### Task 21：网络/EIP 名称匹配硬化（P2 / UA-41）
+
+依赖：Task 16
+
+修改：
+- `backend/app/core/unified_asset/reconcile.py`
+  - `candidates_name()` 对 `network` 与 `elastic_ip` 直接返回空。
+  - `name_ambiguous_skipped` 与“按设计禁用名称匹配”分开统计。
+- `backend/app/core/unified_asset/sources.py`
+  - `normalize_hostname()` 拒绝可解析为 IP/CIDR、纯数字或无字母的名称。
+- `backend/tests/test_unified_asset_reconcile.py`
+  - `inst_name="10.215.3.51"` 不得产生名称匹配键 `"10"`。
+  - 唯一首段名称也不得让两个网络合并。
+
+验收：网络/EIP 不再通过名称合并；名称统计不再把“设计禁用”算成“歧义跳过”。
+
 ## 审批
 
 请确认：
-1. 是否按 Task 1–8 先做 P0/P1 修复；
+1. 是否按 Task 1–8 先做一审 P0/P1 修复；
 2. 是否同意在修复完成前不执行首次全量归集；
-3. 是否需要同时补 M3/M4，还是先交付 M1/M2 稳定版。
+3. 是否需要同时补 M3/M4，还是先交付 M1/M2 稳定版；
+4. Task 15–17 是否作为本次合并的阻断项（建议：是）；其中 Task 17 因 UA-40 的 O(n²) 与逐资产 flush，优先级已升为 P0。

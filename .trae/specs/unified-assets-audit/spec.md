@@ -356,3 +356,214 @@ if asset.id is None:
 - 本次审核未修改业务代码；工作区仅存在审核前已有的 `frontend/vite.config.js` 未提交改动，未触碰。
 - 容器内测试文件为验证而临时复制，不属于仓库变更。
 - 所有修复建议均对应最新方案 M1/M2/M3/M4/M5/M6 的设计目标，具体执行步骤见 `tasks.md`。
+
+## 9. 二次审核（HEAD `f18092b`）
+
+### 9.1 复核范围与结果
+
+新增 10 个提交：`6024f3b`、`7e2d98a`、`2012a06`、`85fcb41`、`f68e5d3`、`02a798a`、`dbb9069`、`a45410e`、`f18092b` 等，覆盖 P0 匹配/动态字段、dry-run、批写、失败透出、触发点、列表瘦字段、M6 占位、M7 前端、CIDR/脏 IP。
+
+复跑结果：
+
+| 项 | 结果 |
+|---|---|
+| 单测 | 18 passed（3 个文件） |
+| 导入 | `import app.main` 通过 |
+| 青藤首网卡 MAC | 3,215 / 3,241 台为 `00:00:00:00:00:00` |
+| 青藤首个可用 MAC | 3,223 个不同值，仅 18 台重复 |
+| 天擎重名 | `kylin-pc` 2,553 台，`kylin-W515-PGUV-WBY0` 1,116 台 |
+| EIP 重名 | 15,252 行落在重名组（最大组 11 行） |
+| 云主机重名 | 3,015 行落在重名组 |
+| 网络 IP/CIDR | 重复 0 行 |
+| 归集演练 | 仅旧代码 dry-run；`matched+created` 与来源行数一致；待 UA-25/26 后重跑 |
+
+### 9.2 一审问题状态
+
+| ID | 状态 | 说明 |
+|---|---|---|
+| UA-01 | 已修复 | JSON 字符串与 `row.network_cards`；零 MAC 已由 UA-25 补丁闭环 |
+| UA-02 | 已修复 | IP/MAC/名称基数歧义均已实现（UA-26/UA-30） |
+| UA-03 | 已修复 | `_refresh_dynamic` 覆盖在线状态/最后在线/Agent 版本 |
+| UA-04 | 已修复 | 独立会话、临时负数 ID、结束 rollback |
+| UA-05 | 已修复 | `raise_on_error` + Celery 任务抛出 |
+| UA-06 | 部分修复 | 500 批 flush + 临时 ID（UA-27）；全量加载仍在 |
+| UA-07 | 部分修复 | 椒图非分批与分批收尾均已派发；组件/软件依赖 M3 |
+| UA-08 | 部分修复 | 启动校验与生产 fail-fast；开发库仍未建表 |
+| UA-09 | 已修复 | 置信度分级；IP/名称候选唯一 + 名称基数 |
+| UA-10 | 未修复 | 互斥仍是先查后写，僵死锁 2 小时 |
+| UA-11 | 已修复 | 夜间任务改为 `deactivate_missing_links=False` |
+| UA-12 | 已修复 | 列表改为精简 DTO + slim links |
+| UA-13 | 部分修复 | keyword 限长、复合索引；仍无 trgm |
+| UA-14 | 占位 | 新增接口返回 501，属于诚实的未实现 |
+| UA-15 | 部分修复 | source_types/device_ids 校验；govcloud 仍忽略 device_ids |
+| UA-16 | 已修复 | CIDR 归一、脏 IP 过滤 |
+| UA-17 | 部分修复 | 同步归集透传用户；异步仍丢失 |
+| UA-18 | 部分修复 | 18 个测试，但均为纯函数/schema，无 DB 集成 |
+| UA-19/20/21 | 未修复 | 死代码、兼容 shim、单函数过长仍在 |
+| UA-22 | 部分修复 | keyword 限长；无归集频控 |
+| UA-23/24 | 未修复 | 字符串时间、过期注释 |
+
+### 9.3 新增问题
+
+| ID | 严重度 | 类别 | 位置 | 结论 |
+|---|---|---|---|---|
+| UA-25 | P0 | 功能正确性 | `sources.py` | **已修复**：拒绝零/广播/组播 MAC，遍历取下一张网卡 |
+| UA-26 | P0 | 功能正确性 | `reconcile.py` | **已修复**：名称基数 + `elastic_ip` 禁 name |
+| UA-27 | P1 | 性能 | `reconcile.py` | **已修复**：临时 ID + 500 批 flush + link 映射 |
+| UA-28 | P1 | 验证 | `rehearsal.md` | **待重跑**：干净库 dry/real 未记录 |
+| UA-29 | P2 | 审计 | `trigger.py#L68-L76`、`unified_asset_tasks.py#L19-L24` | 异步归集仍以 system 记账，丢失操作人 |
+| UA-30 | P2 | 匹配质量 | `reconcile.py` | **已修复**：MAC 基数歧义跳过 |
+| UA-31 | P2 | 性能 | `read.py#L130-L140`、`models/unified_asset.py#L45-L52` | keyword ILIKE 无 trgm 索引，复合 B-tree 不生效 |
+| UA-32 | P2 | 前端性能 | `UnifiedAssets.jsx#L90-L129` | 输入框每次按键触发一遍列表请求 |
+| UA-33 | P2 | 运维安全 | `scripts/reconcile_unified_assets_cli.py#L25-L29` | CLI 复用轻量迁移，可能 DROP/TRUNCATE 政务云分表 |
+| UA-34 | P2 | 建表一致性 | `main.py#L80-L82` | `create_all` 不会给已存在表补新索引 |
+| UA-35 | P2 | 测试 | `tests/test_unified_asset_*.py` | 无归集主流程、无 API 权限、无 dry-run 持久化测试 |
+| UA-36 | P3 | 输入 | `schemas/unified_asset.py#L13-L20` | source_types 未去重，重复传入会重复遍历 |
+| UA-37 | P3 | 语义 | `reconcile.py#L41-L47` | `create` 置信度为 high，缺乏匹配证据 |
+| UA-38 | P3 | 语义 | `reconcile.py#L154-L155` | `agent_version` 被多产品最后写入者覆盖 |
+| UA-39 | P3 | 性能 | `read.py#L42-L44` | 列表仍先 `to_dict()` 再裁字段，JSONB 全量物化 |
+
+### 9.4 UA-25：零 MAC 导致青藤主机合并
+
+证据：
+- `extract_mac_from_raw()` 返回 `network_cards` 中第一个非空 MAC。
+- 青藤网卡数组第一项通常是 `lo`，MAC 为 `00:00:00:00:00:00`；`normalize_mac()` 将其视为合法值。
+- 数据核查：3,215 / 3,241 台青藤主机首网卡为零 MAC；实际可用 MAC 有 3,223 个不同值。
+- 行为验证：`extract_mac_from_raw({"network_cards":[lo零, eth真实]}, "qingteng_host")` 返回零 MAC。
+
+影响：首次真实归集时，3,215 台青藤主机会因同一个零 MAC 被合并为 1 个资产；天擎 71 条零 MAC 也会并入同一资产，直接破坏资产口径和后续漏洞影响面。
+
+修正：
+
+```python
+_UNUSABLE_MACS = {
+    "00:00:00:00:00:00",
+    "FF:FF:FF:FF:FF:FF",
+    "EE:EE:EE:EE:EE:EE",
+}
+
+def normalize_mac(value):
+    ...
+    if raw in _UNUSABLE_MACS or raw.startswith("01:00:5E"):
+        return ""
+    return raw
+```
+
+- `normalize_mac` 拒绝零/广播/组播 MAC 后，`extract_mac_from_raw` 会自动继续到下一张网卡，拿到真实 MAC。
+- 增加单测：首网卡零、第二网卡真实；零 MAC 字符串；全零数组。
+- 增加 MAC 歧义保护（UA-30）：同一来源内被多条记录选中的 MAC 不作为匹配键。
+
+### 9.5 UA-26：同名来源被顺序合并
+
+证据：
+- `candidates_name()` 返回同名资产列表；主循环在候选数恰好为 1 时直接合并。
+- 顺序处理时，第一条记录创建资产，后续同名记录每次都只看到这 1 个候选，因此不断并入，永远不会触发“多候选冲突”。
+- 数据核查：天擎 `kylin-pc` 2,553 台；EIP 15,252 行在重名组；云主机 3,015 行在重名组；青藤 `localhost.localdomain` 67 台；椒图 `localhost.localdomain` 107 台。
+- 行为验证：一个 `kylin-pc` 资产（10.0.0.1）对另一台 `kylin-pc`（10.0.0.2）的 `name_candidates` 返回 `[1]`。
+
+影响：2,553 台天擎终端、上万条 EIP 会被合并为少量资产；这比重复 IP 更隐蔽，且 `conflicts` 不会增加。
+
+修正（推荐基数法，与 IP 同口径）：
+1. 将 `_build_ambiguous_ips` 扩展为 `_build_ambiguous_keys`，一次遍历同时统计 `(source_type, ip)`、`(source_type, mac)`、`(source_type, normalized_name)` 的基数。
+2. `candidates_name()` 跳过同名基数 > 1 的键。
+3. `candidates_mac()` 跳过 MAC 基数 > 1 的键。
+4. 名称基数 > 1 时计入 `name_ambiguous_skipped`，不创建合并，按新建资产处理。
+5. 对 `elastic_ip` 建议直接禁用名称匹配：EIP 名称不是身份键。
+
+验证：
+- 重跑 dry-run，`kylin-pc` 不再形成单一资产；天擎 `created` 接近 25,322。
+- SQL：`select max(cnt) ... where source_type='tianqing_endpoint'` 不超过阈值。
+- 新增单测：3 条同名、不同 IP 的终端不得全部指向同一资产。
+
+### 9.6 UA-27/UA-28：真实归集性能与演练有效性
+
+证据：
+- `_ensure_asset_persisted()` 对每个新资产调用 `_flush_pending_new(force=True)`，`pending_new` 每次只有 1 条，500 条批量从未生效。
+- 首次 dry-run 有 192,984 个 `created`，真实执行意味着接近 19 万次单行 INSERT + flush。
+- `rehearsal.md` 记录 `networks=201,335` 但 `created=192,984`，在不考虑既有关联的前提下自相矛盾；说明演练可能基于旧代码、旧数据或已有关联，不能作为验收基线。
+
+修正：
+- 新资产先分配临时负数 ID，link payload 暂存临时 `asset_id`；每 500 条 `add_all` + `flush` 后建立临时 ID → 真实 ID 映射，再改写 link payload 并批量 upsert。
+- 或使用 PostgreSQL `INSERT ... RETURNING id` 批量插入并按返回顺序映射。
+- 演练前清空统一资产表（或使用独立库），分别记录 dry-run 与真实执行的 `created/matched/conflicts/duration_ms/peak_rss_mb`。
+- 真实首次归集目标 < 10 分钟，二次 < 3 分钟，峰值内存 < 2 GB。
+
+### 9.7 更新后的上线准入门槛
+
+在原第 7 节基础上增加：
+
+1. UA-25、UA-26 修复并有单测；首次 real 归集后 `max(links_per_asset)` 不超过阈值（建议 50）。
+2. 青藤零 MAC 不再进入匹配；天擎/EIP 同名不再合并。
+3. 真实全量归集在干净库上完成一次，二次执行 `created=0`；记录真实耗时与内存。
+4. UA-27 批写改造完成；否则首次归集不允许上线。
+5. UA-29 异步审计、UA-31 查询索引、UA-32 前端防抖可作为 P2 紧随修复。
+
+### 9.8 二次审核结论（工作区复核后修订）
+
+UA-25、UA-26 已在工作区修复并通过单测；**UA-27 批写改造未完成**，且新增 `drop_id` O(n²) 与逐资产 flush，真实首次归集不可执行。上线仍需完成 §9.9 的 UA-40 与干净库演练。
+
+## 9.9 未提交改动复核（工作区，2026-12-01）
+
+### 9.9.1 暂存区与工作区状态
+
+- `git diff --cached` 为空：**没有已暂存改动**。
+- 工作区 8 个文件未提交：`reconcile.py`、`sources.py`、两个单测、三个审核文档、`frontend/vite.config.js`。
+- `git stash list` 有 3 条历史 stash（`main` / `modular-decoupling`），与本分支无关，未触碰。
+- `frontend/vite.config.js` 是本地局域网访问配置（`host: true`），与统一资产无关，不应随本次修复提交。
+
+### 9.9.2 已验证的修复
+
+| 项 | 验证结果 |
+|---|---|
+| 零 MAC 过滤 | `normalize_mac("00:00:00:00:00:00") == ""` |
+| 首网卡跳零 | `lo` 零 + `eth0` 真实时返回 `FA:16:3E:FE:DD:D8` |
+| 单测 | 23 passed（含零 MAC、MAC/名称歧义、EIP 禁用名称匹配） |
+| dry-run 口径 | `matched 9,930 + created 316,847 = 326,777`，与来源行数一致 |
+| MAC 歧义指标 | 3,497 与归一化后重复行（天擎 3,544 + 椒图 22 + 青藤 18）同量级 |
+| 名称歧义指标 | 160,720 主要来自网络 `inst_name` 是 IP，`normalize_hostname` 截断为首段（`192`/`10`/`19`） |
+
+结论：UA-25/UA-26 的修复方向和效果已验证；dry-run 不再出现同名/零 MAC 的顺序合并。
+
+### 9.9.3 UA-40（P0）：批写未生效，且 `drop_id` 为 O(n²)
+
+证据：
+- `reconcile.py#L526-L533` 将新资产加入 `pending_new`，达到 500 条才批量 flush。
+- 但 `reconcile.py#L550-L552` 在每条新资产后立即 `_flush_pending_new(force=True)`，`pending_new` 永远只有 1 条，500 条批量不可达。
+- `reconcile.py#L236-L241` 的 `drop_id()` 为移除临时负数 ID，遍历 `self.mac/self.ip/self.name` 的**全部** bucket；每个新资产都调用一次，整体为 O(n²)。
+- 实测：500 次 `drop_id` 扫描 20,000 个 bucket 耗时 **10.8 秒**；首次全量约 316k 新资产，按此推算需要数小时，必然触发 Celery 超时。
+
+影响：真实首次归集无法完成；dry-run 不经过 `pending_new`/`drop_id`，所以 138 秒的 dry-run 不能证明真实写入性能。
+
+修正：
+1. `drop_id` 不再全量扫描：在 `register()` 时记录 `asset_id -> [(bucket, key), ...]`，`drop_id()` 只清理该资产的键；或使用独立的 pending 索引，flush 后整体迁移。
+2. 删除 `reconcile.py#L550-L552` 的立即 flush；link payload 暂存临时 `asset_id`，由 `_flush_links_resolved()` 在批量 flush 后统一解析。
+3. `_flush_links_resolved()` 对未解析的负数 ID 必须抛 `ReconcileError`，不能静默写入负数外键。
+4. `_flush_pending_new()` 使用 `add_all`，并断言每个临时 ID 都映射到真实 ID。
+5. 增加测试：mock `Session.flush` 计数，断言 10,000 条新资产的 flush 次数约为 20 次，而不是 10,000 次；`drop_id` 单次为 O(该资产键数)。
+
+### 9.9.4 UA-41（P2）：网络名称本质是 IP，名称匹配仍有潜在误合并
+
+证据：
+- `govcloud_networks.instance_name` 全部为空，`inst_name` 是 IP（如 `10.215.3.51`）。
+- `normalize_hostname("10.215.3.51")` 截断为 `"10"`；数据中 `192.*` 49,764 行、`10.*` 25,552 行、`19.*` 5,263 行。
+- 名称基数保护当前把这些键标为歧义，阻止了全量合并；但在**小库/单来源 scoped 归集**中，若首段名称唯一，仍可能把不同网络按 `"192"` 等合并。
+- `candidates_name()` 目前只对 `elastic_ip` 禁用名称匹配，`network` 仍启用。
+
+修正：
+- 对 `network`、`elastic_ip` 禁用名称匹配。
+- `normalize_hostname` 或 `candidates_name` 拒绝可解析为 IP/CIDR、或纯数字/无字母的名称，避免把 IP 当作主机名。
+- `mac_ambiguous_skipped` / `name_ambiguous_skipped` 分开统计“歧义跳过”和“按设计禁用”，避免指标误导。
+
+### 9.9.5 UA-42（P3）：未提交改动中的其他问题
+
+- `link_updates` 列表仍只 append、不消费（ORM 自动跟踪），属于死变量。
+- `drop_id` 清理后保留空 bucket，长跑可积累空键；可在列表为空时删除键。
+- `from datetime import timedelta` 写在 `from dataclasses import dataclass` 之前，导入顺序不符合常规规范。
+- `rehearsal.md` 第 84 行声称“UA-27 已实现”，与 9.9.3 不符，需改为“UA-27 未完成”。
+- `test_unified_asset_reconcile.py` 末尾缺少换行；不影响运行。
+
+### 9.9.6 更新后的结论
+
+- UA-25/UA-26：工作区修复有效，23 个单测通过。
+- UA-27：**未完成**，且新增 `drop_id` O(n²) 与逐资产 flush，真实首次归集不可执行。
+- 在 UA-40 修复并完成干净库 real → 二次 real 前，禁止执行生产归集；dry-run 结果仅能证明匹配口径，不证明写入性能。

@@ -9,6 +9,7 @@ try:
 except ImportError:  # Windows
     resource = None  # type: ignore[misc, assignment]
 from datetime import timedelta
+from dataclasses import dataclass
 from typing import Any
 
 from sqlalchemy import func
@@ -155,21 +156,42 @@ def _refresh_dynamic(asset: UnifiedAsset, rec: SourceRecord) -> None:
         asset.agent_version = rec.agent_version.strip()
 
 
-def _build_ambiguous_ips(
+@dataclass(frozen=True)
+class _AmbiguousKeys:
+    ips: set[tuple[str, str]]
+    macs: set[tuple[str, str]]
+    names: set[tuple[str, str]]
+
+
+def _build_ambiguous_keys(
     db: Session,
     *,
     source_types: list[str] | None,
     device_ids: list[int] | None,
-) -> set[tuple[str, str]]:
-    """同一来源类型下被多条记录共用的 IP，不得作为 IP 匹配键。"""
-    counts: dict[tuple[str, str], int] = {}
+) -> _AmbiguousKeys:
+    """同一来源类型下被多条记录共用的 IP/MAC/名称，不得作为匹配键。"""
+    ip_counts: dict[tuple[str, str], int] = {}
+    mac_counts: dict[tuple[str, str], int] = {}
+    name_counts: dict[tuple[str, str], int] = {}
     for rec in iter_source_records(db, source_types=source_types, device_ids=device_ids):
         for ip in set(rec.ips):
             if not ip:
                 continue
             key = (rec.source_type, ip)
-            counts[key] = counts.get(key, 0) + 1
-    return {key for key, n in counts.items() if n > 1}
+            ip_counts[key] = ip_counts.get(key, 0) + 1
+        mac = normalize_mac(rec.mac)
+        if mac:
+            key = (rec.source_type, mac)
+            mac_counts[key] = mac_counts.get(key, 0) + 1
+        name = normalize_hostname(rec.name)
+        if name:
+            key = (rec.source_type, name)
+            name_counts[key] = name_counts.get(key, 0) + 1
+    return _AmbiguousKeys(
+        ips={key for key, n in ip_counts.items() if n > 1},
+        macs={key for key, n in mac_counts.items() if n > 1},
+        names={key for key, n in name_counts.items() if n > 1},
+    )
 
 
 def _snapshot(rec: SourceRecord) -> dict:
@@ -211,6 +233,13 @@ class _MatchIndex:
         for asset in assets:
             self.register(asset)
 
+    def drop_id(self, asset_id: int) -> None:
+        self.assets.pop(asset_id, None)
+        for bucket in (self.mac, self.ip, self.name):
+            for key, ids in list(bucket.items()):
+                if asset_id in ids:
+                    bucket[key] = [i for i in ids if i != asset_id]
+
     def register(self, asset: UnifiedAsset) -> None:
         if not asset.id:
             return
@@ -232,9 +261,13 @@ class _MatchIndex:
             if asset.id not in bucket:
                 bucket.append(asset.id)
 
-    def candidates_mac(self, rec: SourceRecord) -> list[UnifiedAsset]:
+    def candidates_mac(
+        self,
+        rec: SourceRecord,
+        ambiguous_macs: set[tuple[str, str]],
+    ) -> list[UnifiedAsset]:
         mac = normalize_mac(rec.mac)
-        if not mac:
+        if not mac or (rec.source_type, mac) in ambiguous_macs:
             return []
         return [self.assets[i] for i in self.mac.get(mac, []) if i in self.assets]
 
@@ -257,9 +290,15 @@ class _MatchIndex:
                     out.append(self.assets[aid])
         return out
 
-    def candidates_name(self, rec: SourceRecord) -> list[UnifiedAsset]:
+    def candidates_name(
+        self,
+        rec: SourceRecord,
+        ambiguous_names: set[tuple[str, str]],
+    ) -> list[UnifiedAsset]:
+        if rec.source_type == "elastic_ip":
+            return []
         name = normalize_hostname(rec.name)
-        if not name:
+        if not name or (rec.source_type, name) in ambiguous_names:
             return []
         group = _match_group(rec.asset_kind)
         return [
@@ -312,6 +351,7 @@ def reconcile_unified_assets(
         "links": 0,
         "skipped": 0,
         "ip_ambiguous_skipped": 0,
+        "mac_ambiguous_skipped": 0,
         "name_ambiguous_skipped": 0,
         "duration_ms": 0,
         "dry_run": dry_run,
@@ -327,13 +367,15 @@ def reconcile_unified_assets(
         index = _MatchIndex(assets)
         link_rows = db.query(UnifiedAssetLink).all()
         link_map = {(l.source_type, l.source_id): l for l in link_rows}
-        ambiguous_ips = _build_ambiguous_ips(
+        ambiguous_keys = _build_ambiguous_keys(
             db,
             source_types=source_types,
             device_ids=device_ids,
         )
 
         pending_new: list[UnifiedAsset] = []
+        pending_temp_ids: list[int] = []
+        temp_id_map: dict[int, int] = {}
         link_upserts: list[dict] = []
         link_updates: list[UnifiedAssetLink] = []
         seen_scopes: dict[tuple[str, int], set[str]] = {}
@@ -349,18 +391,35 @@ def reconcile_unified_assets(
                 return
             if not force and len(pending_new) < _FLUSH_SIZE:
                 return
-            db.add_all(pending_new)
+            for a, temp_id in zip(pending_new, pending_temp_ids):
+                a.id = None
+                db.add(a)
             db.flush()
-            for a in pending_new:
+            for a, temp_id in zip(pending_new, pending_temp_ids):
+                if temp_id < 0 and a.id is not None:
+                    temp_id_map[temp_id] = int(a.id)
+                index.drop_id(temp_id)
                 index.register(a)
             pending_new.clear()
+            pending_temp_ids.clear()
 
-        def _ensure_asset_persisted(asset: UnifiedAsset) -> None:
-            if dry_run or asset.id is not None:
+        def _resolve_asset_id(asset_id: int) -> int:
+            if asset_id < 0:
+                return temp_id_map.get(asset_id, asset_id)
+            return asset_id
+
+        def _flush_links_resolved(rows: list[dict]) -> None:
+            if not rows:
                 return
-            if asset not in pending_new:
-                pending_new.append(asset)
-            _flush_pending_new(force=True)
+            needs = {int(r["asset_id"]) for r in rows if int(r["asset_id"]) < 0}
+            if needs - set(temp_id_map.keys()):
+                _flush_pending_new(force=True)
+            resolved: list[dict] = []
+            for row in rows:
+                payload = dict(row)
+                payload["asset_id"] = _resolve_asset_id(int(payload["asset_id"]))
+                resolved.append(payload)
+            _flush_links(db, resolved)
 
         for rec in iter_source_records(db, source_types=source_types, device_ids=device_ids):
             if not record_is_processable(rec):
@@ -390,15 +449,28 @@ def reconcile_unified_assets(
                 stats["matched"] += 1
             else:
                 for method, getter in (
-                    ("mac", lambda r: index.candidates_mac(r)),
-                    ("ip", lambda r: index.candidates_ip(r, ambiguous_ips)),
-                    ("name", lambda r: index.candidates_name(r)),
+                    ("mac", lambda r: index.candidates_mac(r, ambiguous_keys.macs)),
+                    ("ip", lambda r: index.candidates_ip(r, ambiguous_keys.ips)),
+                    ("name", lambda r: index.candidates_name(r, ambiguous_keys.names)),
                 ):
                     cands = getter(rec)
                     cands = [c for c in cands if _match_group(c.asset_kind or "") == _match_group(rec.asset_kind)]
                     if not cands:
-                        if method == "ip" and any((rec.source_type, ip) in ambiguous_ips for ip in rec.ips):
+                        if method == "mac":
+                            mac = normalize_mac(rec.mac)
+                            if mac and (rec.source_type, mac) in ambiguous_keys.macs:
+                                stats["mac_ambiguous_skipped"] += 1
+                        elif method == "ip" and any(
+                            (rec.source_type, ip) in ambiguous_keys.ips for ip in rec.ips
+                        ):
                             stats["ip_ambiguous_skipped"] += 1
+                        elif method == "name":
+                            name = normalize_hostname(rec.name)
+                            if name and (
+                                rec.source_type == "elastic_ip"
+                                or (rec.source_type, name) in ambiguous_keys.names
+                            ):
+                                stats["name_ambiguous_skipped"] += 1
                         continue
                     if method in ("ip", "name") and len(cands) != 1:
                         if method == "ip":
@@ -452,7 +524,13 @@ def reconcile_unified_assets(
                     asset.id = dry_run_temp_id
                     index.register(asset)
                 else:
+                    dry_run_temp_id -= 1
+                    asset.id = dry_run_temp_id
+                    index.register(asset)
                     pending_new.append(asset)
+                    pending_temp_ids.append(dry_run_temp_id)
+                    if len(pending_new) >= _FLUSH_SIZE:
+                        _flush_pending_new(force=True)
             else:
                 if not dry_run:
                     if rec.asset_kind == "terminal" and (asset.asset_kind or "") == "host":
@@ -466,14 +544,17 @@ def reconcile_unified_assets(
             if dry_run:
                 continue
 
-            _ensure_asset_persisted(asset)
             if asset.id is None:
                 continue
 
-            affected_asset_ids.add(int(asset.id))
+            aid = int(asset.id)
+            if aid < 0 and aid not in temp_id_map and asset in pending_new:
+                _flush_pending_new(force=True)
+            aid = _resolve_asset_id(aid)
+            affected_asset_ids.add(aid)
 
             link_payload = {
-                "asset_id": asset.id,
+                "asset_id": aid,
                 "source_type": rec.source_type,
                 "source_id": rec.source_id,
                 "device_id": rec.device_id,
@@ -498,13 +579,13 @@ def reconcile_unified_assets(
                 link_updates.append(link)
 
             if len(link_upserts) >= _FLUSH_SIZE:
-                _flush_links(db, link_upserts)
+                _flush_links_resolved(link_upserts)
                 link_upserts.clear()
 
         if not dry_run:
             _flush_pending_new(force=True)
             if link_upserts:
-                _flush_links(db, link_upserts)
+                _flush_links_resolved(link_upserts)
 
             if deactivate_missing_links and seen_scopes:
                 for (stype, did), seen_ids in seen_scopes.items():
@@ -519,20 +600,21 @@ def reconcile_unified_assets(
                             affected_asset_ids.add(link.asset_id)
 
             if affected_asset_ids:
+                real_ids = {_resolve_asset_id(int(aid)) for aid in affected_asset_ids}
                 rows = (
                     db.query(
                         UnifiedAssetLink.asset_id,
                         func.count(UnifiedAssetLink.id),
                     )
                     .filter(
-                        UnifiedAssetLink.asset_id.in_(affected_asset_ids),
+                        UnifiedAssetLink.asset_id.in_(real_ids),
                         UnifiedAssetLink.is_active.is_(True),
                     )
                     .group_by(UnifiedAssetLink.asset_id)
                     .all()
                 )
                 counts = {aid: int(cnt) for aid, cnt in rows}
-                for aid in affected_asset_ids:
+                for aid in real_ids:
                     asset = index.assets.get(aid) or db.get(UnifiedAsset, aid)
                     if asset:
                         asset.source_count = counts.get(aid, 0)

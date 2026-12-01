@@ -108,6 +108,15 @@ def normalize_hostname(value: Any) -> str:
     return short or text
 
 
+_UNUSABLE_MACS = frozenset(
+    {
+        "00:00:00:00:00:00",
+        "FF:FF:FF:FF:FF:FF",
+        "EE:EE:EE:EE:EE:EE",
+    }
+)
+
+
 def normalize_mac(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).strip().upper()
     if not text:
@@ -121,6 +130,8 @@ def normalize_mac(value: Any) -> str:
         if len(parts) == 3:
             hexs = "".join(parts)
             raw = ":".join(hexs[i : i + 2] for i in range(0, 12, 2))
+    if raw in _UNUSABLE_MACS or raw.startswith("01:00:5E"):
+        return ""
     return raw
 
 
