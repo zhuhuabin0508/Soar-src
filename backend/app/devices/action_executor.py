@@ -473,6 +473,61 @@ def _validate_action_params(action: DeviceAction, params: dict[str, Any]) -> Non
         validate_ip_expression(str(value), label, allow_wildcard=False)
 
 
+def _execute_jiaotu_sync_action(
+    device: Device,
+    action: DeviceAction,
+    *,
+    source: str,
+    user_id: Optional[int],
+) -> dict[str, Any]:
+    """椒图资产同步动作：派发 Celery 同步任务，不直接调用设备 HTTP。"""
+    if (device.auth_type or "") != "jiaotu":
+        return {
+            "success": False,
+            "status_code": None,
+            "response_body": None,
+            "error": "椒图资产同步动作仅支持 auth_type=jiaotu 的设备",
+            "latency_ms": 0,
+        }
+    try:
+        from app.tasks.jiaotu_asset_tasks import (
+            sync_jiaotu_assets,
+            sync_jiaotu_assets_chunked,
+        )
+
+        if source == "manual_test":
+            # 设备动作测试只同步 1 台，避免误触发全量拉取
+            task = sync_jiaotu_assets.delay([device.id], int(user_id or 0), "full", 1)
+            mode = "test"
+            message = "椒图资产同步已派发（测试仅同步 1 台主机）"
+        else:
+            task = sync_jiaotu_assets_chunked.delay([device.id], int(user_id or 0), "full")
+            mode = "full"
+            message = "椒图资产全量同步已派发（分批续跑）"
+        task_id = str(getattr(task, "id", "") or "")
+        logger.info(
+            "椒图资产同步动作已派发: device=%s action=%s task=%s mode=%s",
+            device.id, action.id, task_id, mode,
+        )
+        return {
+            "success": True,
+            "status_code": None,
+            "response_body": {"task_id": task_id, "mode": mode, "message": message},
+            "error": None,
+            "latency_ms": 0,
+        }
+    except Exception as exc:  # noqa: BLE001
+        msg = f"{type(exc).__name__}: {exc}"
+        logger.warning("椒图资产同步动作派发失败: device=%s err=%s", device.id, msg)
+        return {
+            "success": False,
+            "status_code": None,
+            "response_body": None,
+            "error": msg,
+            "latency_ms": 0,
+        }
+
+
 def execute_device_action(
     device: Device,
     action: DeviceAction,
@@ -515,6 +570,11 @@ def execute_device_action(
         }
     """
     params = params or {}
+    # 椒图资产同步是平台侧 Celery 任务，不是设备 HTTP 动作，单独分流
+    if (action.action_type or "") == "sync_asset":
+        return _execute_jiaotu_sync_action(
+            device, action, source=source, user_id=user_id
+        )
     # 参数格式硬拦截：IP/CIDR 类参数非法时直接失败，不向设备下发
     try:
         _validate_action_params(action, params)

@@ -22,6 +22,21 @@ def _params(items: list[dict[str, Any]]) -> str:
 
 JIAOTU_ACTIONS: list[dict[str, Any]] = [
     {
+        "name": "椒图-同步资产",
+        "action_type": "sync_asset",
+        "http_method": "POST",
+        "api_path": "",
+        "params_schema": "[]",
+        "headers": "{}",
+        "body_template": "",
+        "auth_type": "inherit",
+        "description": "触发椒图主机清单与资产明细同步（Celery 任务）：设备动作测试仅同步 1 台，正式执行走全量分批续跑。",
+        "category": "query",
+        "risk_level": "readonly",
+        "version": 1,
+        "example_payload": "{}",
+    },
+    {
         "name": "椒图-服务器列表",
         "action_type": "custom",
         "http_method": "POST",
@@ -141,13 +156,14 @@ def ensure_jiaotu_actions(db: Session, device_ids: list[int] | None = None) -> i
     added = 0
     for device in devices:
         existing = {
-            row[0]
-            for row in db.query(DeviceAction.api_path)
+            (row[0] or "", row[1] or "")
+            for row in db.query(DeviceAction.api_path, DeviceAction.action_type)
             .filter(DeviceAction.device_id == device.id)
             .all()
         }
         for spec in JIAOTU_ACTIONS:
-            if spec["api_path"] in existing:
+            key = (spec["api_path"], spec["action_type"])
+            if key in existing:
                 continue
             db.add(
                 DeviceAction(
@@ -169,7 +185,7 @@ def ensure_jiaotu_actions(db: Session, device_ids: list[int] | None = None) -> i
                     example_response=spec.get("example_response"),
                 )
             )
-            existing.add(spec["api_path"])
+            existing.add(key)
             added += 1
     if added:
         db.commit()

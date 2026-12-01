@@ -10,15 +10,21 @@ from app.models.device import Device, DeviceAction
 
 
 def test_jiaotu_action_specs():
-    assert len(JIAOTU_ACTIONS) == 6
+    assert len(JIAOTU_ACTIONS) == 7
+    sync_specs = [spec for spec in JIAOTU_ACTIONS if spec["action_type"] == "sync_asset"]
+    assert len(sync_specs) == 1
     paths = [spec["api_path"] for spec in JIAOTU_ACTIONS]
-    assert len(set(paths)) == 6
+    assert len(set(paths)) == 7
     for spec in JIAOTU_ACTIONS:
-        assert spec["auth_type"] == "jiaotu"
         assert spec["category"] == "query"
         assert spec["risk_level"] == "readonly"
         json.loads(spec["params_schema"])
         json.loads(spec["headers"])
+        if spec["action_type"] == "sync_asset":
+            assert spec["auth_type"] == "inherit"
+            assert spec["api_path"] == ""
+            continue
+        assert spec["auth_type"] == "jiaotu"
         rendered = re.sub(r"\{\{\w+\}\}", "1", spec["body_template"])
         json.loads(rendered)
 
@@ -114,3 +120,52 @@ def test_execute_jiaotu_action_business_error(monkeypatch):
     assert result["success"] is False
     assert "椒图业务错误" in result["error"]
     assert "身份认证非法" in result["error"]
+
+
+def test_execute_jiaotu_sync_action(monkeypatch):
+    import app.tasks.jiaotu_asset_tasks as tasks
+
+    calls = {}
+
+    class FakeTask:
+        id = "task-1"
+
+    class FakeDelay:
+        def __init__(self, key):
+            self.key = key
+
+        def delay(self, *args, **kwargs):
+            calls[self.key] = args
+            return FakeTask()
+
+    monkeypatch.setattr(tasks, "sync_jiaotu_assets_chunked", FakeDelay("full"))
+    monkeypatch.setattr(tasks, "sync_jiaotu_assets", FakeDelay("test"))
+
+    action = DeviceAction(
+        device_id=14,
+        name="椒图-同步资产",
+        action_type="sync_asset",
+        http_method="POST",
+        api_path="",
+        params_schema="[]",
+        headers="{}",
+        body_template="",
+        auth_type="inherit",
+        enabled=True,
+        category="query",
+        risk_level="readonly",
+    )
+
+    full = action_executor.execute_device_action(
+        _device(), action, {}, db=None, skip_log=True, source="workflow", user_id=7
+    )
+    assert full["success"] is True
+    assert full["response_body"]["mode"] == "full"
+    assert calls["full"] == ([14], 7, "full")
+
+    test = action_executor.execute_device_action(
+        _device(), action, {}, db=None, skip_log=True, source="manual_test", user_id=7
+    )
+    assert test["success"] is True
+    assert test["response_body"]["mode"] == "test"
+    assert calls["test"] == ([14], 7, "full", 1)

@@ -85,6 +85,7 @@ export const ACTION_TYPES = [
   { value: 'isolate_endpoint', label: '隔离终端' },
   { value: 'add_ioc', label: '添加 IOC' },
   { value: 'delete_ioc', label: '删除 IOC' },
+  { value: 'sync_asset', label: '资产同步' },
   { value: 'custom', label: '自定义' },
 ]
 
