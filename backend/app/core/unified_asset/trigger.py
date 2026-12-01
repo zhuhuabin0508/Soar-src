@@ -24,6 +24,8 @@ def trigger_reconcile(
     dry_run: bool,
     deactivate_missing_links: bool,
     async_run: bool,
+    actor_user_id: int = 0,
+    actor_username: str = "system",
 ) -> dict[str, Any]:
     if dry_run:
         db_dry = SessionLocal()
@@ -35,6 +37,8 @@ def trigger_reconcile(
                 trigger="manual",
                 dry_run=True,
                 deactivate_missing_links=False,
+                actor_user_id=actor_user_id,
+                actor_username=actor_username,
             )
             return {"mode": "dry_run", **result}
         finally:
@@ -50,6 +54,8 @@ def trigger_reconcile(
                 dry_run=False,
                 deactivate_missing_links=deactivate_missing_links,
                 raise_on_error=True,
+                actor_user_id=actor_user_id,
+                actor_username=actor_username,
             )
         except ReconcileError as exc:
             return {

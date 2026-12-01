@@ -21,6 +21,25 @@ python scripts/reconcile_unified_assets_cli.py
 
 菜单 **资产管理 → 统一资产**（`/assets/unified`）：可查看概览、列表、演练/执行归集。
 
+## 演练记录（Docker `soar-backend-dev`，dry-run）
+
+| 指标 | 值 |
+|------|-----|
+| hosts | 41,500 |
+| terminals | 25,322 |
+| networks | 201,335 |
+| eips | 58,620 |
+| matched | 133,793 |
+| created | 192,984 |
+| conflicts | 85 |
+| ip_ambiguous_skipped | 24,112 |
+| duration_ms | 104,831 (~105s) |
+| peak_rss_mb | 716 |
+
+命令：`cd /app && PYTHONPATH=/app python scripts/reconcile_unified_assets_cli.py --dry-run`
+
+**待做**：正式归集 → 立即二次归集（`created≈0`）→ SQL 抽查（见下）。
+
 ## 核对 SQL（示例）
 
 ```sql

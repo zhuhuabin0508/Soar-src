@@ -52,6 +52,31 @@ class SourceRecord:
     raw: dict = field(default_factory=dict)
 
 
+def is_usable_host_ip(value: str) -> bool:
+    """主机类匹配用：排除回环/组播/广播/0.0.0.0。"""
+    if not value or "/" in value:
+        return False
+    try:
+        addr = ipaddress.ip_address(value)
+    except ValueError:
+        return False
+    if addr.is_loopback or addr.is_multicast or addr.is_link_local or addr.is_reserved:
+        return False
+    if str(addr) in ("0.0.0.0", "255.255.255.255"):
+        return False
+    return True
+
+
+def normalize_cidr(value: Any) -> str:
+    text = unicodedata.normalize("NFKC", str(value or "")).strip()
+    if not text:
+        return ""
+    try:
+        return str(ipaddress.ip_network(text, strict=False))
+    except ValueError:
+        return ""
+
+
 def normalize_ip(value: Any) -> str:
     text = unicodedata.normalize("NFKC", str(value or "")).strip()
     if not text:
@@ -68,9 +93,10 @@ def normalize_ip(value: Any) -> str:
     if text.count(":") == 1 and text.replace(":", "").replace(".", "").isdigit():
         text = text.split(":", 1)[0]
     try:
-        return str(ipaddress.ip_address(text))
+        ip = str(ipaddress.ip_address(text))
     except ValueError:
         return ""
+    return ip if is_usable_host_ip(ip) else ""
 
 
 def normalize_hostname(value: Any) -> str:
@@ -134,7 +160,11 @@ def _dedupe_ips(*values: Any) -> list[str]:
                     seen.add(ip)
                     out.append(ip)
             continue
-        ip = normalize_ip(val)
+        s = unicodedata.normalize("NFKC", str(val or "")).strip()
+        if "/" in s:
+            ip = normalize_cidr(s)
+        else:
+            ip = normalize_ip(s)
         if ip and ip not in seen:
             seen.add(ip)
             out.append(ip)
@@ -148,7 +178,7 @@ def extract_ips_from_raw(raw: dict, source_type: str) -> list[str]:
         return _dedupe_ips(raw.get("ip_address"), raw.get("floatip_address"))
     if source_type == "e_government_network":
         ips = _dedupe_ips(raw.get("ip_address"))
-        cidr = unicodedata.normalize("NFKC", str(raw.get("cidr") or "")).strip()
+        cidr = normalize_cidr(raw.get("cidr"))
         if cidr and cidr not in ips:
             ips.append(cidr)
         return ips

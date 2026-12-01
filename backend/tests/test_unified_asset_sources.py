@@ -2,6 +2,8 @@
 from app.core.unified_asset_sources import (
     extract_mac_from_raw,
     extract_ips_from_raw,
+    is_usable_host_ip,
+    normalize_cidr,
     normalize_hostname,
     normalize_ip,
     normalize_mac,
@@ -34,6 +36,15 @@ def test_extract_mac_qingteng_network_cards_json_string():
 
 def test_extract_mac_qingteng_network_cards_invalid_json():
     assert extract_mac_from_raw({"network_cards": "not-json"}, "qingteng_host") == ""
+
+
+def test_normalize_ip_rejects_loopback():
+    assert normalize_ip("127.0.0.1") == ""
+    assert is_usable_host_ip("127.0.0.1") is False
+
+
+def test_normalize_cidr_slash():
+    assert normalize_cidr("10.0.0.0/24") == "10.0.0.0/24"
 
 
 def test_extract_ips_gov_network_cidr():

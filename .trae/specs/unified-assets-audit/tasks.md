@@ -2,6 +2,21 @@
 
 关联报告：`.trae/specs/unified-assets-audit/spec.md`
 
+## 实现进度（2026-12-01，分支 `feature/unified-assets`）
+
+| Task | 状态 | 备注 |
+|------|------|------|
+| 1–3 P0 | ✅ | 代码+单测（部分集成测待补） |
+| 4–5 P1 | ✅ | dry-run/异常透出 |
+| 6 | ⚠️ | 500 批 flush、`peak_rss_mb`；无 10 万分片 |
+| 7–8 | ✅ | 椒图触发、建表校验 |
+| 9–10 | ⚠️ | 置信度、列表瘦字段；无 unified 表 trgm |
+| 11 | ⚠️ | M6 查询 501；策略 PUT/POST 501 |
+| 12 | ⚠️ | 白名单、`device_ids`、操作人审计、CIDR/脏 IP |
+| 13 | ⚠️ | `test_unified_asset_api.py` 已加 |
+| 14 | ❌ | 需在**有数据**库执行 CLI/页面并填 `rehearsal.md` |
+| M3–M5/M8/MV | ❌ | 见主方案里程碑 |
+
 ## 审批门禁
 
 - 当前阶段：审核完成，等待批准进入修复。

@@ -12,6 +12,7 @@ from app.core.unified_asset.read import (
 from app.core.unified_asset.trigger import ReconcileDispatchError, trigger_reconcile
 from app.database import get_db
 from app.dependencies import require_permission
+from app.models.user import User
 from app.schemas.unified_asset import ReconcileRequest
 
 router = APIRouter(prefix="/unified-asset-sync", tags=["unified-asset-sync"])
@@ -21,6 +22,7 @@ router = APIRouter(prefix="/unified-asset-sync", tags=["unified-asset-sync"])
 def unified_asset_sync_reconcile(
     body: ReconcileRequest,
     db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "edit")),
 ) -> dict:
     """手动触发归集。"""
     source_types = body.source_types or None
@@ -33,6 +35,8 @@ def unified_asset_sync_reconcile(
             dry_run=body.dry_run,
             deactivate_missing_links=body.deactivate_missing_links,
             async_run=body.async_run,
+            actor_user_id=int(user.id),
+            actor_username=user.username or "",
         )
     except ReconcileDispatchError as exc:
         raise HTTPException(
@@ -82,3 +86,21 @@ def unified_asset_sync_policies(
 ) -> dict:
     """M5 补齐默认策略后返回；当前仅列出已有行。"""
     return list_sync_policies(db, device_id=device_id)
+
+
+@router.put(
+    "/policies/{policy_id}",
+    dependencies=[Depends(require_permission("asset_discovery", "edit"))],
+)
+def unified_asset_sync_policy_update(policy_id: int) -> None:
+    _ = policy_id
+    raise HTTPException(status_code=501, detail="同步策略写接口依赖 M5，尚未实现")
+
+
+@router.post(
+    "/policies/{policy_id}/run",
+    dependencies=[Depends(require_permission("asset_discovery", "edit"))],
+)
+def unified_asset_sync_policy_run(policy_id: int) -> None:
+    _ = policy_id
+    raise HTTPException(status_code=501, detail="策略即时执行依赖 M5，尚未实现")

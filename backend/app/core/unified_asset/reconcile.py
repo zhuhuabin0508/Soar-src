@@ -3,6 +3,11 @@ from __future__ import annotations
 
 import logging
 import time
+
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None  # type: ignore[misc, assignment]
 from datetime import timedelta
 from typing import Any
 
@@ -14,6 +19,7 @@ from app.core.timezone import beijing_now
 from app.core.unified_asset.constants import RECONCILE_RUNNING_MUTEX_HOURS
 from app.core.unified_asset.sources import (
     SourceRecord,
+    is_usable_host_ip,
     iter_source_records,
     normalize_hostname,
     normalize_mac,
@@ -76,6 +82,14 @@ def _match_group(asset_kind: str) -> str:
 
 
 def _pick_primary_ip(ips: list[str]) -> str:
+    for ip in ips:
+        if "/" in ip:
+            continue
+        if is_usable_host_ip(ip):
+            return ip
+    for ip in ips:
+        if "/" not in ip and ip:
+            return ip
     return ips[0] if ips else ""
 
 
@@ -277,6 +291,8 @@ def reconcile_unified_assets(
     dry_run: bool = False,
     deactivate_missing_links: bool = False,
     raise_on_error: bool = False,
+    actor_user_id: int = 0,
+    actor_username: str = "system",
 ) -> dict[str, Any]:
     """归集入口。``deactivate_missing_links`` 仅在全量主机清单对齐成功后开启。"""
     if not dry_run and _running_reconcile_blocks(db):
@@ -533,8 +549,8 @@ def reconcile_unified_assets(
             try:
                 log_audit(
                     db,
-                    user_id=0,
-                    username="system",
+                    user_id=int(actor_user_id or 0),
+                    username=(actor_username or "system"),
                     action="reconcile",
                     resource_type="unified_asset",
                     detail=f"trigger={trigger} status={status} stats={stats}",
@@ -547,6 +563,13 @@ def reconcile_unified_assets(
         else:
             stats["duration_ms"] = int((time.perf_counter() - started) * 1000)
             db.rollback()
+
+        if resource is not None:
+            try:
+                rss = int(resource.getrusage(resource.RUSAGE_SELF).ru_maxrss)
+                stats["peak_rss_mb"] = rss // (1024 * 1024) if rss > 10_000_000 else rss // 1024
+            except Exception:  # noqa: BLE001
+                pass
 
         out = {
             "status": run.status if run else "dry_run",

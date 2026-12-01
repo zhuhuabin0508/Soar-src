@@ -46,3 +46,22 @@ def test_match_confidence_levels():
     assert _match_confidence("name", False) == "low"
     assert _match_confidence("mac", True) == "medium"
     assert _match_confidence("ip", True) == "low"
+
+
+def test_refresh_dynamic_newer_online_wins():
+    asset = UnifiedAsset(
+        status="online",
+        last_online_time="2026-01-05 00:00:00",
+    )
+    _refresh_dynamic(
+        asset,
+        _rec(status="offline", last_online_time="2026-01-04 00:00:00"),
+    )
+    assert asset.status == "online"
+
+
+def test_pick_primary_ip_prefers_unicast():
+    from app.core.unified_asset.reconcile import _pick_primary_ip
+
+    assert _pick_primary_ip(["10.0.0.0/24", "10.0.0.5"]) == "10.0.0.5"
+    assert _pick_primary_ip(["127.0.0.1", "192.168.1.1"]) == "192.168.1.1"

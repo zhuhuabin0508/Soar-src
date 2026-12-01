@@ -182,7 +182,7 @@ def get_unified_asset_detail(db: Session, asset_id: int) -> dict | None:
         .all()
     )
     data["sources"] = [x.to_dict() for x in links]
-    data["fact_counts"] = {}  # M3
+    data["facts_available"] = False
     return data
 
 

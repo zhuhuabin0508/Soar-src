@@ -48,6 +48,8 @@ class UnifiedAsset(Base):
         Index("ix_unified_assets_hostname", "name"),
         Index("ix_unified_assets_department", "department"),
         Index("ix_unified_assets_last_seen", "last_seen_at"),
+        Index("ix_unified_assets_kind_ip", "asset_kind", "primary_ip"),
+        Index("ix_unified_assets_kind_name", "asset_kind", "name"),
     )
 
     id = Column(Integer, primary_key=True, autoincrement=True)
