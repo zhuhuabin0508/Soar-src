@@ -1,0 +1,481 @@
+"""统一资产归集：来源记录匹配、去重、写入 link。"""
+from __future__ import annotations
+
+import logging
+import time
+from datetime import timedelta
+from typing import Any
+
+from sqlalchemy import func
+from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy.orm import Session
+
+from app.core.timezone import beijing_now
+from app.core.unified_asset.constants import RECONCILE_RUNNING_MUTEX_HOURS
+from app.core.unified_asset.sources import (
+    SourceRecord,
+    iter_source_records,
+    normalize_hostname,
+    normalize_mac,
+    record_is_processable,
+)
+from app.models.unified_asset import UnifiedAsset, UnifiedAssetLink
+from app.models.unified_asset_sync import UnifiedAssetReconcileRun
+
+logger = logging.getLogger(__name__)
+
+_FLUSH_SIZE = 500
+_HOST_GROUP = frozenset({"host", "terminal"})
+
+_STR_FIELDS = (
+    "name",
+    "primary_ip",
+    "mac",
+    "os_type",
+    "os_name",
+    "os_version",
+    "arch",
+    "status",
+    "last_online_time",
+    "department",
+    "owner",
+    "business_group",
+    "location",
+    "agent_version",
+)
+
+
+def _match_group(asset_kind: str) -> str:
+    if asset_kind in _HOST_GROUP:
+        return "host_terminal"
+    if asset_kind == "network":
+        return "network"
+    return "elastic_ip"
+
+
+def _pick_primary_ip(ips: list[str]) -> str:
+    return ips[0] if ips else ""
+
+
+def _merge_attrs(asset: UnifiedAsset, rec: SourceRecord) -> None:
+    attrs = dict(asset.attributes or {})
+    sources = dict(attrs.get("sources") or {})
+    sources[rec.source_type] = {
+        "device_id": rec.device_id,
+        "device_name": rec.device_name,
+        "source_key": rec.source_key,
+        "status": rec.status,
+        "ips": rec.ips[:8],
+    }
+    attrs["sources"] = sources
+    asset.attributes = attrs
+
+
+def _fill_empty(asset: UnifiedAsset, rec: SourceRecord) -> None:
+    for col in _STR_FIELDS:
+        cur = (getattr(asset, col, None) or "").strip() if isinstance(getattr(asset, col, None), str) else getattr(asset, col, None)
+        if cur:
+            continue
+        val = getattr(rec, col, "")
+        if isinstance(val, str) and val.strip():
+            setattr(asset, col, val.strip())
+    if not (asset.ips or []):
+        asset.ips = list(rec.ips)
+    elif rec.ips:
+        merged = list(asset.ips or [])
+        seen = set(merged)
+        for ip in rec.ips:
+            if ip not in seen:
+                seen.add(ip)
+                merged.append(ip)
+        asset.ips = merged
+    if not (asset.primary_ip or "").strip() and rec.ips:
+        asset.primary_ip = _pick_primary_ip(rec.ips)
+    if not (asset.name or "").strip() and rec.name:
+        asset.name = rec.name
+    _merge_attrs(asset, rec)
+
+
+def _snapshot(rec: SourceRecord) -> dict:
+    return {
+        "primary_ip": _pick_primary_ip(rec.ips),
+        "hostname": rec.name,
+        "mac": rec.mac,
+        "source_key": rec.source_key,
+        "source_type": rec.source_type,
+        "device_id": rec.device_id,
+    }
+
+
+def _asset_rank(asset: UnifiedAsset) -> tuple[int, int, int]:
+    status = (asset.status or "").lower()
+    online = 0 if status == "online" else 1
+    kind = 0 if (asset.asset_kind or "") == "host" else 1
+    return (online, kind, int(asset.id or 0))
+
+
+def _choose_asset(candidates: list[UnifiedAsset]) -> tuple[UnifiedAsset, bool]:
+    """返回选中资产与是否冲突（多个候选）。"""
+    if not candidates:
+        raise ValueError("empty candidates")
+    if len(candidates) == 1:
+        return candidates[0], False
+    ordered = sorted(candidates, key=_asset_rank)
+    return ordered[0], True
+
+
+class _MatchIndex:
+    """内存匹配索引；新建资产后须及时 register。"""
+
+    def __init__(self, assets: list[UnifiedAsset]) -> None:
+        self.assets: dict[int, UnifiedAsset] = {a.id: a for a in assets}
+        self.mac: dict[str, list[int]] = {}
+        self.ip: dict[str, list[int]] = {}
+        self.name: dict[str, list[int]] = {}
+        for asset in assets:
+            self.register(asset)
+
+    def register(self, asset: UnifiedAsset) -> None:
+        if not asset.id:
+            return
+        self.assets[asset.id] = asset
+        group = _match_group(asset.asset_kind or "host")
+        mac = normalize_mac(asset.mac)
+        if mac and group == "host_terminal":
+            self.mac.setdefault(mac, []).append(asset.id)
+        for ip in list(asset.ips or []) + ([asset.primary_ip] if asset.primary_ip else []):
+            ip = (ip or "").strip()
+            if not ip:
+                continue
+            bucket = self.ip.setdefault(f"{group}:{ip}", [])
+            if asset.id not in bucket:
+                bucket.append(asset.id)
+        name = normalize_hostname(asset.name)
+        if name:
+            bucket = self.name.setdefault(f"{group}:{name}", [])
+            if asset.id not in bucket:
+                bucket.append(asset.id)
+
+    def candidates_mac(self, rec: SourceRecord) -> list[UnifiedAsset]:
+        mac = normalize_mac(rec.mac)
+        if not mac:
+            return []
+        return [self.assets[i] for i in self.mac.get(mac, []) if i in self.assets]
+
+    def candidates_ip(self, rec: SourceRecord) -> list[UnifiedAsset]:
+        group = _match_group(rec.asset_kind)
+        out: list[UnifiedAsset] = []
+        seen: set[int] = set()
+        for ip in rec.ips:
+            for aid in self.ip.get(f"{group}:{ip}", []):
+                if aid in seen:
+                    continue
+                seen.add(aid)
+                if aid in self.assets:
+                    out.append(self.assets[aid])
+        return out
+
+    def candidates_name(self, rec: SourceRecord) -> list[UnifiedAsset]:
+        name = normalize_hostname(rec.name)
+        if not name:
+            return []
+        group = _match_group(rec.asset_kind)
+        return [
+            self.assets[i]
+            for i in self.name.get(f"{group}:{name}", [])
+            if i in self.assets
+        ]
+
+
+def _running_reconcile_blocks(db: Session) -> bool:
+    cutoff = beijing_now() - timedelta(hours=RECONCILE_RUNNING_MUTEX_HOURS)
+    row = (
+        db.query(UnifiedAssetReconcileRun)
+        .filter(
+            UnifiedAssetReconcileRun.status == "running",
+            UnifiedAssetReconcileRun.started_at >= cutoff,
+        )
+        .first()
+    )
+    return row is not None
+
+
+def reconcile_unified_assets(
+    db: Session,
+    *,
+    source_types: list[str] | None = None,
+    device_ids: list[int] | None = None,
+    trigger: str = "manual",
+    dry_run: bool = False,
+    deactivate_missing_links: bool = False,
+) -> dict[str, Any]:
+    """归集入口。``deactivate_missing_links`` 仅在全量主机清单对齐成功后开启。"""
+    if not dry_run and _running_reconcile_blocks(db):
+        return {"status": "skipped", "reason": "已有归集任务运行中"}
+
+    from app.core.audit import log_audit  # 局部导入避免循环
+
+    started = time.perf_counter()
+    stats = {
+        "hosts": 0,
+        "terminals": 0,
+        "networks": 0,
+        "eips": 0,
+        "matched": 0,
+        "created": 0,
+        "conflicts": 0,
+        "links": 0,
+        "skipped": 0,
+        "duration_ms": 0,
+        "dry_run": dry_run,
+    }
+    run: UnifiedAssetReconcileRun | None = None
+    if not dry_run:
+        run = UnifiedAssetReconcileRun(trigger=trigger, status="running", stats=stats)
+        db.add(run)
+        db.flush()
+
+    try:
+        assets = db.query(UnifiedAsset).all()
+        index = _MatchIndex(assets)
+        link_rows = db.query(UnifiedAssetLink).all()
+        link_map = {(l.source_type, l.source_id): l for l in link_rows}
+
+        new_assets: list[UnifiedAsset] = []
+        link_upserts: list[dict] = []
+        link_updates: list[UnifiedAssetLink] = []
+        seen_scopes: dict[tuple[str, int], set[str]] = {}
+        affected_asset_ids: set[int] = set()
+        now = beijing_now()
+
+        def _scope_key(rec: SourceRecord) -> tuple[str, int]:
+            return (rec.source_type, int(rec.device_id or 0))
+
+        for rec in iter_source_records(db, source_types=source_types, device_ids=device_ids):
+            if not record_is_processable(rec):
+                stats["skipped"] += 1
+                continue
+            sk = _scope_key(rec)
+            seen_scopes.setdefault(sk, set()).add(rec.source_id)
+
+            if rec.asset_kind == "host":
+                stats["hosts"] += 1
+            elif rec.asset_kind == "terminal":
+                stats["terminals"] += 1
+            elif rec.asset_kind == "network":
+                stats["networks"] += 1
+            elif rec.asset_kind == "elastic_ip":
+                stats["eips"] += 1
+
+            match_method = ""
+            match_note = ""
+            conflict = False
+            asset: UnifiedAsset | None = None
+
+            link = link_map.get((rec.source_type, rec.source_id))
+            if link is not None and link.asset_id in index.assets:
+                asset = index.assets[link.asset_id]
+                match_method = "link"
+                stats["matched"] += 1
+            else:
+                for method, getter in (
+                    ("mac", index.candidates_mac),
+                    ("ip", index.candidates_ip),
+                    ("name", index.candidates_name),
+                ):
+                    cands = getter(rec)
+                    cands = [c for c in cands if _match_group(c.asset_kind or "") == _match_group(rec.asset_kind)]
+                    if not cands:
+                        continue
+                    asset, conflict = _choose_asset(cands)
+                    match_method = method
+                    stats["matched"] += 1
+                    if conflict:
+                        stats["conflicts"] += 1
+                        match_note = f"多候选命中，取 asset_id={asset.id}"
+                    break
+
+            created = False
+            if asset is None:
+                created = True
+                stats["created"] += 1
+                match_method = "create"
+                primary = _pick_primary_ip(rec.ips)
+                asset = UnifiedAsset(
+                    asset_kind=rec.asset_kind,
+                    name=rec.name or primary or rec.source_key,
+                    primary_ip=primary,
+                    ips=list(rec.ips),
+                    mac=rec.mac or "",
+                    os_type=rec.os_type,
+                    os_name=rec.os_name,
+                    os_version=rec.os_version,
+                    arch=rec.arch,
+                    status=rec.status,
+                    last_online_time=rec.last_online_time,
+                    department=rec.department,
+                    owner=rec.owner,
+                    business_group=rec.business_group,
+                    location=rec.location,
+                    agent_version=rec.agent_version,
+                    source_count=0,
+                    first_seen_at=now,
+                    last_seen_at=now,
+                )
+                _merge_attrs(asset, rec)
+                new_assets.append(asset)
+            else:
+                if rec.asset_kind == "terminal" and (asset.asset_kind or "") == "host":
+                    pass
+                elif rec.asset_kind == "host" and (asset.asset_kind or "") == "terminal":
+                    asset.asset_kind = "host"
+                _fill_empty(asset, rec)
+                asset.last_seen_at = now
+                if match_note:
+                    pass
+
+            if dry_run:
+                continue
+
+            if asset.id is None:
+                db.add(asset)
+                db.flush()
+                index.register(asset)
+
+            affected_asset_ids.add(int(asset.id))
+
+            link_payload = {
+                "asset_id": asset.id,
+                "source_type": rec.source_type,
+                "source_id": rec.source_id,
+                "device_id": rec.device_id,
+                "device_name": rec.device_name,
+                "source_key": rec.source_key,
+                "match_method": match_method,
+                "match_confidence": "high" if not conflict else "medium",
+                "match_note": match_note,
+                "is_active": True,
+                "last_seen_at": now,
+                "last_synced_at": now,
+                "raw_snapshot": _snapshot(rec),
+                "updated_at": now,
+            }
+            if link is None:
+                link_payload["first_seen_at"] = now
+                link_upserts.append(link_payload)
+                stats["links"] += 1
+            else:
+                for key, val in link_payload.items():
+                    setattr(link, key, val)
+                link_updates.append(link)
+
+            if len(link_upserts) >= _FLUSH_SIZE:
+                _flush_links(db, link_upserts)
+                link_upserts.clear()
+
+        if not dry_run:
+            if new_assets:
+                db.add_all(new_assets)
+                db.flush()
+                for a in new_assets:
+                    index.register(a)
+            if link_upserts:
+                _flush_links(db, link_upserts)
+
+            if deactivate_missing_links and seen_scopes:
+                for (stype, did), seen_ids in seen_scopes.items():
+                    q = db.query(UnifiedAssetLink).filter(
+                        UnifiedAssetLink.source_type == stype,
+                        UnifiedAssetLink.device_id == did,
+                        UnifiedAssetLink.is_active.is_(True),
+                    )
+                    for link in q:
+                        if link.source_id not in seen_ids:
+                            link.is_active = False
+                            affected_asset_ids.add(link.asset_id)
+
+            if affected_asset_ids:
+                rows = (
+                    db.query(
+                        UnifiedAssetLink.asset_id,
+                        func.count(UnifiedAssetLink.id),
+                    )
+                    .filter(
+                        UnifiedAssetLink.asset_id.in_(affected_asset_ids),
+                        UnifiedAssetLink.is_active.is_(True),
+                    )
+                    .group_by(UnifiedAssetLink.asset_id)
+                    .all()
+                )
+                counts = {aid: int(cnt) for aid, cnt in rows}
+                for aid in affected_asset_ids:
+                    asset = index.assets.get(aid) or db.get(UnifiedAsset, aid)
+                    if asset:
+                        asset.source_count = counts.get(aid, 0)
+
+            status = "success"
+            if stats["skipped"] or stats["conflicts"]:
+                status = "partial"
+            stats["duration_ms"] = int((time.perf_counter() - started) * 1000)
+            if run:
+                run.status = status
+                run.stats = stats
+                run.finished_at = beijing_now()
+            db.commit()
+            try:
+                log_audit(
+                    db,
+                    user_id=0,
+                    username="system",
+                    action="reconcile",
+                    resource_type="unified_asset",
+                    detail=f"trigger={trigger} status={status} stats={stats}",
+                    ip_address=None,
+                    result=status,
+                )
+                db.commit()
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("归集审计写入失败: %s", exc)
+        else:
+            stats["duration_ms"] = int((time.perf_counter() - started) * 1000)
+
+        return {"status": run.status if run else "dry_run", "stats": stats, "run_id": run.id if run else None}
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.exception("归集失败: %s", exc)
+        if run:
+            try:
+                run.status = "failed"
+                run.error = str(exc)[:2000]
+                run.finished_at = beijing_now()
+                run.stats = stats
+                db.add(run)
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
+        return {"status": "failed", "error": str(exc), "stats": stats}
+
+
+def _flush_links(db: Session, rows: list[dict]) -> None:
+    if not rows:
+        return
+    stmt = insert(UnifiedAssetLink).values(rows)
+    excluded = stmt.excluded
+    stmt = stmt.on_conflict_do_update(
+        index_elements=["source_type", "source_id"],
+        set_={
+            "asset_id": excluded.asset_id,
+            "device_id": excluded.device_id,
+            "device_name": excluded.device_name,
+            "source_key": excluded.source_key,
+            "match_method": excluded.match_method,
+            "match_confidence": excluded.match_confidence,
+            "match_note": excluded.match_note,
+            "is_active": excluded.is_active,
+            "last_seen_at": excluded.last_seen_at,
+            "last_synced_at": excluded.last_synced_at,
+            "raw_snapshot": excluded.raw_snapshot,
+            "updated_at": excluded.updated_at,
+        },
+    )
+    db.execute(stmt)
