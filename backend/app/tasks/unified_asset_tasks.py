@@ -1,11 +1,11 @@
-"""统一资产 Celery 任务：归集、同步策略扫描（后续里程碑补充）。"""
+"""统一资产 Celery 任务：归集、同步策略扫描（策略定时在 M5 补齐）。"""
 from __future__ import annotations
 
 import logging
 
 from app.core.celery_app import celery_app
 from app.core.unified_asset.constants import RECONCILE_TASK_SOFT_TIME_LIMIT, RECONCILE_TASK_TIME_LIMIT
-from app.core.unified_asset.reconcile import reconcile_unified_assets
+from app.core.unified_asset.reconcile import ReconcileError, reconcile_unified_assets
 from app.database import SessionLocal
 
 logger = logging.getLogger(__name__)
@@ -30,12 +30,15 @@ def reconcile_unified_assets_task(
             device_ids=device_ids,
             trigger=trigger,
             deactivate_missing_links=deactivate_missing_links,
+            raise_on_error=True,
         )
         logger.info("归集任务完成 trigger=%s result=%s", trigger, result.get("status"))
         return result
+    except ReconcileError:
+        raise
     except Exception as exc:  # noqa: BLE001
         logger.exception("归集任务异常: %s", exc)
         db.rollback()
-        return {"status": "failed", "error": str(exc)}
+        raise
     finally:
         db.close()

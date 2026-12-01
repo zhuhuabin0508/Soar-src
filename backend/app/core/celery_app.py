@@ -100,7 +100,7 @@ celery_app.conf.beat_schedule = {
     "nightly-unified-asset-reconcile": {
         "task": "reconcile_unified_assets",
         "schedule": crontab(hour=2, minute=30),
-        "kwargs": {"trigger": "scheduled", "deactivate_missing_links": True},
+        "kwargs": {"trigger": "scheduled", "deactivate_missing_links": False},
     },
 }
 

@@ -26,7 +26,7 @@ def unified_asset_sync_reconcile(
     source_types = body.source_types or None
     device_ids = body.device_ids or None
     try:
-        return trigger_reconcile(
+        result = trigger_reconcile(
             db,
             source_types=source_types,
             device_ids=device_ids,
@@ -39,6 +39,12 @@ def unified_asset_sync_reconcile(
             status_code=503,
             detail="归集任务派发失败，请检查 Celery/Redis",
         ) from exc
+    if result.get("mode") == "sync" and result.get("status") == "failed":
+        raise HTTPException(
+            status_code=500,
+            detail=result.get("error") or "归集失败",
+        )
+    return result
 
 
 @router.get(
