@@ -96,6 +96,12 @@ celery_app.conf.beat_schedule = {
         "task": "cleanup_file_receive",
         "schedule": 600.0,
     },
+    # 统一资产：夜间全量归集
+    "nightly-unified-asset-reconcile": {
+        "task": "reconcile_unified_assets",
+        "schedule": crontab(hour=2, minute=30),
+        "kwargs": {"trigger": "scheduled", "deactivate_missing_links": True},
+    },
 }
 
 # 自动发现 app 包下的 tasks 模块（即 app.tasks）
