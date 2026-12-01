@@ -25,6 +25,17 @@ def test_extract_mac_qingteng_network_cards():
     assert extract_mac_from_raw(raw, "qingteng_host") == "00:50:56:36:35:BB"
 
 
+def test_extract_mac_qingteng_network_cards_json_string():
+    import json
+
+    raw = {"network_cards": json.dumps([{"mac": "00:11:22:33:44:55"}])}
+    assert extract_mac_from_raw(raw, "qingteng_host") == "00:11:22:33:44:55"
+
+
+def test_extract_mac_qingteng_network_cards_invalid_json():
+    assert extract_mac_from_raw({"network_cards": "not-json"}, "qingteng_host") == ""
+
+
 def test_extract_ips_gov_network_cidr():
     raw = {"ip_address": "10.0.0.1", "cidr": "10.0.0.0/24"}
     ips = extract_ips_from_raw(raw, "e_government_network")

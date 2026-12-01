@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import ipaddress
+import json
 import re
 import unicodedata
 from dataclasses import dataclass, field
@@ -97,18 +98,28 @@ def normalize_mac(value: Any) -> str:
     return raw
 
 
+def _coerce_list(value: Any) -> list:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, str) and value.strip():
+        try:
+            parsed = json.loads(value)
+        except (TypeError, ValueError):
+            return []
+        return parsed if isinstance(parsed, list) else []
+    return []
+
+
 def extract_mac_from_raw(raw: dict, source_type: str) -> str:
     if source_type in ("tianqing_endpoint", "jiaotu_host"):
         return normalize_mac(raw.get("mac"))
     if source_type == "qingteng_host":
-        cards = raw.get("network_cards")
-        if isinstance(cards, list):
-            for card in cards:
-                if not isinstance(card, dict):
-                    continue
-                mac = normalize_mac(card.get("mac"))
-                if mac:
-                    return mac
+        for card in _coerce_list(raw.get("network_cards")):
+            if not isinstance(card, dict):
+                continue
+            mac = normalize_mac(card.get("mac"))
+            if mac:
+                return mac
     return ""
 
 
@@ -233,7 +244,7 @@ def _from_qingteng(row: QingtengHostAsset) -> SourceRecord:
         asset_kind="host",
         name=(row.hostname or "").strip(),
         ips=ips,
-        mac=extract_mac_from_raw(raw, "qingteng_host"),
+        mac=extract_mac_from_raw({"network_cards": row.network_cards}, "qingteng_host"),
         os_type=(row.os_type or "").strip(),
         os_name=(row.platform or "").strip(),
         status=status,
