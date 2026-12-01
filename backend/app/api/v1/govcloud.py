@@ -1470,6 +1470,13 @@ def import_govcloud_excel(
         "政务云导入: mode=%s type=%s excel=%d unique=%d live=%d inserted=%d updated=%d deleted=%d consistent=%s",
         import_mode, rtype, len(rows), len(unique_ids), live, inserted, updated, deleted, consistent,
     )
+    from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+    dispatch_reconcile_after_sync(
+        source_types=[rtype_base],
+        full_snapshot=import_mode == "full",
+        trigger="after_import",
+    )
     return {
         "resource_type": rtype,
         "import_mode": import_mode,
@@ -1556,6 +1563,17 @@ def sync_qingteng_hosts(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    if ok_count > 0:
+        from app.core.unified_asset.constants import SOURCE_TYPE_QINGTENG_HOST
+        from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+        ok_device_ids = [r["device_id"] for r in results if r.get("success") and r.get("device_id")]
+        dispatch_reconcile_after_sync(
+            source_types=[SOURCE_TYPE_QINGTENG_HOST],
+            device_ids=ok_device_ids or None,
+            full_snapshot=import_mode == "full" and ok_count == len(devices),
+        )
 
     return {
         "success": ok_count == len(results),
@@ -2166,6 +2184,17 @@ def sync_tianqing_endpoints(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    if ok_count > 0:
+        from app.core.unified_asset.constants import SOURCE_TYPE_TIANQING_ENDPOINT
+        from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+        ok_device_ids = [r["device_id"] for r in results if r.get("success") and r.get("device_id")]
+        dispatch_reconcile_after_sync(
+            source_types=[SOURCE_TYPE_TIANQING_ENDPOINT],
+            device_ids=ok_device_ids or None,
+            full_snapshot=import_mode == "full" and ok_count == len(devices),
+        )
 
     return {
         "success": ok_count == len(results),
