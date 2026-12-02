@@ -169,6 +169,53 @@ def validate_tool_code(code: str) -> None:
     logger.debug("工具代码 AST 审查通过")
 
 
+def make_egress_httpx(allow_hosts: list[str] | None):
+    """包装 httpx：只允许 allow_hosts 内域名发起请求，否则抛异常（code 工具出站白名单）。
+
+    默认 allow_hosts 为空 → 拦截所有外联（安全默认）。code 工具如需外联，
+    在工具配置 http_config 的 _egress_allow 里声明允许的域名。
+    """
+    import httpx as _httpx
+
+    _allow = {h.strip().lower() for h in (allow_hosts or []) if isinstance(h, str)}
+
+    def _check(url: str) -> None:
+        from urllib.parse import urlparse
+
+        host = (urlparse(url).hostname or "").lower()
+        if host not in _allow:
+            raise RuntimeError(
+                f"出站白名单拦截: {host!r} 不在允许列表 {sorted(_allow)}"
+            )
+
+    class _EgressClient(_httpx.AsyncClient):
+        async def request(self, method, url, *args, **kwargs):
+            _check(url)
+            return await super().request(method, url, *args, **kwargs)
+
+    class _EgressHttpX:
+        """httpx 模块的 egress 受限代理（函数式 API 也检查）。"""
+
+        def __init__(self, mod):
+            self._m = mod
+
+        def __getattr__(self, name):
+            if name == "AsyncClient":
+                return _EgressClient
+            attr = getattr(self._m, name)
+            if name in ("get", "post", "put", "delete", "patch", "head", "options", "request", "stream"):
+                def wrapped(url, *args, _n=name, **kwargs):
+                    _check(url)
+                    return getattr(self._m, _n)(url, *args, **kwargs)
+                return wrapped
+            return attr
+
+        def __repr__(self):
+            return f"<egress-restricted-httpx allow={sorted(_allow)}>"
+
+    return _EgressHttpX(_httpx)
+
+
 def build_safe_builtins() -> dict[str, Any]:
     """构造安全的 __builtins__ 字典（白名单）。
 

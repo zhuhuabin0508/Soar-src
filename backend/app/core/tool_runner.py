@@ -1927,11 +1927,13 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         "re": re,
         "ipaddress": ipaddress,
     }
-    # httpx 按需注入（允许工具发起 HTTP 请求，但禁止文件系统/进程操作）
+    # httpx 按需注入（egress 出站白名单：只允许 http_config._egress_allow 内域名；
+    # 未配置则拦截所有外联——防 code 工具数据外带）
     try:
-        import httpx  # noqa: F401
+        from app.core.tool_sandbox import make_egress_httpx
 
-        namespace["httpx"] = httpx
+        _egress_hosts = (getattr(tool, "http_config", None) or {}).get("_egress_allow") or []
+        namespace["httpx"] = make_egress_httpx(_egress_hosts)
     except ImportError:  # pragma: no cover
         logger.debug("httpx 未安装，工具命名空间不注入 httpx")
 
@@ -1940,6 +1942,22 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 工具代码无需关心文件路径，直接调用 read_uploaded_file("报表.xlsx") 即可。
     namespace["save_agent_memory"] = save_agent_memory
     namespace["recall_agent_memory"] = recall_agent_memory
+    # 22 主动发现：apply_tool_request（Agent 主动申请工具→管理员审批→下发挂载）
+    try:
+        from app.core.tool_discovery import apply_tool as _apply_tool_core
+
+        def _apply_tool_request(tool_name: str, reason: str, _agent_id=agent_id):
+            from app.database import SessionLocal as _SL
+
+            s = _SL()
+            try:
+                return _apply_tool_core(s, _agent_id, tool_name, reason)
+            finally:
+                s.close()
+
+        namespace["apply_tool_request"] = _apply_tool_request
+    except ImportError:  # pragma: no cover
+        logger.debug("tool_discovery 未安装，工具命名空间不注入 apply_tool_request")
     # 安全 Excel 文件助手：供 expand_risk_detail / compare_risk_exports 工具调用
     # （按上传文件名读取 xlsx / 把生成的 xlsx 写回上传文件库并注册 AgentFile）
     # 通过 partial 注入 agent_id/user_id 作用域：文件读取限定本智能体（+公共回退），

@@ -670,8 +670,8 @@ def update_tool(
     # 仅在内容真正变化时存档，保证误改后可一键回退；toggle 开关不产生快照
     if content_changed:
         _save_tool_version(db, tool, getattr(current_user, "username", None))
-        # 内容变化 → 指纹失效，需重新审批固定（指纹更新为当前值）
-        tool.fingerprint = compute_fingerprint(tool)
+        # 内容变化 → 指纹失效，需重新审批固定（置 None 标记未批准，不自动批准）
+        tool.fingerprint = None
     tool.name = body.name
     tool.description = body.description
     tool.parameters_schema = body.parameters_schema
@@ -687,6 +687,20 @@ def update_tool(
     affected = _propagate_tool_rename(db, old_name, body.name) if old_name != body.name else []
     db.commit()
     db.refresh(tool)
+    # 15 评测门禁：内容变更且启用时自动评测，有失败用例 → 回滚并阻止发布
+    if content_changed and body.enabled:
+        from app.core.tool_eval import run_eval_for_tool
+
+        eval_result = run_eval_for_tool(db, tool.name, tool_id=tool.id)
+        if eval_result.get("total", 0) > 0 and eval_result.get("failed", 0) > 0:
+            db.rollback()
+            raise HTTPException(
+                status_code=400,
+                detail=(
+                    f"评测未通过，禁止发布：{eval_result.get('passed', 0)}/"
+                    f"{eval_result.get('total', 0)} 通过，请修复后重试"
+                ),
+            )
     # 清除该工具的运行时缓存，确保下次加载新代码/配置（旧名缓存一并清除）
     clear_tool_cache(tool.name)
     if old_name != body.name:
@@ -840,6 +854,20 @@ def get_tool_fingerprint(tool_id: int, db: Session = Depends(get_db)) -> dict:
         "poisoned": fp["poisoned"],
         "action": fp["action"],
     }
+
+@router.post("/{tool_id:int}/fingerprint/approve", dependencies=[Depends(require_permission("tool", "edit"))])
+def approve_tool_fingerprint(tool_id: int, db: Session = Depends(get_db)):
+    """审批固定工具指纹（内容变更后需重新审批，确认无误后固化）。"""
+    from app.core.tool_fingerprint import compute_fingerprint
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if tool is None:
+        raise HTTPException(status_code=404, detail="Tool not found")
+    tool.fingerprint = compute_fingerprint(tool)
+    db.commit()
+    db.refresh(tool)
+    return {"tool_id": tool.id, "name": tool.name, "approved": True,
+            "fingerprint": tool.fingerprint}
 
 
 @router.get("/{tool_id:int}/versions", dependencies=[Depends(require_permission("tool", "view"))])

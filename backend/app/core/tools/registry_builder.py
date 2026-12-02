@@ -181,14 +181,32 @@ class ToolRegistryBuilder:
 
         if self.agent is None:
             # 系统级（管理 API / 脚本直调）：注册全部启用工具，不按 agent 过滤
-            names = [t.name for t in self.db.query(Tool).filter(Tool.enabled.is_(True)).all()]
+            from sqlalchemy import or_
+            names = [
+                t.name
+                for t in self.db.query(Tool)
+                .filter(
+                    Tool.enabled.is_(True),
+                    or_(Tool.status.is_(None), Tool.status == "active"),
+                )
+                .all()
+            ]
         else:
             names = self.agent.enabled_tools or []
         if not names:
             return
 
         for name in names:
-            tool = self.db.query(Tool).filter(Tool.name == name, Tool.enabled.is_(True)).first()
+            from sqlalchemy import or_
+            tool = (
+                self.db.query(Tool)
+                .filter(
+                    Tool.name == name,
+                    Tool.enabled.is_(True),
+                    or_(Tool.status.is_(None), Tool.status == "active"),
+                )
+                .first()
+            )
             if tool is None:
                 logger.warning("DB 工具未找到或未启用: %s", name)
                 continue

@@ -1390,4 +1390,30 @@ HERMES_BUILTIN_TOOLS: list[dict[str, Any]] = [
         "tags": ["安博通", "黑名单", "封禁查询", "IP封禁"],
         "enabled": True,
     },
+    {
+        "name": "apply_tool_request",
+        "description": (
+            "主动申请新工具：当现有挂载工具无法完成任务时，提交工具申请单"
+            "（写明申请的工具名和理由），管理员审批通过后自动挂载到本智能体。"
+            "申请前先用 tool_search 检索确认平台确实没有能完成该任务的工具。"
+        ),
+        "parameters_schema": [
+            {"name": "tool_name", "type": "String", "required": True,
+             "description": "希望申请的工具名称（英文标识，如 query_threat_intel）"},
+            {"name": "reason", "type": "String", "required": True,
+             "description": "申请理由：为什么现有工具无法完成、需要什么能力"},
+        ],
+        "code": (
+            "async def run(**kwargs):\n"
+            "    tool_name = (kwargs.get('tool_name') or '').strip()\n"
+            "    reason = (kwargs.get('reason') or '').strip()\n"
+            "    if not tool_name or not reason:\n"
+            "        return {'error': 'tool_name 和 reason 必填'}\n"
+            "    return apply_tool_request(tool_name, reason)\n"
+        ),
+        "tool_type": "code",
+        "category": "task_planning",
+        "tags": ["主动发现", "工具申请", "审批"],
+        "enabled": True,
+    },
 ]

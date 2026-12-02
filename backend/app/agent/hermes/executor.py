@@ -1505,6 +1505,27 @@ class HermesAgentExecutor:
 
     async def _execute_tools(self, tool_calls: list[ToolCall]) -> AsyncIterator[SSEEventDict]:
         """执行工具调用并 yield 事件。"""
+        # 20 意图图最小权限：Agent 配置 tool_configs.intent_scope.enabled 时，
+        # 按用户消息分类意图，拦截不在意图白名单内的工具调用（仅告警，可配置）。
+        _tool_cfg = getattr(self.agent, "tool_configs", None) or {}
+        _is_cfg = _tool_cfg.get("intent_scope", {}) if isinstance(_tool_cfg, dict) else {}
+        if _is_cfg.get("enabled"):
+            from app.core.intent_scope import classify_intent, build_scope, check_scope
+
+            _user_msg = ""
+            for _m in reversed(self.messages):
+                if _m.get("role") == "user" and isinstance(_m.get("content"), str):
+                    _user_msg = _m["content"]
+                    break
+            _scope = build_scope(classify_intent(_user_msg), self.tool_engine.db)
+            _kept = []
+            for _tc in tool_calls:
+                _ok, _reason = check_scope(_scope, _tc.name, strict=True)
+                if _ok:
+                    _kept.append(_tc)
+                else:
+                    logger.warning("意图范围拦截: %s", _reason)
+            tool_calls = _kept
         # yield tool_start 事件
         for tc in tool_calls:
             yield make_event(

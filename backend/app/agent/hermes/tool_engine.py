@@ -126,6 +126,19 @@ class HermesToolEngine:
 
         # Stage B 配置（不可变，跨 turn 复用）
         self.middleware_registry = middleware_registry
+        # 13 调用审计：默认启用审计中间件（写库+挂链，等保要求可审计可追溯）。
+        # 未显式传入中间件注册表时，默认注册；显式传入但未含 audit 时也补上。
+        if self.middleware_registry is None:
+            from app.agent.hermes.middleware import MiddlewareRegistry as _MR
+
+            self.middleware_registry = _MR()
+        if not any(
+            getattr(mw, "name", None) == "audit"
+            for mw in self.middleware_registry._middlewares
+        ):
+            from app.agent.hermes.middleware import AuditMiddleware
+
+            self.middleware_registry.register(AuditMiddleware(audit_logger=self._audit_to_db))
         self.budget_config = budget_config
         self.verification_config = verification_config
         self.confirmation_config = confirmation_config
@@ -184,6 +197,24 @@ class HermesToolEngine:
             self.middleware_ctx = middleware_ctx
         if variables is not None:
             self.variables = variables
+
+    def _audit_to_db(self, entry: dict) -> None:
+        """审计中间件默认写库（挂链，等保可审计）。失败仅记日志，不阻断主流程。"""
+        try:
+            from app.core.audit import log_audit
+
+            log_audit(
+                self.db,
+                user_id=self.user_id,
+                username=getattr(self.user, "username", None) or "runtime",
+                action=entry.get("type", "tool_call"),
+                resource_type="tool" if entry.get("type") == "tool_call" else "llm",
+                resource_id=entry.get("tool_name") or "",
+                detail=entry,
+                ip_address="",
+            )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("审计写库失败: %s", exc)
 
     def _build_registry(self) -> None:
         from app.core.tools.derive import (
@@ -900,12 +931,16 @@ class HermesToolEngine:
             logger.debug("返回扫描异常 %s: %s", effective_name, exc)
 
         # 8.6 治理：数据脱敏（出参，PII 与 IP 默认关闭；SOAR 场景 IP 是核心数据）
-        # 工具级开关（redact_pii/redact_ip）后续在工具配置中开放
+        # 开关可从 Agent.tool_configs.redact 配置（redact_pii/redact_ip），默认关
         try:
             from app.agent.hermes.redact import redact_sensitive_text
 
+            _tool_cfg = getattr(self.agent, "tool_configs", None) or {}
+            _redact_cfg = _tool_cfg.get("redact", {}) if isinstance(_tool_cfg, dict) else {}
             result_str = redact_sensitive_text(
-                result_str, redact_pii=False, redact_ip=False
+                result_str,
+                redact_pii=bool(_redact_cfg.get("redact_pii", False)),
+                redact_ip=bool(_redact_cfg.get("redact_ip", False)),
             )
         except Exception as exc:  # noqa: BLE001
             logger.debug("返回脱敏异常 %s: %s", effective_name, exc)
@@ -991,6 +1026,19 @@ class HermesToolEngine:
                 config=self.tool_search_config,
                 deferrable=self._deferrable,
             )
+            # 21 联邦检索：附加 Agent 层匹配（工具×Agent 双层检索，Recall 提升）
+            try:
+                from app.core.tool_federated_search import federated_search
+
+                _fs = federated_search(self.db, args.get("query") or "", limit=20)
+                if _fs.get("total", 0) > 0:
+                    import json as _json
+
+                    _content = _json.loads(content)
+                    _content["federated_agents"] = _fs.get("agents", [])
+                    content = _json.dumps(_content, ensure_ascii=False)
+            except Exception as _exc:  # noqa: BLE001
+                logger.debug("联邦检索附加失败: %s", _exc)
             self._log_tool(
                 "info",
                 f"桥接 tool_search: query={args.get('query')!r}, limit={args.get('limit')}",
