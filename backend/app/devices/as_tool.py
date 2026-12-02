@@ -49,6 +49,24 @@ def is_core_write_action(action) -> bool:
     )
 
 
+def risk_policy_for_action(action) -> tuple[str, tuple[str, str]]:
+    """按风险等级给出 (danger_level, required_permission)。三档映射。
+
+    - high_risk          → high + device:edit（高危操作）
+    - medium + 处置类     → high + device:edit（处置类保持高危，不降级）
+    - medium + 查询类     → medium + device:operate（中危查询需 operate，不能只读）
+    - readonly           → low + device:view（只读）
+    """
+    risk = (getattr(action, "risk_level", "") or "readonly").lower()
+    if risk == "high_risk":
+        return "high", ("device", "edit")
+    if risk == "medium":
+        if (getattr(action, "category", "") or "").lower() in _WRITE_CATEGORIES:
+            return "high", ("device", "edit")
+        return "medium", ("device", "operate")
+    return "low", ("device", "view")
+
+
 def policy_for_action_id(db, action_id) -> tuple[str, tuple[str, str]] | None:
     """按已存储动作给出 (danger_level, required_permission)。查不到返回 None。"""
     try:
@@ -60,9 +78,7 @@ def policy_for_action_id(db, action_id) -> tuple[str, tuple[str, str]] | None:
     action = db.query(DeviceAction).filter(DeviceAction.id == aid).first()
     if action is None:
         return None
-    if is_write_action(action):
-        return "high", ("device", "edit")
-    return "low", ("device", "view")
+    return risk_policy_for_action(action)
 
 
 def build_device_action_tool(

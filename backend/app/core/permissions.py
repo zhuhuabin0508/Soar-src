@@ -42,7 +42,7 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     "ip_library": ["view", "import", "export"],
     # 连接配置（设备对接下含：设备列表 / 解析策略 / 告警列表 / 入库监控）
     "llm_config": ["view", "edit", "delete"],
-    "device": ["view", "edit", "import", "export"],
+    "device": ["view", "operate", "edit", "import", "export"],
     "strategy": ["view", "edit", "delete", "import", "export"],
     "alert": ["view", "export", "handle"],
     "alert_rule": ["view", "edit", "import", "export"],
