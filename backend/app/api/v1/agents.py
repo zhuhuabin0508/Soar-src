@@ -776,9 +776,12 @@ def delete_agent(
     return {"ok": True}
 
 
-@router.post("/{agent_id}/test", dependencies=[Depends(require_permission("agent", "execute"))])
+@router.post("/{agent_id}/test")
 async def test_agent(
-    agent_id: int, body: AgentTestRequest, db: Session = Depends(get_db)
+    agent_id: int,
+    body: AgentTestRequest,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("agent", "execute")),
 ) -> dict:
     """测试智能体，返回推理结果与日志。
 
@@ -817,7 +820,7 @@ async def test_agent(
             db=db,
             agent=agent,
             input=alert_data if output_mode != OUTPUT_MODE_CHAT else user_text,
-            user=resolve_runtime_user(db),
+            user=current_user,
             channel="test",
             output_mode=output_mode,
             override=sanitize_override(body.override, channel="test"),
@@ -834,6 +837,8 @@ async def test_agent(
                 status="success",
                 result={"reply": result.response, "input": user_text, "mode": "chat", "engine": "hermes"},
                 trigger_type="agent_test",
+                user_id=current_user.id,
+                username=getattr(current_user, "username", None),
                 finished_at=beijing_now(),
             )
             db.add(exec_record)
@@ -866,6 +871,8 @@ async def test_agent(
                 "engine": "hermes",
             },
             trigger_type="agent_test",
+            user_id=current_user.id,
+            username=getattr(current_user, "username", None),
             finished_at=beijing_now(),
         )
         db.add(exec_record)

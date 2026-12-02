@@ -131,6 +131,8 @@ class AgentRun:
                     agent_id=self.agent.id,
                     status="running",
                     trigger_type=self.trigger_type,
+                    user_id=self.user_id,
+                    username=getattr(self.user, "username", None) if self.user is not None else None,
                     result={
                         "input": self.user_input,
                         "engine": "hermes",

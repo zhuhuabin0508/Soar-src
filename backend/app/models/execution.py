@@ -22,6 +22,9 @@ class Execution(Base):
     finished_at = Column(DateTime, nullable=True)
     # 触发类型：webhook（线上）/ test_run（节点/流程测试）/ manual（手动）/ agent_test（智能体测试）
     trigger_type = Column(String(32), nullable=False, default="webhook")
+    # 操作者身份（18 身份委托）：人工触发时记录当前登录用户，可追到「哪个分析师授权的」
+    user_id = Column(Integer, nullable=True, index=True)
+    username = Column(String(64), nullable=True)
 
     workflow = relationship("Workflow", back_populates="executions")
     logs = relationship(
