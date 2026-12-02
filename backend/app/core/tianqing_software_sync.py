@@ -5,7 +5,7 @@
 
 设计要点：
 - 批次 ``GovCloudImportBatch``：resource_type = ``tianqing_software:<设备ID>``；
-- 逐台终端串行拉取（ODP 单终端接口），复用 HTTP 连接降低开销；
+- 按终端并发拉取（ODP 单终端接口），线程池与队列容量可配置；
 - 每 500 条分块 upsert，进度（终端数 / 百分比 / 失败终端）实时写批次供前端轮询；
 - full 全量：删除本次未出现且终端拉取成功的旧记录；拉取失败的终端保留旧数据；
 - 软件身份按 ``soft_id``（缺失时按名称+版本）生成，软件升级原地更新。
@@ -17,7 +17,6 @@ import logging
 import os
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -25,7 +24,8 @@ from typing import Any, Optional
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.asset_upsert import bulk_upsert
+from app.core.api_thread_pool import ManagedThreadPool, ThreadPoolConfig
+from app.core.asset_upsert import chunked_bulk_upsert
 from app.core.security import validate_outbound_url
 from app.core.tianqing_asset_sync import _fmt_ts, _gql, get_asset_ids
 from app.core.timezone import beijing_now
@@ -235,17 +235,17 @@ def _flush_values(
     if not values:
         return
     # 单终端软件可达数万条，必须按块写入，避免超出 PostgreSQL 绑定参数上限
-    for start in range(0, len(values), UPSERT_CHUNK):
-        chunk = values[start:start + UPSERT_CHUNK]
-        inserted, updated = bulk_upsert(
-            db,
-            TianqingSoftwareAsset,
-            chunk,
-            update_cols=TIANQING_SOFTWARE_UPDATE_COLS,
-            skip_unchanged=skip_unchanged,
-        )
-        stats["inserted"] = stats.get("inserted", 0) + inserted
-        stats["updated"] = stats.get("updated", 0) + updated
+    inserted, updated = chunked_bulk_upsert(
+        db,
+        TianqingSoftwareAsset,
+        values,
+        update_cols=TIANQING_SOFTWARE_UPDATE_COLS,
+        chunk_size=UPSERT_CHUNK,
+        skip_unchanged=skip_unchanged,
+        commit_per_chunk=False,
+    )
+    stats["inserted"] = stats.get("inserted", 0) + inserted
+    stats["updated"] = stats.get("updated", 0) + updated
 
 
 def sync_device_software(
@@ -351,7 +351,16 @@ def sync_device_software(
         )
         # 分批并发拉取终端软件；DB 写入仍在主线程顺序执行。
         # httpx.Client 非线程安全：Worker 内自建连接，不向线程池传入共享 client。
-        with ThreadPoolExecutor(max_workers=FETCH_CONCURRENCY) as pool:
+        pool_config = ThreadPoolConfig(
+            name=f"tianqing-software-{device.id}",
+            core_threads=max(1, FETCH_CONCURRENCY // 2),
+            max_threads=FETCH_CONCURRENCY,
+            queue_capacity=max(FETCH_BATCH, FETCH_CONCURRENCY * 4),
+            task_timeout=max(30.0, timeout * 2),
+            submit_timeout=30.0,
+            idle_timeout=30.0,
+        )
+        with ManagedThreadPool(pool_config) as pool:
             finished = 0
             for start in range(0, total, FETCH_BATCH):
                 chunk = endpoints[start:start + FETCH_BATCH]
@@ -370,7 +379,7 @@ def sync_device_software(
                     finished += 1
                     client_id = str(endpoint.client_id or "")
                     try:
-                        rows = future.result()
+                        rows = pool.result(future)
                     except Exception as exc:  # noqa: BLE001
                         # 网络/接口异常：保留该终端旧数据，继续其它终端
                         failed_clients.add(client_id)

@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -16,9 +17,15 @@ from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, Upl
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
 from sqlalchemy import String, cast, func, or_, text
-from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.orm import Session
 
+from app.core.asset_upsert import chunked_bulk_upsert
+from app.core.async_job_utils import (
+    UploadValidationError,
+    build_idempotency_key,
+    idempotency_lock,
+    save_upload_to_disk,
+)
 from app.core.audit import get_client_ip, log_audit
 from app.core.govcloud_schema import (
     HEADER_ALIAS,
@@ -318,6 +325,8 @@ SOURCE_GROUPS = {
 MAX_ROWS = 250000
 MAX_FILE_SIZE = 200 * 1024 * 1024
 UPSERT_CHUNK = 500
+# 上传文件落盘目录：backend / worker 共享 uploads 卷
+GOVCLOUD_IMPORT_DIR = os.path.join("uploads", "govcloud_imports")
 # 导出流式分块行数：每块一次查询，避免一次性加载全表
 EXPORT_CHUNK = 2000
 # 导出尾部追加的业务列（与列表页展示口径一致，便于追溯入库/同步时间）
@@ -698,6 +707,146 @@ def _row_to_values(resource_type: str, row: dict, batch_id: int, now) -> dict:
         values.setdefault(attr, "")
     values["extra_excel"] = extra
     return values
+
+
+def _prepare_import_rows(
+    rows: list[dict],
+) -> tuple[list[dict], set[str], int, int]:
+    """按 source_id 去重并统计跳过/重复行。"""
+    skipped = 0
+    duplicate = 0
+    seen: dict[str, dict] = {}
+    for row in rows:
+        sid = _source_id(row)
+        if not sid:
+            skipped += 1
+            continue
+        if sid in seen:
+            duplicate += 1
+        seen[sid] = row
+    return list(seen.values()), set(seen.keys()), skipped, duplicate
+
+
+def _run_govcloud_import(
+    db: Session,
+    *,
+    batch: GovCloudImportBatch,
+    rtype: str,
+    unique_rows: list[dict],
+    unique_ids: set[str],
+    excel_rows: int,
+    skipped: int,
+    duplicate: int,
+    import_mode: str,
+    start_offset: int = 0,
+    started: float | None = None,
+) -> dict:
+    """分块 upsert；每块提交并回写 ``processed_rows``，支持失败后从检查点续跑。"""
+    model = _model(rtype)
+    total = len(unique_rows)
+    offset = max(0, min(int(start_offset or 0), total))
+    stats = dict(batch.stats or {})
+    seeded_inserted = int(stats.get("inserted", 0) or 0)
+    seeded_updated = int(stats.get("updated", 0) or 0)
+    now = beijing_now()
+    values = [
+        _row_to_values(rtype, row, batch.id, now)
+        for row in unique_rows
+    ]
+    excel_attrs = [excel_attr(f) for f in RESOURCE_EXCEL_FIELDS[rtype]]
+    update_cols = [*excel_attrs, "extra_excel", "batch_id", "updated_at"]
+
+    batch.status = "running"
+
+    def _checkpoint(processed: int, total_rows: int, ins: int, upd: int) -> None:
+        # 与数据写入同一次 commit 落库，重试时从 processed_rows 续跑
+        stats.update({
+            "processed_rows": processed,
+            "total_rows": total_rows,
+            "inserted": ins,
+            "updated": upd,
+        })
+        batch.stats = dict(stats)
+        batch.phase = f"入库 {processed}/{total_rows}"
+        batch.percent = min(96, 5 + int(90 * processed / max(1, total_rows)))
+
+    inserted, updated = chunked_bulk_upsert(
+        db,
+        model,
+        values,
+        update_cols=update_cols,
+        chunk_size=UPSERT_CHUNK,
+        start_offset=offset,
+        initial_inserted=seeded_inserted,
+        initial_updated=seeded_updated,
+        on_chunk=_checkpoint,
+    )
+
+    deleted = 0
+    if import_mode == "full":
+        deleted = (
+            db.query(model)
+            .filter(model.batch_id != batch.id)
+            .delete(synchronize_session=False)
+        )
+
+    live = int(db.query(func.count(model.id)).scalar() or 0)
+    consistent = (
+        live == len(unique_ids) and skipped == 0
+        if import_mode == "full"
+        else skipped == 0
+    )
+    notes = []
+    notes.append(
+        "全量导入：已删除文件中不存在的旧记录"
+        if import_mode == "full"
+        else "增量导入：仅新增/更新，未删除库内既有记录"
+    )
+    if duplicate:
+        notes.append(f"文件内重复 source_id {duplicate} 条，已按最后一条保留")
+    if skipped:
+        notes.append(f"缺少 _id/instance_id 跳过 {skipped} 条")
+    if not consistent:
+        notes.append(f"同步后库内 {live} 与唯一 ID {len(unique_ids)} 不一致")
+
+    batch.unique_source_ids = len(unique_ids)
+    batch.excel_rows = excel_rows
+    batch.inserted = inserted
+    batch.updated = updated
+    batch.deleted = deleted
+    batch.skipped = skipped
+    batch.live_count = live
+    batch.consistent = int(consistent)
+    batch.note = "；".join(notes)
+    batch.phase = "完成"
+    batch.percent = 100
+    batch.status = "success" if consistent else "partial"
+    if started is not None:
+        batch.duration_ms = int((time.perf_counter() - started) * 1000)
+    stats.update({
+        "processed_rows": total,
+        "total_rows": total,
+        "inserted": inserted,
+        "updated": updated,
+        "deleted": deleted,
+    })
+    batch.stats = dict(stats)
+    db.commit()
+    return {
+        "resource_type": rtype,
+        "import_mode": import_mode,
+        "excel_rows": excel_rows,
+        "unique_source_ids": len(unique_ids),
+        "inserted": inserted,
+        "updated": updated,
+        "deleted": deleted,
+        "skipped": skipped,
+        "live_count": live,
+        "consistent": consistent,
+        "duration_ms": batch.duration_ms,
+        "note": batch.note,
+        "batch": batch.to_dict(),
+    }
 
 
 def infer_resource_type(filename: str, explicit: str) -> str:
@@ -1421,15 +1570,15 @@ def import_govcloud_excel(
     excel_attrs = [excel_attr(f) for f in RESOURCE_EXCEL_FIELDS[rtype]]
     update_cols = [*excel_attrs, "extra_excel", "batch_id", "updated_at"]
 
-    for i in range(0, len(values), UPSERT_CHUNK):
-        chunk = values[i:i + UPSERT_CHUNK]
-        stmt = insert(model).values(chunk)
-        excluded = stmt.excluded
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["source_id"],
-            set_={col: getattr(excluded, col) for col in update_cols},
-        )
-        db.execute(stmt)
+    # 同步导入保持单事务提交，避免中途失败只写入部分数据
+    chunked_bulk_upsert(
+        db,
+        model,
+        values,
+        update_cols=update_cols,
+        chunk_size=UPSERT_CHUNK,
+        commit_per_chunk=False,
+    )
 
     if import_mode == "full":
         db.query(model).filter(model.batch_id != batch.id).delete(synchronize_session=False)
@@ -1494,10 +1643,175 @@ def import_govcloud_excel(
     }
 
 
+@router.post("/import-async")
+def import_govcloud_excel_async(
+    file: UploadFile = File(..., description="爬虫产出的 xlsx / csv"),
+    resource_type: str = Query("", description="cloud_host / bare_metal / e_government_network / elastic_ip"),
+    mode: str = Query("full", description="导入模式：full 全量对齐 / incremental 增量 upsert 不删除"),
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "import")),
+) -> dict:
+    """静默异步导入：上传落盘并创建批次后立即返回，解析/入库由 Worker 执行。"""
+    filename = file.filename or "upload"
+    lower = filename.lower()
+    if not (lower.endswith(".csv") or lower.endswith(".xlsx")):
+        raise HTTPException(status_code=400, detail="仅支持 .xlsx / .csv（爬虫输出格式）")
+    import_mode = mode if mode in ("full", "incremental") else "full"
+    rtype = infer_resource_type(filename, resource_type)
+    rtype_base = rtype.split(":", 1)[0]
+    if rtype_base in QINGTENG_DEVICE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="青藤主机/组件来自 API 同步（设备管理配置青藤设备后一键拉取），不支持 Excel 导入",
+        )
+    if rtype_base == "tianqing_endpoint":
+        raise HTTPException(
+            status_code=400,
+            detail="天擎终端为 API 同步来源（设备管理配置天擎设备后一键拉取），不支持 Excel 导入",
+        )
+    if rtype_base == "tianqing_software":
+        raise HTTPException(
+            status_code=400,
+            detail="天擎组件为 API 同步来源（按终端拉取已安装软件），不支持 Excel 导入",
+        )
+    if rtype_base in JIAOTU_DEVICE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="椒图云锁主机/资产明细为 API 同步来源（设备管理配置椒图设备后一键拉取），不支持 Excel 导入",
+        )
+
+    try:
+        saved = save_upload_to_disk(
+            file.file,
+            filename,
+            GOVCLOUD_IMPORT_DIR,
+            max_bytes=MAX_FILE_SIZE,
+            allowed_suffixes=(".csv", ".xlsx"),
+        )
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"文件保存失败: {exc}") from exc
+
+    file_path = saved.path
+    total = saved.size
+    file_sha256 = saved.sha256
+    active = (
+        db.query(GovCloudImportBatch)
+        .filter(
+            GovCloudImportBatch.resource_type == rtype,
+            GovCloudImportBatch.status.in_(("pending", "running", "retrying")),
+        )
+        .order_by(GovCloudImportBatch.id.desc())
+        .all()
+    )
+    for batch in active:
+        stats = dict(batch.stats or {})
+        if (
+            stats.get("file_sha256") == file_sha256
+            and (batch.import_mode or "full") == import_mode
+        ):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+            return {
+                "batch_id": batch.id,
+                "status": batch.status,
+                "async": True,
+                "deduplicated": True,
+                "resource_type": rtype,
+                "import_mode": import_mode,
+            }
+
+    batch = GovCloudImportBatch(
+        resource_type=rtype,
+        filename=filename[:300],
+        file_size=total,
+        excel_rows=0,
+        unique_source_ids=0,
+        inserted=0,
+        updated=0,
+        deleted=0,
+        skipped=0,
+        live_count=0,
+        consistent=0,
+        import_mode=import_mode,
+        status="pending",
+        phase="排队中",
+        percent=0,
+        stats={
+            "file_sha256": file_sha256,
+            "file_path": file_path,
+            "processed_rows": 0,
+            "total_rows": 0,
+        },
+        created_by=user.id,
+        created_at=beijing_now(),
+    )
+    db.add(batch)
+    db.commit()
+    db.refresh(batch)
+
+    try:
+        from app.tasks.govcloud_import_tasks import import_govcloud_excel_task
+
+        task = import_govcloud_excel_task.delay(
+            batch.id, rtype, import_mode, file_path, filename, total, user.id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        batch.status = "failed"
+        batch.phase = "失败"
+        batch.note = f"异步任务派发失败（Redis/Celery 未就绪）: {exc}"[:2000]
+        db.commit()
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=503,
+            detail="异步导入任务派发失败，请检查 Celery/Redis",
+        ) from exc
+
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="import",
+            resource_type="asset_discovery",
+            resource_id=str(batch.id),
+            detail=f"{rtype} {import_mode} async upload={total}",
+            ip_address=get_client_ip(request) if request else None,
+            result="pending",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("异步导入审计写入失败（忽略）: %s", exc)
+
+    logger.info(
+        "Excel 异步导入已派发: batch=%s type=%s mode=%s size=%d task=%s",
+        batch.id, rtype, import_mode, total, task.id,
+    )
+    return {
+        "batch_id": batch.id,
+        "task_id": task.id,
+        "status": "pending",
+        "async": True,
+        "deduplicated": False,
+        "resource_type": rtype,
+        "import_mode": import_mode,
+    }
+
+
 class QingtengSyncRequest(BaseModel):
     """青藤主机同步请求：不传 device_ids 同步全部已启用的青藤设备。"""
     device_ids: list[int] = Field(default_factory=list, description="青藤设备 ID 列表（空 = 全部）")
     mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    async_run: bool = Field(
+        False,
+        description="true=后台 Celery 执行并立即返回 task_id；false=保持同步调用",
+    )
 
 
 @router.post("/qingteng/sync")
@@ -1531,6 +1845,40 @@ def sync_qingteng_hosts(
         )
 
     import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    if payload.async_run:
+        lock_key = build_idempotency_key(
+            "govcloud", "sync", "qingteng", import_mode,
+            ",".join(str(d.id) for d in devices),
+        )
+        with idempotency_lock(lock_key) as acquired:
+            if not acquired:
+                return {
+                    "async": True,
+                    "deduplicated": True,
+                    "mode": import_mode,
+                    "device_count": len(devices),
+                    "message": "相同的青藤同步任务正在后台执行",
+                }
+            try:
+                from app.tasks.govcloud_sync_tasks import sync_qingteng_hosts_task
+
+                task = sync_qingteng_hosts_task.delay(
+                    [d.id for d in devices], user.id, import_mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # 派发失败时上下文管理器自动释放锁，允许用户重试
+                raise HTTPException(
+                    status_code=503,
+                    detail="青藤同步任务派发失败，请检查 Celery/Redis",
+                ) from exc
+        return {
+            "async": True,
+            "task_id": task.id,
+            "mode": import_mode,
+            "device_count": len(devices),
+            "message": "青藤主机同步已提交后台执行",
+        }
+
     results = []
     for dev in devices:
         try:
@@ -2119,6 +2467,10 @@ class TianqingSyncRequest(BaseModel):
 
     device_ids: list[int] = Field(default_factory=list, description="天擎设备 ID 列表（空 = 全部）")
     mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    async_run: bool = Field(
+        False,
+        description="true=后台 Celery 执行并立即返回 task_id；false=保持同步调用",
+    )
 
 
 @router.post("/tianqing/sync")
@@ -2152,6 +2504,40 @@ def sync_tianqing_endpoints(
         )
 
     import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    if payload.async_run:
+        lock_key = build_idempotency_key(
+            "govcloud", "sync", "tianqing", import_mode,
+            ",".join(str(d.id) for d in devices),
+        )
+        with idempotency_lock(lock_key) as acquired:
+            if not acquired:
+                return {
+                    "async": True,
+                    "deduplicated": True,
+                    "mode": import_mode,
+                    "device_count": len(devices),
+                    "message": "相同的天擎同步任务正在后台执行",
+                }
+            try:
+                from app.tasks.govcloud_sync_tasks import sync_tianqing_endpoints_task
+
+                task = sync_tianqing_endpoints_task.delay(
+                    [d.id for d in devices], user.id, import_mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # 派发失败时上下文管理器自动释放锁，允许用户重试
+                raise HTTPException(
+                    status_code=503,
+                    detail="天擎同步任务派发失败，请检查 Celery/Redis",
+                ) from exc
+        return {
+            "async": True,
+            "task_id": task.id,
+            "mode": import_mode,
+            "device_count": len(devices),
+            "message": "天擎终端同步已提交后台执行",
+        }
+
     results = []
     for dev in devices:
         try:

@@ -21,7 +21,7 @@ import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.asset_upsert import bulk_upsert
+from app.core.asset_upsert import chunked_bulk_upsert
 from app.core.qingteng_component_search import _parse
 from app.core.security import validate_outbound_url
 from app.core.timezone import beijing_now
@@ -319,12 +319,14 @@ def _flush_values(
     """分块 upsert；增量模式跳过内容未变化的行。"""
     if not values:
         return
-    inserted, updated = bulk_upsert(
+    inserted, updated = chunked_bulk_upsert(
         db,
         QingtengComponentAsset,
         values,
         update_cols=QINGTENG_COMPONENT_UPDATE_COLS,
+        chunk_size=UPSERT_CHUNK,
         skip_unchanged=skip_unchanged,
+        commit_per_chunk=False,
     )
     stats["inserted"] = stats.get("inserted", 0) + inserted
     stats["updated"] = stats.get("updated", 0) + updated

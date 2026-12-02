@@ -21,7 +21,6 @@ import os
 import re
 import time
 import unicodedata
-from concurrent.futures import ThreadPoolExecutor
 from functools import lru_cache
 from types import SimpleNamespace
 from typing import Any, Optional
@@ -30,7 +29,9 @@ import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.asset_upsert import bulk_upsert
+from app.core.api_integration import ApiExecutor, ApiIntegrationError, ApiRequest
+from app.core.api_thread_pool import ManagedThreadPool, ThreadPoolConfig
+from app.core.asset_upsert import chunked_bulk_upsert
 from app.core.security import decrypt_device_secret, validate_outbound_url
 from app.core.timezone import beijing_now
 from app.devices.action_executor import record_device_call
@@ -65,6 +66,7 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 
 FETCH_CONCURRENCY = _env_int("JIAOTU_FETCH_CONCURRENCY", 8, 1, 32)
 FETCH_BATCH = FETCH_CONCURRENCY * 4
+API_RETRIES = _env_int("JIAOTU_API_RETRIES", 1, 0, 3)
 # 分批详情同步：每批主机数（每批独立 Celery 任务，避免单任务 3 小时上限）
 DETAIL_CHUNK_SIZE = _env_int("JIAOTU_DETAIL_CHUNK_SIZE", 200, 20, 1000)
 # 进度落库间隔（秒）
@@ -224,11 +226,6 @@ def _token(device: Device) -> str:
     return _build_signed_token(raw)
 
 
-def _http_client(timeout: float, verify: bool) -> httpx.Client:
-    # 设备对接走本机网络直连，忽略代理环境变量
-    return httpx.Client(timeout=timeout, verify=verify, trust_env=False)
-
-
 def _post(
     device: Device,
     path: str,
@@ -238,27 +235,53 @@ def _post(
     verify: bool = False,
     client: httpx.Client | None = None,
 ) -> dict:
-    """执行云锁 POST 接口，校验 code 并返回 ``data``。"""
-    base_url = _normalize_base_url(device)
-    url = f"{base_url}{path}"
-    validate_outbound_url(url, field="椒图 api_url")
-    body = {"token": _token(device), **payload}
-    if client is not None:
-        resp = client.post(url, json=body)
-    else:
-        with _http_client(timeout, verify) as own_client:
-            resp = own_client.post(url, json=body)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"椒图接口请求失败 HTTP {resp.status_code}: {resp.text[:300]}")
-    try:
-        data = resp.json() or {}
-    except Exception:  # noqa: BLE001
-        raise RuntimeError(f"椒图接口返回非 JSON: {resp.text[:200]}") from None
-    code = str(data.get("code") or "")
-    if code != "1":
-        msg = data.get("msg") or data.get("message") or str(data)[:200]
-        raise RuntimeError(f"椒图接口错误 code={code or '-'}: {msg}")
-    return data.get("data") or {}
+    """执行云锁 POST 接口，统一处理签名、重试、异常与业务码。"""
+
+    def _sign(req: ApiRequest) -> None:
+        body = dict(req.json_body or {})
+        body["token"] = _token(device)
+        req.json_body = body
+
+    def _parse(resp: httpx.Response) -> dict:
+        try:
+            data = resp.json() or {}
+        except Exception:  # noqa: BLE001
+            raise ApiIntegrationError(
+                f"椒图接口返回非 JSON: {resp.text[:200]}",
+                status_code=resp.status_code,
+                response_text=resp.text[:300],
+            ) from None
+        code = str(data.get("code") or "")
+        if code != "1":
+            msg = data.get("msg") or data.get("message") or str(data)[:200]
+            raise ApiIntegrationError(
+                f"椒图接口错误 code={code or '-'}: {msg}",
+                status_code=resp.status_code,
+                response_text=resp.text[:300],
+            )
+        return data.get("data") or {}
+
+    executor = ApiExecutor(
+        _normalize_base_url(device),
+        timeout=timeout,
+        verify=verify,
+        retries=API_RETRIES,
+        backoff=0.3,
+        max_backoff=3.0,
+        jitter=0.0,
+    )
+    return executor.request(
+        ApiRequest(
+            method="POST",
+            path=path,
+            json_body=payload,
+            timeout=timeout,
+            verify=verify,
+        ),
+        signer=_sign,
+        parser=_parse,
+        client=client,
+    )
 
 
 def fetch_hosts(
@@ -563,18 +586,15 @@ def _flush_hosts(
 ) -> None:
     if not values:
         return
-    inserted = updated = 0
-    for start in range(0, len(values), UPSERT_CHUNK):
-        chunk = values[start:start + UPSERT_CHUNK]
-        i, u = bulk_upsert(
-            db,
-            JiaotuHostAsset,
-            chunk,
-            update_cols=JIAOTU_HOST_UPDATE_COLS,
-            skip_unchanged=skip_unchanged,
-        )
-        inserted += i
-        updated += u
+    inserted, updated = chunked_bulk_upsert(
+        db,
+        JiaotuHostAsset,
+        values,
+        update_cols=JIAOTU_HOST_UPDATE_COLS,
+        chunk_size=UPSERT_CHUNK,
+        skip_unchanged=skip_unchanged,
+        commit_per_chunk=False,
+    )
     stats["hosts_inserted"] = stats.get("hosts_inserted", 0) + inserted
     stats["hosts_updated"] = stats.get("hosts_updated", 0) + updated
 
@@ -588,18 +608,15 @@ def _flush_items(
 ) -> None:
     if not values:
         return
-    inserted = updated = 0
-    for start in range(0, len(values), UPSERT_CHUNK):
-        chunk = values[start:start + UPSERT_CHUNK]
-        i, u = bulk_upsert(
-            db,
-            JiaotuAssetItem,
-            chunk,
-            update_cols=JIAOTU_ASSET_UPDATE_COLS,
-            skip_unchanged=skip_unchanged,
-        )
-        inserted += i
-        updated += u
+    inserted, updated = chunked_bulk_upsert(
+        db,
+        JiaotuAssetItem,
+        values,
+        update_cols=JIAOTU_ASSET_UPDATE_COLS,
+        chunk_size=UPSERT_CHUNK,
+        skip_unchanged=skip_unchanged,
+        commit_per_chunk=False,
+    )
     stats["inserted"] = stats.get("inserted", 0) + inserted
     stats["updated"] = stats.get("updated", 0) + updated
 
@@ -781,7 +798,16 @@ def sync_device_assets(
             password=device.password,
         )
         # httpx.Client 非线程安全：Worker 内自建连接（client=None），主线程不复用同一实例
-        with ThreadPoolExecutor(max_workers=FETCH_CONCURRENCY) as pool:
+        pool_config = ThreadPoolConfig(
+            name=f"jiaotu-detail-{device.id}",
+            core_threads=max(1, FETCH_CONCURRENCY // 2),
+            max_threads=FETCH_CONCURRENCY,
+            queue_capacity=max(FETCH_BATCH, FETCH_CONCURRENCY * 4),
+            task_timeout=max(30.0, timeout * 2),
+            submit_timeout=30.0,
+            idle_timeout=30.0,
+        )
+        with ManagedThreadPool(pool_config) as pool:
             for start in range(0, total_hosts, FETCH_BATCH):
                 chunk = hosts[start:start + FETCH_BATCH]
                 pending = []
@@ -818,7 +844,7 @@ def sync_device_assets(
                         )
                     else:
                         try:
-                            detail = future.result()
+                            detail = pool.result(future)
                         except Exception as exc:  # noqa: BLE001
                             failed_uuids.add(uuid)
                             stats["hosts_failed"] = len(failed_uuids)
@@ -1224,7 +1250,16 @@ def sync_device_detail_chunk(
         api_key=device.api_key,
         password=device.password,
     )
-    with ThreadPoolExecutor(max_workers=FETCH_CONCURRENCY) as pool:
+    pool_config = ThreadPoolConfig(
+        name=f"jiaotu-detail-chunk-{device.id}",
+        core_threads=max(1, FETCH_CONCURRENCY // 2),
+        max_threads=FETCH_CONCURRENCY,
+        queue_capacity=max(FETCH_BATCH, FETCH_CONCURRENCY * 4),
+        task_timeout=max(30.0, timeout * 2),
+        submit_timeout=30.0,
+        idle_timeout=30.0,
+    )
+    with ManagedThreadPool(pool_config) as pool:
         for start in range(0, len(hosts), FETCH_BATCH):
             chunk = hosts[start:start + FETCH_BATCH]
             pending = []
@@ -1259,7 +1294,7 @@ def sync_device_detail_chunk(
                     )
                 else:
                     try:
-                        detail = future.result()
+                        detail = pool.result(future)
                     except Exception as exc:  # noqa: BLE001
                         failed_uuids.add(uuid)
                         if len(stats["failed_hosts"]) < MAX_FAILED_DETAILS:

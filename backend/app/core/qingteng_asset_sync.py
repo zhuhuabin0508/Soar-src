@@ -21,7 +21,7 @@ import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.asset_upsert import bulk_upsert
+from app.core.asset_upsert import chunked_bulk_upsert
 from app.core.security import validate_outbound_url
 from app.core.timezone import beijing_now
 from app.devices.action_executor import (
@@ -264,18 +264,15 @@ def sync_device_hosts(db: Session, device: Device, *, user_id: int = 0, mode: st
 
         for v in unique_values:
             v["batch_id"] = batch.id
-        inserted = updated = 0
-        for i in range(0, len(unique_values), UPSERT_CHUNK):
-            chunk = unique_values[i:i + UPSERT_CHUNK]
-            chunk_inserted, chunk_updated = bulk_upsert(
-                db,
-                QingtengHostAsset,
-                chunk,
-                update_cols=QINGTENG_UPDATE_COLS,
-                skip_unchanged=import_mode == "incremental",
-            )
-            inserted += chunk_inserted
-            updated += chunk_updated
+        inserted, updated = chunked_bulk_upsert(
+            db,
+            QingtengHostAsset,
+            unique_values,
+            update_cols=QINGTENG_UPDATE_COLS,
+            chunk_size=UPSERT_CHUNK,
+            skip_unchanged=import_mode == "incremental",
+            commit_per_chunk=False,
+        )
 
         deleted = 0
         if import_mode == "full":

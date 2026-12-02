@@ -13,7 +13,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Sequence
+from typing import Callable, Sequence
 
 from sqlalchemy import literal_column, tuple_
 from sqlalchemy.dialects.postgresql import insert
@@ -153,3 +153,75 @@ def bulk_upsert(
         has_hash=has_hash,
         with_counts=True,
     )
+
+
+def chunked_bulk_upsert(
+    db: Session,
+    model,
+    rows: Sequence[dict],
+    *,
+    update_cols: Sequence[str],
+    chunk_size: int = 500,
+    index_elements: Sequence[str] = ("source_id",),
+    skip_unchanged: bool = False,
+    start_offset: int = 0,
+    initial_inserted: int = 0,
+    initial_updated: int = 0,
+    on_chunk: Callable[[int, int, int, int], None] | None = None,
+    commit_per_chunk: bool = True,
+) -> tuple[int, int]:
+    """分块批量 upsert，支持检查点续跑与逐块提交。
+
+    适用于「大文件/大清单入库」：每块写完提交一次，``on_chunk`` 回调可在
+    提交前更新批次进度与检查点，使「数据 + 检查点」原子落库；任务失败重试时
+    传入上次的 ``start_offset`` / ``initial_inserted`` / ``initial_updated`` 即可
+    从断点继续，而不是整批回滚。
+
+    Args:
+        db: 数据库会话。
+        model: ORM 模型。
+        rows: 待写入行（同一批次内 ``source_id`` 必须唯一）。
+        update_cols: 冲突时需要更新的列。
+        chunk_size: 单块行数。
+        index_elements: 冲突判定列，默认 ``source_id``。
+        skip_unchanged: 仅写入新增/内容变化的行（增量同步优化）。
+        start_offset: 从第几行开始（断点续跑）。
+        initial_inserted: 重试前已累计的新增数。
+        initial_updated: 重试前已累计的更新数。
+        on_chunk: 每块写入后回调 ``(processed, total, inserted, updated)``，
+            在 ``commit_per_chunk=True`` 时于提交前执行。
+        commit_per_chunk: 是否每块提交（同步导入可传 False 保持单事务）。
+
+    Returns:
+        ``(inserted, updated)`` 累计值（含 ``initial_*`` 种子）。
+
+    Raises:
+        ValueError: ``chunk_size`` 非法。
+        数据库异常原样抛出，由调用方决定回滚/重试。
+    """
+    if chunk_size <= 0:
+        raise ValueError("chunk_size 必须大于 0")
+
+    total = len(rows)
+    offset = max(0, min(int(start_offset or 0), total))
+    inserted = int(initial_inserted or 0)
+    updated = int(initial_updated or 0)
+
+    for start in range(offset, total, chunk_size):
+        chunk = list(rows[start:start + chunk_size])
+        chunk_inserted, chunk_updated = bulk_upsert(
+            db,
+            model,
+            chunk,
+            update_cols=update_cols,
+            index_elements=index_elements,
+            skip_unchanged=skip_unchanged,
+        )
+        inserted += chunk_inserted
+        updated += chunk_updated
+        if on_chunk is not None:
+            on_chunk(start + len(chunk), total, inserted, updated)
+        if commit_per_chunk:
+            db.commit()
+
+    return inserted, updated
