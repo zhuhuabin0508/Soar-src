@@ -1869,12 +1869,29 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         logger.debug("复用工具缓存: %s", name)
         return cached[0]
 
+    # ===== 投毒指纹校验（防 Rug Pull）：指纹不一致拦截执行 =====
+    try:
+        from app.core.tool_fingerprint import verify_fingerprint
+
+        _fp = verify_fingerprint(tool)
+        if _fp["action"] == "block":
+            logger.error("工具 %s 指纹校验失败，执行被拦截（疑似投毒/被改动）", name)
+            raise ValueError(f"工具 {name} 指纹校验失败，疑似被投毒，已拦截执行")
+    except ValueError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("工具 %s 指纹校验异常（放行）: %s", name, exc)
+
     # ===== HTTP 工具：构造 run 协程 =====
     if tool_type == "http":
         from app.core.tool_http_runner import run_http_tool
 
         # 用闭包绑定 http_config / schema，避免延迟捕获问题
         cfg_snapshot = json.loads(json.dumps(http_config))  # 深拷贝
+        # 出站白名单：工具配置了 egress_allow（非空）则注入，执行时校验
+        _eg = getattr(tool, "egress_allow", None)
+        if _eg:
+            cfg_snapshot["_egress_allow"] = list(_eg)
         schema_snapshot = list(getattr(tool, "parameters_schema", None) or [])
 
         async def _http_run(**kwargs):

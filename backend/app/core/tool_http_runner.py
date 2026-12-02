@@ -117,6 +117,44 @@ def _apply_auth(headers: dict, params: dict, auth_type: str, auth_config: dict) 
 
 # ============ 参数分发 ============
 
+def _normalize_schema(schema):
+    """把 parameters_schema 归一化成平台数组格式（[{name,type,location,...}]）。
+
+    兼容三种形态：
+    1. 平台数组格式：直接返回
+    2. JSON Schema 对象格式：{"type":"object","properties":{...},"required":[...]}
+    3. JSON Schema 对象格式包在 list 里：[{"type":"object","properties":{...}}]
+    与 agent/tool_builders.py 的 _build_args_model 同款归一化，避免 http 工具
+    parameters_schema 为对象格式时执行直接崩。
+    """
+    if not schema:
+        return []
+    # dict 形态：对象格式 JSON Schema
+    if isinstance(schema, dict):
+        schema = [schema]
+    if not isinstance(schema, list):
+        return []
+    first = schema[0] if schema else None
+    if isinstance(first, dict) and first.get("type") == "object" and isinstance(first.get("properties"), dict):
+        props = first["properties"]
+        required = set(first.get("required") or [])
+        out = []
+        for name, spec in props.items():
+            if not isinstance(spec, dict):
+                continue
+            out.append({
+                "name": name,
+                "type": spec.get("type", "string"),
+                "description": spec.get("description", ""),
+                "required": name in required,
+                "location": spec.get("location", "body"),
+                "default": spec.get("default"),
+                "enum": spec.get("enum"),
+            })
+        return out
+    return [p for p in schema if isinstance(p, dict)]
+
+
 def _distribute_params(parameters: dict, schema: list) -> tuple[dict, dict, dict, dict]:
     """按 parameters_schema 的 location 把入参分发到 query/body/header/path。
 
@@ -207,6 +245,17 @@ async def run_http_tool(
             except Exception:  # noqa: BLE001
                 logger.debug("log_handler 回调异常", exc_info=True)
 
+    # ── 治理：出站白名单（egress）——防数据外带的关键闸 ──
+    _egress_allow = http_config.get("_egress_allow")
+    if _egress_allow:
+        from urllib.parse import urlparse
+
+        _url = str(http_config.get("url", ""))
+        _host = (urlparse(_url).hostname or "").lower()
+        if _host not in [h.lower().strip() for h in _egress_allow if isinstance(h, str)]:
+            _log("error", f"出站白名单拦截: {_host} 不在允许列表")
+            return {"error": f"出站目标 {_host} 不在该工具的出站白名单内，已拦截"}
+
     if not _HAS_HTTPX:
         _log("error", "服务端未安装 httpx，无法执行 HTTP 工具")
         return {"error": "服务端未安装 httpx，无法执行 HTTP 工具"}
@@ -241,7 +290,7 @@ async def run_http_tool(
                 schema.append({"name": ph, "type": "String", "location": "path", "required": True})
         _log("info", f"URL 占位符自动检测: {sorted(url_placeholders)} → 强制 path 参数")
 
-    query, body, header_params, path_params = _distribute_params(parameters, schema or [])
+    query, body, header_params, path_params = _distribute_params(parameters, _normalize_schema(schema) or [])
     _log(
         "info",
         "参数分发: path=%s, query=%s, body=%s, header=%s"

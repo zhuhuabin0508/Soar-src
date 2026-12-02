@@ -15,11 +15,11 @@ import logging
 import re
 from datetime import datetime
 
-from fastapi import APIRouter, Depends, HTTPException
+from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import func, text
+from sqlalchemy import or_, func, text
 from sqlalchemy.orm import Session
-from typing import Any
+from typing import Optional, Any
 
 from app.core.tool_runner import clear_tool_cache, run_tool
 from app.core.tool_schema_infer import infer_tool_io
@@ -326,6 +326,7 @@ def _tool_version_payload(v: ToolVersion, with_snapshot: bool = False) -> dict:
 def list_tools(
     db: Session = Depends(get_db),
     current_user: User = Depends(get_current_user),
+    tenant_id: Optional[str] = Query(None, description="按租户过滤（返回该租户+公共工具）"),
 ) -> list[dict]:
     """列出所有工具（按 id 升序：#1, #2, #3 ...）。
 
@@ -334,7 +335,11 @@ def list_tools(
     每项附带 ``can_edit`` 标志（admin/owner/被授权用户为 True）。
     """
     logger.info("查询工具列表")
-    tools = db.query(Tool).order_by(Tool.id.asc()).all()
+    q = db.query(Tool).order_by(Tool.id.asc())
+    # 多租户隔离：tenant_id 非空时只返回该租户工具 + 公共工具（tenant_id 空视为公共）
+    if tenant_id:
+        q = q.filter(or_(Tool.tenant_id.is_(None), Tool.tenant_id == "", Tool.tenant_id == tenant_id))
+    tools = q.all()
     result = to_dict_list(tools)
     # 批量计算引用关系：遍历所有 Agent 的 enabled_tools
     agents = db.query(Agent).all()
@@ -595,11 +600,25 @@ def create_tool(
         tool_source=TOOL_SOURCE_CUSTOM,
         created_by=current_user.id,
     )
+    # 投毒指纹固定：创建时计算并固化
+    from app.core.tool_fingerprint import compute_fingerprint
+
+    tool.fingerprint = compute_fingerprint(tool)
     db.add(tool)
     db.commit()
     db.refresh(tool)
     logger.info("工具已创建: id=%s", tool.id)
     return to_dict(tool)
+
+
+# ==================== 工具×Agent 联邦检索 ====================
+@router.get("/search", dependencies=[Depends(require_permission("tool", "view"))])
+def federated_search(q: str = Query(..., description="检索关键词"), limit: int = Query(20, ge=1, le=100),
+                     db: Session = Depends(get_db)):
+    """双层检索：工具层 + Agent 层（含挂载关系）。"""
+    from app.core.tool_federated_search import federated_search
+
+    return federated_search(db, q, limit=limit)
 
 
 @router.put("/{tool_id:int}", dependencies=[Depends(require_permission("tool", "edit"))])
@@ -632,6 +651,10 @@ def update_tool(
     old_name = tool.name
     new_status = _normalize_status(body.status)
     new_category = _normalize_category(body.category)
+    # 投毒指纹：内容变化时重算（cookie 更新后固定）
+    from app.core.tool_fingerprint import compute_fingerprint
+
+    _fingerprint_before = getattr(tool, "fingerprint", None)
     # 内容是否变化（不含 enabled 开关，避免频繁 toggle 产生无意义快照）
     content_changed = (
         tool.name != body.name
@@ -647,6 +670,8 @@ def update_tool(
     # 仅在内容真正变化时存档，保证误改后可一键回退；toggle 开关不产生快照
     if content_changed:
         _save_tool_version(db, tool, getattr(current_user, "username", None))
+        # 内容变化 → 指纹失效，需重新审批固定（指纹更新为当前值）
+        tool.fingerprint = compute_fingerprint(tool)
     tool.name = body.name
     tool.description = body.description
     tool.parameters_schema = body.parameters_schema
@@ -784,6 +809,38 @@ def delete_tool(
 
 
 # ============ 工具版本管理（快照 + 一键回滚） ============
+
+@router.get("/{tool_id:int}/metrics", dependencies=[Depends(require_permission("tool", "view"))])
+def get_tool_metrics(tool_id: int, hours: int = Query(24, ge=1, le=168),
+                     db: Session = Depends(get_db)) -> dict:
+    """返回工具调用指标（成功率/P95/P99/平均耗时）。"""
+    from app.core.tool_metrics import get_tool_metrics as _agg
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if tool is None:
+        raise HTTPException(status_code=404, detail="Tool not found")
+    return _agg(db, tool.name, hours=hours)
+
+
+@router.get("/{tool_id:int}/fingerprint", dependencies=[Depends(require_permission("tool", "view"))])
+def get_tool_fingerprint(tool_id: int, db: Session = Depends(get_db)) -> dict:
+    """返回工具指纹与校验状态（防投毒）。"""
+    from app.core.tool_fingerprint import compute_fingerprint, verify_fingerprint
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if tool is None:
+        raise HTTPException(status_code=404, detail="Tool not found")
+    fp = verify_fingerprint(tool)
+    return {
+        "tool_id": tool.id,
+        "name": tool.name,
+        "stored_fingerprint": fp["stored"],
+        "current_fingerprint": fp["current"],
+        "approved": fp["approved"],
+        "poisoned": fp["poisoned"],
+        "action": fp["action"],
+    }
+
 
 @router.get("/{tool_id:int}/versions", dependencies=[Depends(require_permission("tool", "view"))])
 def list_tool_versions(tool_id: int, db: Session = Depends(get_db)) -> dict:
@@ -1255,3 +1312,105 @@ async def debug_chat(
         "messages": result.messages or [],
         "logs": [],
     }
+
+
+# ==================== 工具评测集 + 幻觉检测 ====================
+@router.post("/{tool_id}/eval", dependencies=[Depends(require_permission("tool", "view"))])
+def run_tool_eval(tool_id: int, db: Session = Depends(get_db)):
+    """对某工具跑全部评测用例并落库。"""
+    from app.core.tool_eval import run_eval_for_tool
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    return run_eval_for_tool(db, tool.name, tool_id=tool.id, created_by="api")
+
+
+@router.get("/{tool_id}/eval/report", dependencies=[Depends(require_permission("tool", "view"))])
+def get_eval_report(tool_id: int, db: Session = Depends(get_db)):
+    """最近一次评测报告 + 通过率。"""
+    from app.models.tool_eval import ToolEvalRun
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    run = db.query(ToolEvalRun).filter(ToolEvalRun.tool_id == tool_id).order_by(ToolEvalRun.id.desc()).first()
+    if not run:
+        return {"tool": tool.name, "has_run": False, "message": "该工具还没有评测记录"}
+    return {"tool": tool.name, "has_run": True, "run_id": run.id, "total": run.total,
+            "passed": run.passed, "failed": run.failed, "pass_rate": round(run.passed / run.total * 100, 1) if run.total else 0,
+            "results": run.results, "duration_ms": run.duration_ms, "created_at": run.created_at.isoformat() if run.created_at else None}
+
+
+@router.get("/{tool_id}/hallucination", dependencies=[Depends(require_permission("tool", "view"))])
+def check_hallucination(tool_id: int, db: Session = Depends(get_db)):
+    """工具调用收据幻觉检测：模型声称调用 vs 实际执行。"""
+    from app.core.tool_eval import detect_hallucination
+
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    return detect_hallucination(db, tool.name)
+
+
+# ==================== 按需暴露工具（上下文优化） ====================
+@router.get("/context", dependencies=[Depends(require_permission("tool", "view"))])
+def tool_context(q: str = Query("", description="任务查询"), k: int = Query(20, ge=1, le=100),
+                 db: Session = Depends(get_db)):
+    """top-k 相关工具选择（按 task 相关性打分取前 k 个）。"""
+    from app.core.tool_context import select_tools_for_query
+
+    return {"query": q, "k": k, "selected": select_tools_for_query(db, q, k=k), "count": len(select_tools_for_query(db, q, k=k))}
+
+
+# ==================== 意图图最小权限（动态最小权限） ====================
+@router.get("/intent-scope", dependencies=[Depends(require_permission("tool", "view"))])
+def intent_scope(q: str = Query("", description="任务描述"), db: Session = Depends(get_db)):
+    """按任务生成最小权限范围：意图 + 允许工具 + 参数范围。"""
+    from app.core.intent_scope import classify_intent, build_scope
+
+    intent = classify_intent(q)
+    scope = build_scope(intent, db)
+    return {"query": q, "intent": intent, "allowed_tools": scope["allowed_tools"],
+            "count": len(scope["allowed_tools"]), "call_order": scope["call_order"]}
+
+
+# ==================== 主动工具发现（Agent 申请→审批→下发） ====================
+@router.post("/requests", dependencies=[Depends(require_permission("tool", "view"))])
+def create_tool_request(payload: dict, db: Session = Depends(get_db)):
+    """Agent 提交工具申请。payload: {agent_id, agent_name, tool_name, reason}"""
+    from app.core.tool_discovery import apply_tool
+
+    tool_name = (payload.get("tool_name") or "").strip()
+    if not tool_name:
+        raise HTTPException(422, "tool_name 必填")
+    return apply_tool(db, payload.get("agent_id"), tool_name,
+                      payload.get("reason") or "", payload.get("agent_name") or "")
+
+
+@router.get("/requests", dependencies=[Depends(require_permission("tool", "view"))])
+def list_tool_requests(status: str | None = Query(None), limit: int = Query(50, ge=1, le=200),
+                       db: Session = Depends(get_db)):
+    """列出工具申请单。"""
+    from app.core.tool_discovery import list_requests
+
+    return {"requests": list_requests(db, status, limit), "total": len(list_requests(db, status, limit))}
+
+
+@router.put("/requests/{req_id}/approve", dependencies=[Depends(require_permission("tool", "view"))])
+def approve_tool_request(req_id: int, note: str = Query("", description="审批备注"),
+                         db: Session = Depends(get_db)):
+    """审批通过 → 下发到 Agent。"""
+    from app.core.tool_discovery import approve_tool
+
+    return approve_tool(db, req_id, reviewer="admin", note=note)
+
+
+@router.put("/requests/{req_id}/reject", dependencies=[Depends(require_permission("tool", "view"))])
+def reject_tool_request(req_id: int, note: str = Query("", description="驳回原因"),
+                        db: Session = Depends(get_db)):
+    """驳回申请。"""
+    from app.core.tool_discovery import reject_tool
+
+    return reject_tool(db, req_id, reviewer="admin", note=note)
+

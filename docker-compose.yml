@@ -95,6 +95,8 @@ services:
       WORKFLOW_SYSTEM_USER_ID: ${WORKFLOW_SYSTEM_USER_ID:-0}
       # MCP 传输鉴权：/mcp 端点访问密钥（.env.dev 里配置，留空跳过鉴权）
       MCP_API_KEY: ${MCP_API_KEY:-}
+      # 独立容器模式：主服务不挂 /mcp，由 soar-mcp-dev 提供（故障隔离）
+      MCP_STANDALONE: "1"
       BAN_ANALYST_AGENT_ID: ${BAN_ANALYST_AGENT_ID:-0}
       # 封禁联动并发：触发消费线程数 / 全局在途实例上限（Redis 计数）
       WORKFLOW_TRIGGER_CONCURRENCY: ${WORKFLOW_TRIGGER_CONCURRENCY:-2}
@@ -128,6 +130,7 @@ services:
       start_period: 90s
     ports:
       - "127.0.0.1:8001:8000"
+
       # 把容器内 syslog 监听端口发布到宿主机，供上游设备(青藤/防火墙)推送
       - "514:514/udp"
       - "514:514/tcp"
@@ -136,6 +139,57 @@ services:
     restart: unless-stopped
     mem_limit: 5g
     memswap_limit: 5g
+
+  # ============ MCP 独立服务（故障隔离）：同一镜像，只挂 /mcp，端口 8003 ============
+  soar-mcp-dev:
+    image: soar-backend:latest
+    container_name: soar-mcp-dev
+    working_dir: /app
+    entrypoint: []
+    command:
+      - sh
+      - -c
+      - |
+        echo "==> [mcp] starting standalone MCP server on 0.0.0.0:8003"
+        exec uvicorn app.mcp_standalone:app --timeout-graceful-shutdown 10 --host 0.0.0.0 --port 8003
+    volumes:
+      - ./backend/app:/app/app
+      - uploads:/app/uploads
+      - backups:/app/backups
+    environment:
+      HTTP_PROXY: ${OUTBOUND_HTTP_PROXY-http://172.19.0.1:8999}
+      HTTPS_PROXY: ${OUTBOUND_HTTPS_PROXY-http://172.19.0.1:8999}
+      NO_PROXY: ${OUTBOUND_NO_PROXY-localhost,127.0.0.1,postgres,redis}
+      PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-soar}
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-soar}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
+      TZ: Asia/Shanghai
+      MCP_API_KEY: ${MCP_API_KEY:-}
+      # 独立进程只做 MCP 查询，连接池调小
+      DB_POOL_SIZE: "2"
+      DB_MAX_OVERFLOW: "5"
+    depends_on:
+      postgres:
+        condition: service_healthy
+      redis:
+        condition: service_healthy
+      backend-dev:
+        condition: service_started
+    healthcheck:
+      test: ["CMD-SHELL", "python -c \"import urllib.request; urllib.request.urlopen('http://127.0.0.1:8003/health', timeout=3)\""]
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 90s
+    ports:
+      - "127.0.0.1:8003:8003"
+    networks: [soar-net]
+    restart: unless-stopped
 
   worker-dev:
     image: soar-backend:latest

@@ -28,6 +28,9 @@ class AuditLog(Base):
     ip_address = Column(String(64), nullable=True)
     # 操作结果：success / failed
     result = Column(String(16), nullable=False, default="success")
+    # 审计链防篡改：prev_hash 指向前一条 chain_hash，chain_hash 为整体哈希
+    prev_hash = Column(String(64), nullable=True)
+    chain_hash = Column(String(64), nullable=True, index=True)
     created_at = Column(DateTime, server_default=func.now(), index=True)
 
     def __repr__(self) -> str:

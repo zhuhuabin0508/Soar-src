@@ -63,6 +63,8 @@ def log_audit(
             result=result,
         )
         db.add(log)
+        db.flush()  # 生成 id 后计算审计链
+        _attach_chain_hash(db, log)
         db.commit()
     except Exception as exc:  # noqa: BLE001
         logger.warning("审计日志记录失败（不阻断主流程）: %s", exc)
@@ -70,6 +72,37 @@ def log_audit(
             db.rollback()
         except Exception:  # noqa: BLE001
             pass
+
+
+def _attach_chain_hash(db, log) -> None:
+    """计算审计链哈希：prev_hash = 上一条 chain_hash，chain_hash = SHA-256(prev+内容)。"""
+    try:
+        from app.models.audit_log import AuditLog
+        from app.core.audit_chain import compute_chain_hash
+
+        last = (
+            db.query(AuditLog)
+            .filter(AuditLog.id != log.id)
+            .order_by(AuditLog.id.desc())
+            .first()
+        )
+        prev_hash = last.chain_hash if last else None
+        rec = {
+            "id": log.id,
+            "user_id": log.user_id,
+            "username": log.username,
+            "action": log.action,
+            "resource_type": log.resource_type,
+            "resource_id": log.resource_id,
+            "detail": log.detail,
+            "ip_address": log.ip_address,
+            "result": log.result,
+            "created_at": log.created_at,
+        }
+        log.prev_hash = prev_hash
+        log.chain_hash = compute_chain_hash(prev_hash, rec)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("审计链计算失败（不影响主流程）: %s", exc)
 
 
 # ============ 全局审计中间件 ============

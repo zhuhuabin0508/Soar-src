@@ -588,8 +588,13 @@ async def _mcp_auth_middleware(request, call_next):
 try:
     from app.mcp.server import server as mcp_server
 
-    app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/"))
-    logger.info("MCP Server 已挂载: /mcp")
+    # 独立容器模式：MCP_STANDALONE=1 时主服务不挂 /mcp（由独立容器提供），
+    # 实现故障隔离；默认 0 时主服务照常挂载（兼容/回滚）。
+    if os.getenv("MCP_STANDALONE", "0") != "1":
+        app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/"))
+        logger.info("MCP Server 已挂载: /mcp")
+    else:
+        logger.info("MCP 由独立容器提供（MCP_STANDALONE=1），主服务不挂载 /mcp")
 except Exception as exc:  # noqa: BLE001
     logger.warning("MCP Server 挂载失败（跳过）: %s", exc)
 

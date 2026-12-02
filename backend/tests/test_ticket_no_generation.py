@@ -17,6 +17,8 @@ import sys
 
 sys.path.insert(0, "/app" if os.path.isdir("/app") else os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
+from datetime import timedelta
+
 import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
@@ -78,6 +80,11 @@ def _clean_db():
 
 def _today() -> str:
     return beijing_now().strftime("%Y%m%d")
+
+
+def _yesterday() -> str:
+    """昨天日期（跨月/跨年安全，不能用 int 减 1：20261201-1=20261200 非法）。"""
+    return (beijing_now() - timedelta(days=1)).strftime("%Y%m%d")
 
 
 def _db():
@@ -204,7 +211,7 @@ class TestGenTicketNo:
         db = _db()
         try:
             _seed_flow(db)
-            _seed_ticket(db, f"TK-{int(_today()) - 1:08d}-0099")
+            _seed_ticket(db, f"TK-{_yesterday()}-0099")
             _seed_ticket(db, f"TK-{_today()}-0001")
             assert _gen_ticket_no(db) == f"TK-{_today()}-0002"
         finally:

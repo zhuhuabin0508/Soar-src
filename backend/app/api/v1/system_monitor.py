@@ -384,6 +384,27 @@ def list_audit_logs(
     }
 
 
+@router.get("/audit-logs/verify-chain")
+def verify_audit_chain(db: Session = Depends(get_db),
+                       _: User = Depends(require_permission("audit_log", "view"))) -> dict:
+    """校验审计链完整性（防篡改）：逐条重算 SHA-256 链，发现破损即报位置。"""
+    from app.core.audit_chain import verify_chain
+
+    rows = db.query(AuditLog).order_by(AuditLog.id.asc()).all()
+    data = [
+        {
+            "id": r.id, "user_id": r.user_id, "username": r.username,
+            "action": r.action, "resource_type": r.resource_type,
+            "resource_id": r.resource_id, "detail": r.detail,
+            "ip_address": r.ip_address, "result": r.result,
+            "created_at": r.created_at,
+            "prev_hash": r.prev_hash, "chain_hash": r.chain_hash,
+        }
+        for r in rows
+    ]
+    return verify_chain(data)
+
+
 @router.get("/audit-logs/export")
 def export_audit_logs(
     action: Optional[str] = Query(None),

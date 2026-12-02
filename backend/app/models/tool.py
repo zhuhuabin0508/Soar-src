@@ -74,6 +74,15 @@ class Tool(Base):
     # enabled=true 时：按 agent_id 确定性分流，前 percent% 的智能体用当前（新）代码，
     # 其余智能体用 baseline_version 快照的旧代码执行；关闭灰度=全量用当前版本。
     gray_config = Column(JSON, nullable=True)
+    # 工具指纹（SHA-256，防投毒）：保存/审批时固定，加载时校验
+    fingerprint = Column(String(64), nullable=True)
+    # 限流/配额：每分钟调用次数上限（0=不限），熔断阈值
+    rate_limit_per_minute = Column(Integer, nullable=False, default=0, server_default="0")
+    rate_limit_burst = Column(Integer, nullable=False, default=0, server_default="0")
+    # 沙箱出站白名单（http 工具）：JSON 数组（host 列表），null/空=不限制
+    egress_allow = Column(JSON, nullable=True)
+    # 多租户隔离：空=公共工具（所有租户可见），非空=仅该租户可见
+    tenant_id = Column(String(64), nullable=True, index=True)
 
     def __repr__(self) -> str:
         return f"<Tool id={self.id} name={self.name!r} type={self.tool_type!r} enabled={self.enabled} status={self.status!r}>"
