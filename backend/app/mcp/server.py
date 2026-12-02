@@ -105,7 +105,9 @@ def _get_engine():
                     enabled_devices=[],
                     tool_configs=None,
                 )
-                _engine = HermesToolEngine(db, safe_agent)
+                from app.platform.agent_runtime import resolve_runtime_user
+
+                _engine = HermesToolEngine(db, safe_agent, user=resolve_runtime_user(db))
                 logger.info(
                     "MCP HermesToolEngine 初始化完成（安全模式）: tools=%s",
                     len(_engine.list_tools()),

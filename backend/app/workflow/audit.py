@@ -34,7 +34,7 @@ def write_audit(
         ip_address: 来源 IP（人工操作记录；系统操作为空）。
     """
     try:
-        db.add(AuditLog(
+        log = AuditLog(
             user_id=user_id,
             username=operator,
             action=action,
@@ -43,7 +43,15 @@ def write_audit(
             detail=json.dumps(detail or {}, ensure_ascii=False, default=str),
             ip_address=ip_address or "",
             result=result,
-        ))
+        )
+        db.add(log)
+        db.flush()
+        # 挂审计链（与 core/audit.log_audit 一致）：prev_hash/chain_hash 防篡改
+        try:
+            from app.core.audit import _attach_chain_hash
+            _attach_chain_hash(db, log)
+        except Exception:  # noqa: BLE001
+            logger.warning("审计链挂接失败（不影响主流程）: %s", resource_id)
         if commit:
             db.commit()
     except Exception:  # noqa: BLE001

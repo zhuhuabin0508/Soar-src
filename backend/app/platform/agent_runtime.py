@@ -52,7 +52,7 @@ def resolve_runtime_user(db: Session):
                 return user
         except Exception:  # noqa: BLE001
             pass
-    return SimpleNamespace(id=0, username="runtime-system")
+    return SimpleNamespace(id=0, username="runtime-system", role=None, role_id=None)
 
 
 def resolve_output_mode(agent: Agent) -> str:
@@ -296,7 +296,7 @@ def _load_agent(db: Session, agent_id: int | None, agent: Agent | None) -> Agent
 def _normalize_user(user):
     if user is not None:
         return user
-    return SimpleNamespace(id=0, username="runtime-system")
+    return SimpleNamespace(id=0, username="runtime-system", role=None, role_id=None)
 
 
 def _parse_input(input_data: str | dict) -> tuple[str, dict]:

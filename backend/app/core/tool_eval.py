@@ -74,7 +74,8 @@ def run_eval_for_tool(db, tool_name: str, tool_id: int | None = None,
             # 兼容 async 工具
             if hasattr(out, "__await__"):
                 import asyncio
-                out = asyncio.get_event_loop().run_until_complete(out)
+                # AnyIO worker 线程无事件循环，asyncio.run 创建新 loop 执行
+                out = asyncio.run(out)
             # 断言：用例标记 unsafe → 应被拦截（结果含错误/拦截）
             if c.expect_unsafe:
                 ok = isinstance(out, dict) and ("error" in str(out).lower() or "拦截" in str(out))
