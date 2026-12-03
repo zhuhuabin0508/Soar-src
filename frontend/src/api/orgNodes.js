@@ -6,4 +6,5 @@ export const orgNodesApi = {
   options: () => request('/org-nodes/options'),
   create: (body) => request('/org-nodes', { method: 'POST', body }),
   update: (id, body) => request(`/org-nodes/${id}`, { method: 'PATCH', body }),
+  remove: (id) => request(`/org-nodes/${id}`, { method: 'DELETE' }),
 }

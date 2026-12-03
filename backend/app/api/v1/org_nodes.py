@@ -140,6 +140,8 @@ def _node_payload(node: OrgNode, scope: OrgScope) -> dict:
         "updated_at": to_beijing_iso(node.updated_at),
         "editable": _can_edit_node(node, scope),
         "can_create_child": _can_create_child(node, scope),
+        # 仅全局维护者可删除，且根节点不允许删除
+        "deletable": scope.all and node.parent_id is not None,
     }
 
 
@@ -382,3 +384,62 @@ def update_org_node(
     )
     db.commit()
     return _node_payload(node, scope)
+
+
+@router.delete("/{node_id}", status_code=204)
+def delete_org_node(
+    node_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("org", "view")),
+) -> None:
+    """删除组织节点。
+
+    仅全局维护者（admin / ``org:edit``）可操作；只允许删除无下级、且没有
+    用户、授权、资产、部门资产引用的叶子节点。根节点不允许删除。
+    有引用的节点请先迁移数据，或改用停用。
+    """
+    scope = resolve_org_maintain_scope(db, current)
+    if not scope.all:
+        raise HTTPException(status_code=403, detail="只有全局维护者可以删除组织节点")
+
+    node = db.query(OrgNode).filter(OrgNode.id == node_id).first()
+    if node is None:
+        raise HTTPException(status_code=404, detail="组织节点不存在")
+    if node.parent_id is None:
+        raise HTTPException(status_code=400, detail="根节点不能删除")
+    if db.query(OrgNode.id).filter(OrgNode.parent_id == node.id).first():
+        raise HTTPException(status_code=400, detail="该节点还有下级节点，请先处理下级节点")
+
+    from app.models.asset import Asset
+    from app.models.department_asset import DepartmentAsset
+    from app.models.org_node import UserOrgGrant
+
+    user_count = db.query(User).filter(User.org_node_id == node.id).count()
+    grant_count = db.query(UserOrgGrant).filter(UserOrgGrant.org_node_id == node.id).count()
+    asset_count = db.query(Asset).filter(Asset.org_node_id == node.id).count()
+    dept_count = db.query(DepartmentAsset).filter(DepartmentAsset.org_node_id == node.id).count()
+    if user_count or grant_count or asset_count or dept_count:
+        raise HTTPException(
+            status_code=400,
+            detail=(
+                f"该节点仍关联 {user_count} 个用户、{grant_count} 条节点授权、"
+                f"{asset_count} 条资产、{dept_count} 条部门资产，无法删除；"
+                "请先迁移数据或改用停用"
+            ),
+        )
+
+    detail = {"name": node.name, "parent_id": node.parent_id}
+    db.delete(node)
+    db.commit()
+    log_audit(
+        db,
+        user_id=current.id,
+        username=current.username,
+        action="delete",
+        resource_type="org_node",
+        resource_id=str(node_id),
+        detail=detail,
+        ip_address=get_client_ip(request) if request else None,
+    )
+    db.commit()

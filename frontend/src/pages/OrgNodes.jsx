@@ -9,6 +9,7 @@ import {
   Pencil,
   Plus,
   RefreshCw,
+  Trash2,
 } from 'lucide-react'
 import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
@@ -294,6 +295,23 @@ export default function OrgNodes() {
     }
   }
 
+  const removeNode = async (node) => {
+    const ok = await confirm({
+      title: '删除组织节点',
+      message: `确定删除「${node.name}」吗？仅无下级、无用户/授权/资产引用的节点可以删除，删除后不可恢复。`,
+      variant: 'danger',
+      confirmText: '删除',
+    })
+    if (!ok) return
+    try {
+      await orgNodesApi.remove(node.id)
+      toast.success('组织节点已删除')
+      await load()
+    } catch (e) {
+      toast.error(e.message || '删除失败')
+    }
+  }
+
   const renderNodes = (items, depth = 0) => (items || []).map((node) => {
     const hasChildren = Array.isArray(node.children) && node.children.length > 0
     const isOpen = expanded.has(node.id)
@@ -357,6 +375,16 @@ export default function OrgNodes() {
                 title={node.status === 'active' ? '停用' : '启用'}
               >
                 {node.status === 'active' ? <Ban className="h-3.5 w-3.5" /> : <CheckCircle2 className="h-3.5 w-3.5" />}
+              </button>
+            )}
+            {node.deletable && (
+              <button
+                type="button"
+                onClick={() => removeNode(node)}
+                className="rounded p-1.5 text-muted-foreground hover:bg-accent hover:text-destructive"
+                title="删除"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
               </button>
             )}
           </div>

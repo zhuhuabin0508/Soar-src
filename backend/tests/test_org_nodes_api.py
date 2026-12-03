@@ -16,7 +16,9 @@ from sqlalchemy.pool import StaticPool
 from app.api.v1.org_nodes import router as org_nodes_router
 from app.database import Base, get_db
 from app.dependencies import get_current_user
+from app.models.asset import Asset, AssetTag, asset_tag_association
 from app.models.audit_log import AuditLog
+from app.models.department_asset import DepartmentAsset
 from app.models.org_node import OrgNode, UserOrgGrant
 from app.models.role import Role
 from app.models.user import User
@@ -33,6 +35,10 @@ _TABLES = [
     OrgNode.__table__,
     UserOrgGrant.__table__,
     AuditLog.__table__,
+    Asset.__table__,
+    AssetTag.__table__,
+    asset_tag_association,
+    DepartmentAsset.__table__,
 ]
 
 _app = FastAPI()
@@ -205,3 +211,86 @@ def _find_node(items: list[dict], node_id: int) -> dict:
         if found:
             return found
     return {}
+
+
+def test_global_editor_can_delete_empty_leaf():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        node_b = _node(db, "B", root.id)
+        role = _role(db, "org_admin", {"org": ["view", "edit"]})
+        user = _user(db, "orgadmin", role, root.id)
+    finally:
+        db.close()
+
+    client = _client(user)
+    tree = client.get("/org-nodes").json()
+    assert _find_node(tree["items"], node_b.id)["deletable"] is True
+    assert _find_node(tree["items"], root.id)["deletable"] is False
+
+    response = client.delete(f"/org-nodes/{node_b.id}")
+    assert response.status_code == 204
+
+    tree = client.get("/org-nodes").json()
+    assert _find_node(tree["items"], node_b.id) == {}
+
+
+def test_cannot_delete_root_or_parent_node():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        _node(db, "A-1", node_a.id)
+        role = _role(db, "org_admin", {"org": ["view", "edit"]})
+        user = _user(db, "orgadmin", role, root.id)
+    finally:
+        db.close()
+
+    client = _client(user)
+    assert client.delete(f"/org-nodes/{root.id}").status_code == 400
+    response = client.delete(f"/org-nodes/{node_a.id}")
+    assert response.status_code == 400
+    assert "下级节点" in response.json()["detail"]
+
+
+def test_cannot_delete_node_with_references():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        role = _role(db, "org_admin", {"org": ["view", "edit"]})
+        user = _user(db, "orgadmin", role, root.id)
+        _user(db, "member", role, node_a.id)
+    finally:
+        db.close()
+
+    client = _client(user)
+    response = client.delete(f"/org-nodes/{node_a.id}")
+    assert response.status_code == 400
+    assert "无法删除" in response.json()["detail"]
+
+
+def test_node_maintainer_cannot_delete():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        child = _node(db, "A-1", node_a.id)
+        role = _role(db, "org_viewer", {"org": ["view"]})
+        user = _user(db, "dept1", role, None)
+        db.add(UserOrgGrant(
+            user_id=user.id,
+            org_node_id=node_a.id,
+            include_descendants=True,
+            can_view=True,
+            can_maintain=True,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    client = _client(user)
+    tree = client.get("/org-nodes").json()
+    assert _find_node(tree["items"], child.id)["deletable"] is False
+    assert client.delete(f"/org-nodes/{child.id}").status_code == 403
