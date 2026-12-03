@@ -1,4 +1,5 @@
 """用户管理 Schema。"""
+from datetime import datetime
 from typing import Optional
 
 from app.schemas._datetime import BeijingDatetime
@@ -21,6 +22,8 @@ class UserCreate(BaseModel):
     role: str = Field("analyst", description="角色名（关联 roles 表 name 字段）")
     role_id: Optional[int] = Field(None, description="角色 ID（优先于 role 字段）")
     is_active: bool = True
+    # 所属组织节点；非 admin 新建用户必填，admin 不传时默认根节点
+    org_node_id: Optional[int] = None
     # 允许的登录方式（为空则允许所有方式）
     allowed_login_methods: Optional[list[str]] = Field(None, description="允许的登录方式：password / otp / sso")
 
@@ -40,6 +43,8 @@ class UserUpdate(BaseModel):
     role: Optional[str] = None
     role_id: Optional[int] = None
     is_active: Optional[bool] = None
+    # 所属组织节点；非 admin 不能改自己，且只能放到自己有权限的节点
+    org_node_id: Optional[int] = None
     # 允许的登录方式
     allowed_login_methods: Optional[list[str]] = None
 
@@ -54,6 +59,10 @@ class UserOut(BaseModel):
     role: str
     role_id: Optional[int] = None
     role_name: Optional[str] = None  # 角色显示名（关联 roles 表 name 字段，自定义角色用）
+    # 组织数据范围
+    org_node_id: Optional[int] = None
+    org_node_name: Optional[str] = None
+    data_scope_all: bool = False
     is_active: bool
     created_at: Optional[BeijingDatetime] = None
     last_login_at: Optional[BeijingDatetime] = None
@@ -82,6 +91,27 @@ class ResetPasswordRequest(BaseModel):
     """管理员重置密码请求体。"""
 
     new_password: str = Field(..., min_length=1, max_length=128)
+
+
+class OrgGrantItem(BaseModel):
+    """一条额外组织节点授权。"""
+
+    org_node_id: int
+    include_descendants: bool = False
+    reason: Optional[str] = Field(None, max_length=255)
+    expires_at: Optional[datetime] = None
+
+
+class OrgGrantUpdate(BaseModel):
+    """替换用户的额外组织节点授权。"""
+
+    grants: list[OrgGrantItem] = Field(default_factory=list)
+
+
+class DataScopeAllUpdate(BaseModel):
+    """设置 admin 用户是否查看全部已挂节点数据。"""
+
+    data_scope_all: bool
 
 
 class UpdateProfileRequest(BaseModel):

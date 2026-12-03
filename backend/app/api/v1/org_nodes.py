@@ -15,11 +15,17 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
-from app.core.data_scope import OrgScope, resolve_org_maintain_scope
+from app.core.data_scope import (
+    OrgScope,
+    resolve_org_maintain_scope,
+    resolve_org_scope,
+)
 from app.core.timezone import to_beijing_iso
 from app.database import get_db
 from app.dependencies import (
     get_current_user,
+    has_permission_for_user,
+    is_admin,
     require_any_permission,
     require_permission,
 )
@@ -214,7 +220,7 @@ def list_org_nodes(
 @router.get("/options")
 def org_node_options(
     db: Session = Depends(get_db),
-    _: User = Depends(
+    current: User = Depends(
         require_any_permission(
             ("org", "view"),
             ("user", "edit"),
@@ -222,13 +228,18 @@ def org_node_options(
         )
     ),
 ) -> dict:
-    """活跃节点选项，供用户管理、资产表单下拉使用。"""
-    nodes = (
-        db.query(OrgNode)
-        .filter(OrgNode.status == "active")
-        .order_by(OrgNode.sort_order, OrgNode.id)
-        .all()
-    )
+    """活跃节点选项，供用户管理、资产表单下拉使用。
+
+    admin 或 ``org:view`` 返回整棵树；其他调用人只返回自己数据/维护范围内的节点。
+    """
+    query = db.query(OrgNode).filter(OrgNode.status == "active")
+    if not (is_admin(current, db) or has_permission_for_user(db, current, "org", "view")):
+        data_scope = resolve_org_scope(db, current)
+        maintain_scope = resolve_org_maintain_scope(db, current)
+        if not (data_scope.all or maintain_scope.all):
+            allowed = set(data_scope.node_ids) | set(maintain_scope.node_ids)
+            query = query.filter(OrgNode.id.in_(allowed))
+    nodes = query.order_by(OrgNode.sort_order, OrgNode.id).all()
     return {
         "items": [
             {

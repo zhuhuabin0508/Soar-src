@@ -1,0 +1,213 @@
+"""用户组织归属、额外授权与全量范围 API 测试。"""
+import os
+import sys
+
+sys.path.insert(
+    0,
+    "/app" if os.path.isdir("/app") else os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+)
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api.v1 import users as users_module
+from app.api.v1.users import router as users_router
+from app.database import Base, get_db
+from app.dependencies import get_current_user
+from app.models.audit_log import AuditLog
+from app.models.org_node import OrgNode, UserOrgGrant
+from app.models.role import Role
+from app.models.system_config import SystemConfig
+from app.models.user import User
+
+_engine = create_engine(
+    "sqlite://",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+_SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
+_TABLES = [
+    User.__table__,
+    Role.__table__,
+    OrgNode.__table__,
+    UserOrgGrant.__table__,
+    SystemConfig.__table__,
+    AuditLog.__table__,
+]
+
+_app = FastAPI()
+_app.include_router(users_router)
+
+
+def setup_function():
+    Base.metadata.drop_all(_engine, tables=_TABLES)
+    Base.metadata.create_all(_engine, tables=_TABLES)
+
+
+def _db():
+    return _SessionLocal()
+
+
+def _node(db, name: str, parent_id: int | None = None) -> OrgNode:
+    node = OrgNode(name=name, parent_id=parent_id, status="active")
+    db.add(node)
+    db.commit()
+    db.refresh(node)
+    db.expunge(node)
+    return node
+
+
+def _role(db, name: str, permissions: dict) -> Role:
+    role = Role(name=name, permissions=permissions, is_system=False)
+    db.add(role)
+    db.commit()
+    db.refresh(role)
+    db.expunge(role)
+    return role
+
+
+def _user(db, username: str, role: Role, org_node_id: int | None = None, *, is_admin_role: bool = False) -> User:
+    user = User(
+        username=username,
+        password_hash="x",
+        role="admin" if is_admin_role else "analyst",
+        role_id=role.id,
+        org_node_id=org_node_id,
+        data_scope_all=is_admin_role,
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    db.expunge(user)
+    return user
+
+
+def _client(current_user: User) -> TestClient:
+    def _override_db():
+        db = _SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    _app.dependency_overrides[get_db] = _override_db
+    _app.dependency_overrides[get_current_user] = lambda: current_user
+    return TestClient(_app)
+
+
+def _setup_users():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        node_b = _node(db, "B", root.id)
+        admin_role = _role(db, "admin", {"user": ["view", "edit"], "role": ["view"]})
+        manager_role = _role(db, "user_manager", {"user": ["view", "edit"]})
+        admin = _user(db, "admin", admin_role, root.id, is_admin_role=True)
+        manager = _user(db, "manager", manager_role, node_a.id)
+        target = _user(db, "target", manager_role, node_a.id)
+        return admin, manager, target, root, node_a, node_b
+    finally:
+        db.close()
+
+
+def test_admin_create_non_admin_requires_org_node(monkeypatch):
+    monkeypatch.setattr(users_module, "hash_password", lambda _pw: "x")
+    admin, *_ = _setup_users()
+    client = _client(admin)
+    response = client.post("/users", json={
+        "username": "new_user",
+        "password": "Str0ng@Pass",
+    })
+    assert response.status_code == 422
+
+
+def test_admin_create_non_admin_with_org_node(monkeypatch):
+    monkeypatch.setattr(users_module, "hash_password", lambda _pw: "x")
+    admin, _, _, root, *_ = _setup_users()
+    client = _client(admin)
+    response = client.post("/users", json={
+        "username": "new_user",
+        "password": "Str0ng@Pass",
+        "org_node_id": root.id,
+    })
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["org_node_id"] == root.id
+    assert body["data_scope_all"] is False
+
+
+def test_admin_create_admin_defaults_root_and_all(monkeypatch):
+    monkeypatch.setattr(users_module, "hash_password", lambda _pw: "x")
+    admin, *_ = _setup_users()
+    client = _client(admin)
+    response = client.post("/users", json={
+        "username": "admin2",
+        "password": "Str0ng@Pass",
+        "role": "admin",
+    })
+    assert response.status_code == 201, response.text
+    body = response.json()
+    assert body["org_node_id"] is not None
+    assert body["data_scope_all"] is True
+
+
+def test_non_admin_cannot_assign_outside_scope(monkeypatch):
+    monkeypatch.setattr(users_module, "hash_password", lambda _pw: "x")
+    _, manager, target, _, node_a, node_b = _setup_users()
+    client = _client(manager)
+    response = client.put(f"/users/{target.id}", json={"org_node_id": node_b.id})
+    assert response.status_code == 403
+
+    response = client.put(f"/users/{target.id}", json={"org_node_id": node_a.id})
+    assert response.status_code == 200, response.text
+
+
+def test_non_admin_cannot_change_own_org_node():
+    _, manager, _, _, node_a, node_b = _setup_users()
+    client = _client(manager)
+    response = client.put(f"/users/{manager.id}", json={"org_node_id": node_b.id})
+    assert response.status_code == 403
+
+
+def test_admin_can_replace_org_grants():
+    admin, _, target, _, node_a, node_b = _setup_users()
+    client = _client(admin)
+    response = client.put(f"/users/{target.id}/org-grants", json={
+        "grants": [
+            {"org_node_id": node_a.id, "include_descendants": True, "reason": "项目协作"},
+            {"org_node_id": node_b.id, "include_descendants": False},
+        ]
+    })
+    assert response.status_code == 200, response.text
+    items = response.json()["items"]
+    assert {item["org_node_id"] for item in items} == {node_a.id, node_b.id}
+
+    response = client.get(f"/users/{target.id}/org-grants")
+    assert response.status_code == 200
+    assert len(response.json()["items"]) == 2
+
+
+def test_non_admin_cannot_replace_org_grants():
+    _, manager, target, _, node_a, _ = _setup_users()
+    client = _client(manager)
+    response = client.put(f"/users/{target.id}/org-grants", json={
+        "grants": [{"org_node_id": node_a.id}]
+    })
+    assert response.status_code == 403
+
+
+def test_admin_can_toggle_data_scope_all():
+    admin, _, target, root, *_ = _setup_users()
+    client = _client(admin)
+
+    response = client.patch(f"/users/{admin.id}/data-scope-all", json={"data_scope_all": False})
+    assert response.status_code == 200
+    assert response.json()["data_scope_all"] is False
+
+    response = client.patch(f"/users/{target.id}/data-scope-all", json={"data_scope_all": True})
+    assert response.status_code == 400

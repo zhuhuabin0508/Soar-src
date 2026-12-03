@@ -33,6 +33,16 @@ export const usersApi = {
   create: (body) => request('/users', { method: 'POST', body }),
   // 更新用户资料（不含密码）
   update: (id, body) => request(`/users/${id}`, { method: 'PUT', body }),
+  // 额外组织节点授权（仅管理员）
+  getOrgGrants: (id) => request(`/users/${id}/org-grants`),
+  updateOrgGrants: (id, grants) =>
+    request(`/users/${id}/org-grants`, { method: 'PUT', body: { grants } }),
+  // 设置 admin 用户全量数据范围
+  setDataScopeAll: (id, dataScopeAll) =>
+    request(`/users/${id}/data-scope-all`, {
+      method: 'PATCH',
+      body: { data_scope_all: dataScopeAll },
+    }),
   // 删除用户
   remove: (id) => request(`/users/${id}`, { method: 'DELETE' }),
   // 管理员重置用户密码

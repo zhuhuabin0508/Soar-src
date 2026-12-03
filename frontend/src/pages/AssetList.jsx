@@ -8,6 +8,7 @@ import {
   Save, Bookmark, MoreVertical, SearchX, MapPin, Columns3,
 } from 'lucide-react'
 import { assetsApi } from '../api/assets'
+import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
 import { inputCls, inputBaseCls, labelCls } from '../components/property/FormControls'
 import {
@@ -108,10 +109,11 @@ function FieldInput({ fdef, value, onChange, fieldOptions, invalid, onBlur }) {
 }
 
 // ===== 动态表单弹窗 =====
-function AssetFormModal({ open, template, templates, initial, onClose, onSubmit, fieldOptions }) {
+function AssetFormModal({ open, template, templates, initial, onClose, onSubmit, fieldOptions, orgNodes }) {
   const [fields, setFields] = useState({})
   const [tagIds, setTagIds] = useState([])
   const [tags, setTags] = useState([])
+  const [orgNodeId, setOrgNodeId] = useState(null)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
   const [fieldErrors, setFieldErrors] = useState({})
@@ -133,11 +135,12 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
     }
     setFields(init)
     setTagIds(initial?.tags?.map((t) => t.id) || [])
+    setOrgNodeId(initial?.org_node_id ?? (orgNodes?.[0]?.id ?? null))
     setErr('')
     setFieldErrors({})
     // 加载标签列表
     assetsApi.listTags().then(setTags).catch(() => {})
-  }, [open, effTemplate, initial])
+  }, [open, effTemplate, initial, orgNodes])
 
   const fieldDefs = useMemo(
     () => (effTemplate?.fields || []).slice().sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0)),
@@ -165,7 +168,7 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
         throw new Error(Object.values(ipErrors)[0])
       }
       setFieldErrors({})
-      await onSubmit({ fields, tag_ids: tagIds })
+      await onSubmit({ fields, tag_ids: tagIds, org_node_id: orgNodeId })
       onClose()
     } catch (e) {
       setErr(e.message || '保存失败')
@@ -196,6 +199,19 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
           {err}
         </div>
       )}
+      <div className="mb-3">
+        <label className={labelCls}>组织节点</label>
+        <select
+          className={inputCls}
+          value={orgNodeId ?? ''}
+          onChange={(e) => setOrgNodeId(e.target.value ? Number(e.target.value) : null)}
+        >
+          <option value="">默认（按当前账号所属节点）</option>
+          {(orgNodes || []).map((node) => (
+            <option key={node.id} value={node.id}>{node.name}</option>
+          ))}
+        </select>
+      </div>
       <div className="grid grid-cols-2 gap-x-4 gap-y-3">
         {fieldDefs.map((f) => (
           <div key={f.key} className={f.width === 'full' ? 'col-span-2' : ''}>
@@ -325,6 +341,12 @@ function DetailDrawer({ open, record, template, templates, onClose, onEdit, onDe
                   style={{ overflowWrap: 'anywhere' }}
                 >
                   {record.identifier || '-'}
+                </span>
+              </div>
+              <div className="flex flex-col">
+                <span className="text-xs text-muted-foreground">组织节点</span>
+                <span className="mt-0.5 break-all text-sm text-foreground">
+                  {record.org_name || '-'}
                 </span>
               </div>
               {fieldDefs.map((f) => {
@@ -944,6 +966,7 @@ export default function AssetList() {
   const [fieldFilters, setFieldFilters] = useState({})
   const [tags, setTags] = useState([])
   const [deptOptions, setDeptOptions] = useState([])
+  const [orgNodes, setOrgNodes] = useState([])
   // 高级筛选面板折叠状态（默认收起，只留搜索框 + 筛选按钮）
   const [filterOpen, setFilterOpen] = useState(false)
   // 当前模板各 select 字段的数据去重值（筛选下拉选项，与模板预设 options 合并）
@@ -1068,6 +1091,7 @@ export default function AssetList() {
     assetsApi.listTemplates().then(setTemplates).catch(() => {})
     assetsApi.listTags().then(setTags).catch(() => {})
     assetsApi.overview().then(setOverview).catch(() => {})
+    orgNodesApi.options().then((r) => setOrgNodes(r.items || [])).catch(() => {})
   }, [])
 
   // URL ↔ activeTypeCode 同步
@@ -1324,7 +1348,7 @@ export default function AssetList() {
       cols.push({ key: 'identifier', header: '标识', sticky: 'left', stickyOffset: IDENTIFIER_COL_STICKY_OFFSET, render: (r) => <TruncateCell text={r.identifier} maxWidth={140} mono /> })
       cols.push({ key: 'name', header: '名称', render: (r) => <TruncateCell text={r.name} maxWidth={140} /> })
       cols.push({ key: 'ip', header: 'IP', render: (r) => <TruncateCell text={r.ip} maxWidth={130} mono /> })
-      cols.push({ key: 'department', header: '部门', render: (r) => <TruncateCell text={r.department} maxWidth={160} /> })
+      cols.push({ key: 'org_name', header: '组织节点', render: (r) => <TruncateCell text={r.org_name || r.department || '-'} maxWidth={160} /> })
       cols.push({ key: 'owner', header: '负责人', render: (r) => <TruncateCell text={r.owner} maxWidth={100} /> })
       cols.push({
         key: 'status', header: '状态',
@@ -1370,11 +1394,11 @@ export default function AssetList() {
   }, [activeTemplate, items, selected, selectAllMode, handleHeaderSelectAll, hiddenFieldKeys])
 
   // 新增/编辑提交
-  const handleSubmit = async ({ fields, tag_ids }) => {
+  const handleSubmit = async ({ fields, tag_ids, org_node_id }) => {
     if (editing) {
-      await assetsApi.update(editing.id, { type_code: editing.type_code, fields, tag_ids: tag_ids })
+      await assetsApi.update(editing.id, { type_code: editing.type_code, fields, tag_ids: tag_ids, org_node_id })
     } else {
-      await assetsApi.create({ type_code: activeTypeCode, fields, tag_ids: tag_ids })
+      await assetsApi.create({ type_code: activeTypeCode, fields, tag_ids: tag_ids, org_node_id })
     }
     setFormOpen(false); setEditing(null)
     load()
@@ -1950,6 +1974,8 @@ export default function AssetList() {
         initial={editing}
         onClose={() => { setFormOpen(false); setEditing(null) }}
         onSubmit={handleSubmit}
+        fieldOptions={fieldOptions}
+        orgNodes={orgNodes}
       />
 
       {/* 详情抽屉 */}
