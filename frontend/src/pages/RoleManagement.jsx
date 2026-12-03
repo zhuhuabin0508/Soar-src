@@ -23,6 +23,7 @@ const LOCAL_MODULE_FALLBACK = {
   ticket_monitor: ['view'],
   open_api: ['view', 'edit'],
   file_receive: ['view', 'download', 'delete', 'manage'],
+  org: ['view', 'edit', 'edit_subtree'],
 }
 const LOCAL_MODULE_LABELS = {
   asset_discovery: '资产发现',
@@ -31,6 +32,10 @@ const LOCAL_MODULE_LABELS = {
   ticket_monitor: '工单监控大屏',
   open_api: 'API开放',
   file_receive: '文件接收',
+  org: '组织架构',
+}
+const LOCAL_ACTION_LABELS = {
+  edit_subtree: '本节点及下级维护',
 }
 
 function mergeModuleDef(modData) {
@@ -39,7 +44,7 @@ function mergeModuleDef(modData) {
   return {
     modules,
     module_labels,
-    action_labels: modData?.action_labels || {},
+    action_labels: { ...LOCAL_ACTION_LABELS, ...(modData?.action_labels || {}) },
   }
 }
 
@@ -101,12 +106,12 @@ const MODULE_GROUPS = [
   {
     key: 'system',
     label: '系统管理',
-    modules: ['user', 'role', 'feedback', 'system_config', 'system_monitor', 'audit_log', 'open_api'],
+    modules: ['user', 'role', 'org', 'feedback', 'system_config', 'system_monitor', 'audit_log', 'open_api'],
   },
 ]
 
 // 所有动作列表（用于表头）
-const ALL_ACTIONS = ['view', 'edit', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'download', 'manage']
+const ALL_ACTIONS = ['view', 'edit', 'edit_subtree', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'download', 'manage']
 
 // 检查是否拥有全部权限
 function hasAllPermissions(permissions, moduleDef) {

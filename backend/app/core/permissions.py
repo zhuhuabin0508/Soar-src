@@ -57,6 +57,7 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     # 系统管理
     "user": ["view", "edit", "delete", "import", "export"],
     "role": ["view", "edit", "delete"],
+    "org": ["view", "edit", "edit_subtree"],
     "feedback": ["view", "edit", "delete"],
     "system_config": ["view", "edit"],
     "system_monitor": ["view"],
@@ -116,6 +117,7 @@ MODULE_LABELS: dict[str, str] = {
     # 系统管理
     "user": "用户管理",
     "role": "角色管理",
+    "org": "组织架构",
     "feedback": "反馈管理",
     "system_config": "系统设置",
     "system_monitor": "系统监控",
@@ -149,6 +151,7 @@ ACTION_LABELS: dict[str, str] = {
     "score": "评分",
     "download": "下载",
     "manage": "管理",
+    "edit_subtree": "本节点及下级维护",
 }
 
 # 权限模块迁移映射（旧模块 → 新模块子项）

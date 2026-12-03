@@ -8,7 +8,7 @@ import {
   ChevronsRight, UserRound, PieChart, Boxes, Info, Bug, MessageSquareWarning, Inbox, PackageCheck,
   CalendarClock, CalendarRange, CalendarX, History, Monitor, FileJson, BellRing, Activity, Globe,
   ShieldBan, Filter, Library, Radio, ListTree, GitGraph, ClipboardCheck, TimerReset, KeyRound, PauseCircle,
-  FileText, Gauge, FolderInput,
+  FileText, Gauge, FolderInput, Network,
 } from 'lucide-react'
 import { useAuthStore } from '../store/authStore'
 import { hasPermission } from '../utils/permissions'
@@ -150,6 +150,7 @@ export const NAV_GROUPS = [
     items: [
       { to: '/users', icon: Users, label: '用户管理', perm: ['user', 'view'] },
       { to: '/roles', icon: ShieldCheck, label: '角色管理', perm: ['role', 'view'] },
+      { to: '/org-nodes', icon: Network, label: '组织架构', perm: ['org', 'view'] },
       { to: '/system-settings', icon: Settings, label: '系统设置', perm: ['system_config', 'view'] },
       { to: '/system-monitor', icon: HeartPulse, label: '系统监控', perm: ['system_monitor', 'view'] },
       { to: '/audit-logs', icon: ScrollText, label: '审计日志', perm: ['audit_log', 'view'] },
@@ -262,6 +263,7 @@ const BREADCRUMB_MAP = {
   '/agent-tutorial': ['智能体', '使用教程'],
   '/users': ['系统管理', '用户管理'],
   '/roles': ['系统管理', '角色管理'],
+  '/org-nodes': ['系统管理', '组织架构'],
   '/system-settings': ['系统管理', '系统设置'],
   '/system-monitor': ['系统管理', '系统监控'],
   '/audit-logs': ['系统管理', '审计日志'],

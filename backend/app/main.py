@@ -122,6 +122,15 @@ def _init_db() -> None:
         # 已有角色补齐新增权限模块（如 asset_discovery），admin 始终展开全量矩阵
         _sync_role_permission_modules(db)
 
+        # 组织树根节点与 admin 默认归属（一次性；不覆盖后续人工调整）
+        try:
+            from app.core.org_seed import ensure_default_org_root
+
+            ensure_default_org_root(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("组织树根节点初始化失败（忽略）: %s", exc)
+            db.rollback()
+
         # 注册内置解析策略（Sangfor XDR 等，幂等；见 app/engine/strategies/）
         try:
             from app.engine.strategy_seed import seed_builtin_strategies

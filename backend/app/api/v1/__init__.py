@@ -40,6 +40,7 @@ from app.api.v1 import (
     notifications,
     open_api,
     open_api_admin,
+    org_nodes,
     reports,
     resource_shares,
     roles,
@@ -97,6 +98,8 @@ api_router.include_router(skills.router)
 # 用户与角色管理
 api_router.include_router(users.router)
 api_router.include_router(roles.router)
+# 组织架构（数据权限的组织树主数据）
+api_router.include_router(org_nodes.router)
 # 系统配置
 api_router.include_router(system_config.router)
 # 系统监控（健康检查/性能指标/审计日志）

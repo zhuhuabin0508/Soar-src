@@ -34,6 +34,7 @@ import BigScreen2 from './pages/BigScreen2'
 import ChatPage from './pages/ChatPage'
 import UserManagement from './pages/UserManagement'
 import RoleManagement from './pages/RoleManagement'
+import OrgNodes from './pages/OrgNodes'
 import SystemSettings from './pages/SystemSettings'
 import SystemMonitor from './pages/SystemMonitor'
 import AuditLogs from './pages/audit/AuditLogs'
@@ -183,6 +184,7 @@ const router = createBrowserRouter([
           // 系统配置
           { path: '/users', element: <RequirePermission perm={['user', 'view']} label="用户管理"><UserManagement /></RequirePermission> },
           { path: '/roles', element: <RequirePermission perm={['role', 'view']} label="角色管理"><RoleManagement /></RequirePermission> },
+          { path: '/org-nodes', element: <RequirePermission perm={['org', 'view']} label="组织架构"><OrgNodes /></RequirePermission> },
           { path: '/system-settings', element: <RequirePermission perm={['system_config', 'view']} label="系统设置"><SystemSettings /></RequirePermission> },
           { path: '/system-monitor', element: <RequirePermission perm={['system_monitor', 'view']} label="系统监控"><SystemMonitor /></RequirePermission> },
           { path: '/audit-logs', element: <RequirePermission perm={['audit_log', 'view']} label="审计日志"><AuditLogs /></RequirePermission> },
