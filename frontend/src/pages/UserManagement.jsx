@@ -25,6 +25,8 @@ import {
   Section,
   TextInput,
   SelectInput,
+  inputCls,
+  labelCls,
 } from '../components/property/FormControls'
 import useLockBackgroundScroll from '../hooks/useLockBackgroundScroll'
 
@@ -637,7 +639,11 @@ function UserManagement() {
     if (canManageSensitive) {
       usersApi.getOrgGrants(row.id)
         .then((res) => {
-          setOrgGrants(Array.isArray(res?.items) ? res.items : [])
+          // expires_at 统一转成 YYYY-MM-DD 供日期控件使用；空值表示永久
+          setOrgGrants((Array.isArray(res?.items) ? res.items : []).map((grant) => ({
+            ...grant,
+            expires_at: grant.expires_at ? String(grant.expires_at).slice(0, 10) : '',
+          })))
           setOrgGrantsLoaded(true)
         })
         .catch(() => {
@@ -652,9 +658,23 @@ function UserManagement() {
   const addOrgGrant = () => {
     setOrgGrants((prev) => [
       ...prev,
-      { org_node_id: orgNodes[0]?.id ?? null, include_descendants: false },
+      { org_node_id: orgNodes[0]?.id ?? null, include_descendants: false, expires_at: '' },
     ])
   }
+
+  // 额外授权提交前序列化：未选节点的行丢弃；有效期留空=永久（null），
+  // 填写日期则当天 23:59:59 前有效。
+  const serializeOrgGrants = (grants) =>
+    (grants || [])
+      .filter((grant) => grant.org_node_id)
+      .map((grant) => ({
+        org_node_id: grant.org_node_id,
+        include_descendants: !!grant.include_descendants,
+        reason: grant.reason || null,
+        expires_at: grant.expires_at
+          ? `${String(grant.expires_at).slice(0, 10)}T23:59:59`
+          : null,
+      }))
 
   const updateOrgGrant = (index, patch) => {
     setOrgGrants((prev) => prev.map((item, idx) => (
@@ -703,7 +723,7 @@ function UserManagement() {
       if (editing) {
         await usersApi.update(editing.id, baseBody)
         if (canManageSensitive && orgGrantsLoaded) {
-          await usersApi.updateOrgGrants(editing.id, orgGrants)
+          await usersApi.updateOrgGrants(editing.id, serializeOrgGrants(orgGrants))
         }
         const targetIsAdmin = editing.role === 'admin' || editing.role_name === 'admin'
         if (canManageSensitive && targetIsAdmin) {
@@ -720,7 +740,7 @@ function UserManagement() {
           org_node_id: form.org_node_id,
         })
         if (canManageSensitive && orgGrantsLoaded && orgGrants.length > 0) {
-          await usersApi.updateOrgGrants(created.id, orgGrants)
+          await usersApi.updateOrgGrants(created.id, serializeOrgGrants(orgGrants))
         }
       }
       setEditOpen(false)
@@ -1323,7 +1343,7 @@ function UserManagement() {
         {canManageSensitive && (
           <Section title="额外组织授权">
             <p className="mb-2 text-xs text-muted-foreground">
-              仅超级管理员可配置；勾选「含下级」会按当前组织树实时展开。
+              仅超级管理员可配置；勾选「含下级」会按当前组织树实时展开。有效期为选填，留空表示永久有效。
             </p>
             <div className="space-y-2">
               {orgGrants.map((grant, index) => (
@@ -1334,6 +1354,15 @@ function UserManagement() {
                       value={grant.org_node_id ? String(grant.org_node_id) : ''}
                       onChange={(v) => updateOrgGrant(index, { org_node_id: v ? Number(v) : null })}
                       options={orgSelectOptions}
+                    />
+                  </div>
+                  <div className="w-[168px]">
+                    <label className={labelCls}>有效期（留空即永久）</label>
+                    <input
+                      type="date"
+                      className={inputCls}
+                      value={grant.expires_at || ''}
+                      onChange={(e) => updateOrgGrant(index, { expires_at: e.target.value })}
                     />
                   </div>
                   <label className="flex items-center gap-1 pb-2 text-xs text-muted-foreground">
