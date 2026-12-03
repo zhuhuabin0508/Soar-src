@@ -21,6 +21,7 @@ from app.api.v1 import (
     bigscreen,
     dashboard,
     deliverables,
+    department_assets,
     device_templates,
     devices,
     duty,
@@ -116,6 +117,8 @@ api_router.include_router(backup.router)
 api_router.include_router(banned_ips.router)
 # 资产管理
 api_router.include_router(assets.router)
+# 部门资产（部门自维护台账，演示版字段）
+api_router.include_router(department_assets.router)
 # 资产类型模板
 api_router.include_router(asset_templates.router)
 # 资源共享授权管理（owner 把资源编辑权限共享给其他用户）

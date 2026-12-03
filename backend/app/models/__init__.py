@@ -28,6 +28,7 @@ from app.models.ban_hit_daily import BanHitDaily
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
 from app.models.deliverable import ServiceCategory, Deliverable
+from app.models.department_asset import DepartmentAsset
 from app.models.device import Device, DeviceAction
 from app.models.device_template import DeviceTemplate, DeviceTemplateAction
 from app.models.duty import (
@@ -160,6 +161,7 @@ __all__ = [
     "AssetCustomField",
     "AssetChange",
     "AssetTag",
+    "DepartmentAsset",
     "AgentMemory",
     "KnowledgeBase",
     "KnowledgeDocument",

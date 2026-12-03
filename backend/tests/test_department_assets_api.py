@@ -1,0 +1,231 @@
+"""部门资产 API 测试：组织范围、CRUD、导入。"""
+import io
+import os
+import sys
+
+sys.path.insert(
+    0,
+    "/app" if os.path.isdir("/app") else os.path.dirname(os.path.dirname(os.path.abspath(__file__))),
+)
+
+from fastapi import FastAPI
+from fastapi.testclient import TestClient
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+from sqlalchemy.pool import StaticPool
+
+from app.api.v1.department_assets import router as department_assets_router
+from app.database import Base, get_db
+from app.dependencies import get_current_user
+from app.models.audit_log import AuditLog
+from app.models.department_asset import DepartmentAsset
+from app.models.org_node import OrgNode, UserOrgGrant
+from app.models.role import Role
+from app.models.user import User
+
+_engine = create_engine(
+    "sqlite://",
+    connect_args={"check_same_thread": False},
+    poolclass=StaticPool,
+)
+_SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
+_TABLES = [
+    User.__table__,
+    Role.__table__,
+    OrgNode.__table__,
+    UserOrgGrant.__table__,
+    DepartmentAsset.__table__,
+    AuditLog.__table__,
+]
+
+_app = FastAPI()
+_app.include_router(department_assets_router)
+
+
+def setup_function():
+    Base.metadata.drop_all(_engine, tables=_TABLES)
+    Base.metadata.create_all(_engine, tables=_TABLES)
+
+
+def _db():
+    return _SessionLocal()
+
+
+def _node(db, name: str, parent_id: int | None = None) -> OrgNode:
+    node = OrgNode(name=name, parent_id=parent_id, status="active")
+    db.add(node)
+    db.commit()
+    db.refresh(node)
+    db.expunge(node)
+    return node
+
+
+def _role(db, name: str, permissions: dict) -> Role:
+    role = Role(name=name, permissions=permissions, is_system=False)
+    db.add(role)
+    db.commit()
+    db.refresh(role)
+    db.expunge(role)
+    return role
+
+
+def _user(db, username: str, role: Role, org_node_id: int | None = None, *, admin: bool = False) -> User:
+    user = User(
+        username=username,
+        password_hash="x",
+        role="admin" if admin else "analyst",
+        role_id=role.id,
+        org_node_id=org_node_id,
+        data_scope_all=admin,
+        is_active=True,
+    )
+    db.add(user)
+    db.commit()
+    db.refresh(user)
+    db.expunge(user)
+    return user
+
+
+def _client(current_user: User) -> TestClient:
+    def _override_db():
+        db = _SessionLocal()
+        try:
+            yield db
+        finally:
+            db.close()
+
+    _app.dependency_overrides[get_db] = _override_db
+    _app.dependency_overrides[get_current_user] = lambda: current_user
+    return TestClient(_app)
+
+
+def _setup():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        node_b = _node(db, "B", root.id)
+        role = _role(db, "dept_operator", {
+            "asset_department": ["view", "edit", "delete", "import", "export"],
+        })
+        user_a = _user(db, "user_a", role, node_a.id)
+        user_b = _user(db, "user_b", role, node_b.id)
+        admin_role = _role(db, "admin", {"asset_department": ["view", "edit", "delete", "import", "export"]})
+        admin = _user(db, "admin", admin_role, root.id, admin=True)
+        asset_a = DepartmentAsset(org_node_id=node_a.id, asset_name="资产A", ip="10.0.0.1")
+        asset_b = DepartmentAsset(org_node_id=node_b.id, asset_name="资产B", ip="10.0.0.2")
+        db.add_all([asset_a, asset_b])
+        db.commit()
+        db.refresh(asset_a)
+        db.refresh(asset_b)
+        ids = (asset_a.id, asset_b.id)
+        return root, node_a, node_b, user_a, user_b, admin, ids
+    finally:
+        db.close()
+
+
+def test_list_only_own_node():
+    _, node_a, node_b, user_a, _, _, (asset_a_id, asset_b_id) = _setup()
+    client = _client(user_a)
+    response = client.get("/department-assets")
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["total"] == 1
+    assert body["items"][0]["id"] == asset_a_id
+    assert body["items"][0]["org_name"] == node_a.name
+
+    # 按节点筛选 B 仍为空
+    response = client.get(f"/department-assets?org_node_id={node_b.id}")
+    assert response.json()["total"] == 0
+
+
+def test_detail_outside_scope_404():
+    _, _, _, user_a, _, _, (_, asset_b_id) = _setup()
+    client = _client(user_a)
+    response = client.get(f"/department-assets/{asset_b_id}")
+    assert response.status_code == 404
+
+
+def test_admin_sees_all_nodes():
+    _, _, _, _, _, admin, (_, asset_b_id) = _setup()
+    client = _client(admin)
+    body = client.get("/department-assets").json()
+    assert body["total"] == 2
+    assert client.get(f"/department-assets/{asset_b_id}").status_code == 200
+
+
+def test_create_defaults_to_own_node():
+    _, node_a, node_b, user_a, _, _, _ = _setup()
+    client = _client(user_a)
+    response = client.post("/department-assets", json={
+        "system_name": "系统1",
+        "asset_name": "新资产",
+        "ip": "10.0.0.9",
+    })
+    assert response.status_code == 201, response.text
+    assert response.json()["org_node_id"] == node_a.id
+
+    # 显式写到范围外节点拒绝
+    response = client.post("/department-assets", json={
+        "org_node_id": node_b.id,
+        "asset_name": "越界资产",
+    })
+    assert response.status_code == 403
+
+
+def test_update_and_delete_scope_checked():
+    _, _, _, user_a, _, _, (_, asset_b_id) = _setup()
+    client = _client(user_a)
+    assert client.put(f"/department-assets/{asset_b_id}", json={"asset_name": "改"}).status_code == 404
+    assert client.delete(f"/department-assets/{asset_b_id}").status_code == 404
+
+
+def test_create_requires_name_or_ip():
+    _, _, _, user_a, _, _, _ = _setup()
+    client = _client(user_a)
+    response = client.post("/department-assets", json={"system_name": "只有系统"})
+    assert response.status_code == 400
+
+
+def test_import_csv_with_headers_and_org_node():
+    _, node_a, _, user_a, _, _, _ = _setup()
+    client = _client(user_a)
+    csv_content = (
+        "组织节点,序号,系统名称,子系统名称,部署环境,资产名称,IP,资产一级分类,资产二级分类,"
+        "应用运维单位/部门,运维负责人,网络资产安全责任单位/部门,安全责任人,所属云,网段,备注\n"
+        f"{node_a.name},1,导入系统,子1,生产,导入资产,10.0.0.11,一级,二级,运维部,张三,安全部,李四,公有云,10.0.0.0/24,备注\n"
+        ",2,导入系统2,,测试,导入资产2,10.0.0.12,,,,,,,,,\n"
+        ",3,,,,,,,,,,,,,,,\n"
+        ",4,缺资产名/IP,,,,,,,,,,,,,,\n"
+    )
+    response = client.post(
+        "/department-assets/import",
+        files={"file": ("dept.csv", io.BytesIO(csv_content.encode("utf-8")), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["success"] == 2
+    assert body["failed"] == 1
+    assert body["errors"][0]["row"] == 5
+
+    listed = client.get("/department-assets").json()
+    # 初始化时已有一条「资产A」，再加导入的 2 条
+    assert listed["total"] == 3
+    names = {item["asset_name"] for item in listed["items"]}
+    assert {"导入资产", "导入资产2"} <= names
+
+
+def test_import_permission_denied_without_import():
+    db = _db()
+    try:
+        root = _node(db, "ROOT2")
+        role = _role(db, "viewer_only", {"asset_department": ["view"]})
+        user = _user(db, "viewer", role, root.id)
+    finally:
+        db.close()
+    client = _client(user)
+    response = client.post(
+        "/department-assets/import",
+        files={"file": ("dept.csv", io.BytesIO(b"asset_name\nx\n"), "text/csv")},
+    )
+    assert response.status_code == 403

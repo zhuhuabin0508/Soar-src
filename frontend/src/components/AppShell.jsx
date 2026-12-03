@@ -8,7 +8,7 @@ import {
   ChevronsRight, UserRound, PieChart, Boxes, Info, Bug, MessageSquareWarning, Inbox, PackageCheck,
   CalendarClock, CalendarRange, CalendarX, History, Monitor, FileJson, BellRing, Activity, Globe,
   ShieldBan, Filter, Library, Radio, ListTree, GitGraph, ClipboardCheck, TimerReset, KeyRound, PauseCircle,
-  FileText, Gauge, FolderInput, Network,
+  FileText, Gauge, FolderInput, Network, Building2,
 } from 'lucide-react'
 import { useAuthStore } from '../store/authStore'
 import { hasPermission } from '../utils/permissions'
@@ -63,6 +63,7 @@ export const NAV_GROUPS = [
         children: [
           { to: '/assets', icon: PieChart, label: '资产总览', end: true, perm: ['asset_overview', 'view'] },
           { to: '/assets/list', icon: ListIcon, label: '资产清单', end: true, perm: ['asset_list', 'view'] },
+          { to: '/assets/department', icon: Building2, label: '部门资产', end: true, perm: ['asset_department', 'view'] },
           { to: '/assets/templates', icon: Boxes, label: '类型模板', end: true, perm: ['asset_templates', 'view'] },
           { to: '/assets/discovery', icon: ListIcon, label: '资产发现', end: true, perm: ['asset_discovery', 'view'] },
         ],
@@ -222,6 +223,7 @@ const BREADCRUMB_MAP = {
   '/logs': ['运行监控', '日志中心'],
   '/assets': ['资源管理', '资产管理', '资产总览'],
   '/assets/list': ['资源管理', '资产管理', '资产清单'],
+  '/assets/department': ['资源管理', '资产管理', '部门资产'],
   '/assets/templates': ['资源管理', '资产管理', '类型模板'],
   '/assets/discovery': ['资源管理', '资产管理', '资产发现'],
   '/assets/legacy': ['资源管理', '资产管理'],

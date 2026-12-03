@@ -44,6 +44,7 @@ import ApiOpenManage from './pages/openapi/ApiOpenManage'
 import Assets from './pages/Assets'
 import AssetOverview from './pages/AssetOverview'
 import AssetList from './pages/AssetList'
+import DepartmentAssets from './pages/DepartmentAssets'
 import AssetTemplates from './pages/AssetTemplates'
 import Profile from './pages/Profile'
 import AgentTutorial from './pages/AgentTutorial'
@@ -173,6 +174,7 @@ const router = createBrowserRouter([
           { path: '/banned-ips', element: <HomeRedirect /> },
           { path: '/assets', element: <RequirePermission perm={['asset_overview', 'view']} label="资产总览"><AssetOverview /></RequirePermission> },
           { path: '/assets/list', element: <RequirePermission perm={['asset_list', 'view']} label="资产清单"><AssetList /></RequirePermission> },
+          { path: '/assets/department', element: <RequirePermission perm={['asset_department', 'view']} label="部门资产"><DepartmentAssets /></RequirePermission> },
           { path: '/assets/templates', element: <RequirePermission perm={['asset_templates', 'view']} label="类型模板"><AssetTemplates /></RequirePermission> },
           { path: '/assets/discovery', element: <RequirePermission perm={['asset_discovery', 'view']} label="资产发现"><GovCloudAssets /></RequirePermission> },
           { path: '/assets/legacy', element: <RequirePermission perm={['asset_list', 'view']} label="资产清单"><Assets /></RequirePermission> },
