@@ -21,10 +21,14 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request, Response
 from pydantic import BaseModel, Field
 from sqlalchemy import func, text as sa_text
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
+from app.core.event_identity import prepare_event_fields
+from app.core.normalization_gate import proof_summary, replay_samples
 from app.core.timezone import BEIJING_TZ, beijing_now
+from app.models.normalization import NormalizationProof, NormalizationSample
 from app.database import SessionLocal, get_db
 from app.dependencies import get_current_user, require_permission
 from app.engine.classifier import ClassifierRouter, ERR_UNKNOWN_LOG_TYPE
@@ -104,30 +108,113 @@ class SQLAlchemySink:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def save_alert(self, fields: dict[str, Any]) -> str:
-        """写入标准告警表；uuid 重复时跳过并返回 duplicate（幂等）。
+    def _publish_ingested(self, fields: dict[str, Any], alert_id: int) -> None:
+        """发布入库事件（只记日志，不回滚入库）。"""
+        if str(fields.get("parse_status") or "") not in ("success", "partial"):
+            return
+        try:
+            from app.workflow.trigger import publish_alert_ingested
 
-        入库成功（parse_status 为 success/partial）后发布 alert.ingested 事件，
-        触发封禁工作流（进程内异步队列，不阻塞入库；发布失败不回滚）。
+            publish_alert_ingested({**fields, "id": alert_id})
+        except Exception:  # noqa: BLE001
+            logger.exception("alert.ingested 事件发布失败（不影响入库）")
+
+    def _find_by_identity(self, xdr_alert_id: str, fingerprint: str, uuid_val: str):
+        """按 XDR 告警 ID → 内容指纹 → uuid 依次查找既有事件。
+
+        uuid 兜底用于轻量迁移后的存量行：这些行 xdr_alert_id / dedup_fingerprint
+        为空字符串，只按前两者查找会漏检并在插入时命中 uuid 唯一约束。
         """
+        if xdr_alert_id:
+            row = (
+                self.db.query(AlertEvent)
+                .filter(AlertEvent.xdr_alert_id == xdr_alert_id)
+                .order_by(AlertEvent.id.desc())
+                .first()
+            )
+            if row is not None:
+                return row
+        if fingerprint:
+            row = (
+                self.db.query(AlertEvent)
+                .filter(AlertEvent.dedup_fingerprint == fingerprint)
+                .order_by(AlertEvent.id.desc())
+                .first()
+            )
+            if row is not None:
+                return row
+        if uuid_val:
+            return self.db.query(AlertEvent).filter(AlertEvent.uuid == uuid_val).first()
+        return None
+
+    @staticmethod
+    def _update_existing(row: AlertEvent, fields: dict[str, Any]) -> None:
+        """同一 XDR 告警内容变化：更新可变字段并递增版本，保留原 uuid。"""
+        # event_version 只能由本方法自增，避免 fields 中携带的默认值把版本重置为 1
+        immutable = {"id", "uuid", "created_at", "event_version"}
+        for key, value in fields.items():
+            if key in immutable or not hasattr(row, key):
+                continue
+            setattr(row, key, value)
+        row.event_version = int(row.event_version or 1) + 1
+
+    def save_alert(self, fields: dict[str, Any]) -> str:
+        """写入标准告警表（A2 幂等）。
+
+        - 同内容不同 uuid：返回 duplicate（不新增行）；
+        - 同一 XDR 告警 ID 内容变化：更新既有行、event_version+1，返回 updated；
+        - 新事件：插入并返回 inserted。
+        """
+        fields = prepare_event_fields(fields)
         uuid_val = str(fields.get("uuid") or "")
         if not uuid_val:
             raise ValueError("uuid 缺失，无法入库")
+        xdr_alert_id = str(fields.get("xdr_alert_id") or "")
+        fingerprint = str(fields.get("dedup_fingerprint") or "")
         try:
-            exists = self.db.query(AlertEvent.id).filter(AlertEvent.uuid == uuid_val).first()
-            if exists:
-                return "duplicate"
+            existing = self._find_by_identity(xdr_alert_id, fingerprint, uuid_val)
+            if existing is not None:
+                if xdr_alert_id and existing.xdr_alert_id != xdr_alert_id:
+                    # 历史行未带 XDR ID：补写身份后继续按内容判定，避免 uuid 唯一冲突
+                    if not existing.xdr_alert_id:
+                        existing.xdr_alert_id = xdr_alert_id
+                        self.db.commit()
+                    else:
+                        return "duplicate"
+                if fingerprint and existing.dedup_fingerprint == fingerprint:
+                    return "duplicate"
+                self._update_existing(existing, fields)
+                self.db.commit()
+                self._publish_ingested(
+                    {**fields, "event_version": existing.event_version}, existing.id
+                )
+                return "updated"
+
             alert_row = AlertEvent(**fields)
             self.db.add(alert_row)
             self.db.commit()
-            # 发布入库事件（触发封禁工作流；只记日志不回滚入库）
-            if str(fields.get("parse_status") or "") in ("success", "partial"):
-                try:
-                    from app.workflow.trigger import publish_alert_ingested
-                    publish_alert_ingested({**fields, "id": alert_row.id})
-                except Exception:  # noqa: BLE001
-                    logger.exception("alert.ingested 事件发布失败（不影响入库）")
+            self._publish_ingested(fields, alert_row.id)
             return "inserted"
+        except IntegrityError:
+            # 并发入库触发唯一索引：回查并按既有事件处理
+            self.db.rollback()
+            existing = self._find_by_identity(xdr_alert_id, fingerprint, uuid_val)
+            if existing is None:
+                raise
+            if xdr_alert_id and existing.xdr_alert_id != xdr_alert_id:
+                if not existing.xdr_alert_id:
+                    existing.xdr_alert_id = xdr_alert_id
+                    self.db.commit()
+                else:
+                    return "duplicate"
+            if fingerprint and existing.dedup_fingerprint == fingerprint:
+                return "duplicate"
+            self._update_existing(existing, fields)
+            self.db.commit()
+            self._publish_ingested(
+                {**fields, "event_version": existing.event_version}, existing.id
+            )
+            return "updated"
         except Exception:
             self.db.rollback()
             raise
@@ -234,6 +321,10 @@ class StrategyPublishBody(BaseModel):
     """发布请求体。"""
 
     remark: str = Field("", max_length=500, description="版本说明")
+    break_glass_reason: str = Field(
+        "", max_length=500,
+        description="归一化回放门禁未通过时的破例原因（留证后放行）",
+    )
 
 
 class StrategyRollbackBody(BaseModel):
@@ -1116,6 +1207,68 @@ def publish_strategy(
         .scalar()
         or 0
     ) + 1
+
+    # R5 归一化回放门禁：配置了真实样本时必须回放通过；破例需原因并留证。
+    samples = (
+        db.query(NormalizationSample)
+        .filter(
+            NormalizationSample.strategy_id == strat.id,
+            NormalizationSample.enabled == 1,
+        )
+        .order_by(NormalizationSample.id.asc())
+        .all()
+    )
+    gate = {"passed": None, "skipped": True, "reason": "未配置启用的真实样本，已跳过门禁"}
+    if samples:
+        verdict = replay_samples(
+            {
+                "id": strat.id,
+                "strategy_name": str(draft.get("strategy_name") or strat.strategy_name),
+                "device_type": str(draft.get("device_type") or strat.device_type),
+                "version": str(draft.get("version") or strat.version),
+                "config": draft,
+            },
+            [
+                {
+                    "id": s.id,
+                    "name": s.name,
+                    "raw": s.raw,
+                    "expected_fields": s.expected_fields,
+                }
+                for s in samples
+            ],
+        )
+        break_glass = bool(body.break_glass_reason.strip())
+        db.add(NormalizationProof(**proof_summary(
+            strat.id,
+            verdict,
+            version_no=new_no,
+            break_glass=break_glass,
+            reason=body.break_glass_reason.strip(),
+            created_by=getattr(user, "username", "") or "",
+        )))
+        if not verdict["passed"] and not break_glass:
+            db.commit()
+            raise HTTPException(
+                status_code=409,
+                detail=(
+                    f"归一化回放门禁未通过：{verdict['reason']} "
+                    f"（{verdict['passed_count']}/{verdict['sample_count']} 通过，"
+                    f"覆盖率 {verdict['coverage']:.0%} / 阈值 {verdict['min_coverage']:.0%}）。"
+                    "请先修复映射或填写 break-glass 原因后重试。"
+                ),
+            )
+        gate = {
+            "passed": verdict["passed"],
+            "skipped": False,
+            "break_glass": break_glass,
+            "coverage": verdict["coverage"],
+            "min_coverage": verdict["min_coverage"],
+            "sample_count": verdict["sample_count"],
+            "passed_count": verdict["passed_count"],
+            "reason": body.break_glass_reason.strip() or verdict["reason"],
+        }
+
     config_text = json.dumps(draft, ensure_ascii=False)
     strat.config = config_text
     strat.strategy_name = str(draft.get("strategy_name") or strat.strategy_name).strip()
@@ -1152,7 +1305,12 @@ def publish_strategy(
         ip_address=get_client_ip(request),
     )
     logger.info("解析策略发布: id=%s v%s（原 v%s）", strat.id, new_no, old_no)
-    return {"id": strat.id, "published_version_no": new_no, "published": True}
+    return {
+        "id": strat.id,
+        "published_version_no": new_no,
+        "published": True,
+        "normalization_gate": gate,
+    }
 
 
 @router.delete(

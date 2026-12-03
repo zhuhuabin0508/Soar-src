@@ -752,7 +752,8 @@ function ToolList() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="shrink-0 border-b border-border bg-card">
+        <div className="flex items-center justify-between gap-4 px-6 py-4">
         <div className="flex min-w-0 items-baseline gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">工具</h1>
           {!loading && (
@@ -802,17 +803,8 @@ function ToolList() {
             </button>
           )}
         </div>
-      </header>
-
-      <div className="flex-1 overflow-y-auto p-6">
-        {error && (
-          <div className="mb-4 w-full rounded-md border border-destructive/40 bg-destructive/10 px-4 py-2 text-sm text-destructive">
-            {error}
-          </div>
-        )}
-
-        {/* Tab：全部 / 自定义 / 系统内置（带计数） */}
-        <div className="mb-4">
+        </div>
+        <div className="px-6 pb-4">
           <PillTabs
             items={[
               { key: 'all', label: '全部工具', count: rows.length },
@@ -823,6 +815,14 @@ function ToolList() {
             onChange={(v) => { setTabFilter(v); setPage(1) }}
           />
         </div>
+      </header>
+
+      <div className="flex-1 overflow-y-auto p-6">
+        {error && (
+          <div className="mb-4 w-full rounded-md border border-destructive/40 bg-destructive/10 px-4 py-2 text-sm text-destructive">
+            {error}
+          </div>
+        )}
 
         <FilterBar
           search={{ value: search, onChange: (v) => { setSearch(v); setPage(1) }, placeholder: '搜索工具名称或描述...' }}

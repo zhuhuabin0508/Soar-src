@@ -42,6 +42,45 @@ services:
     networks: [soar-net]
     restart: unless-stopped
 
+  # 单节点 Kafka（KRaft，无 ZooKeeper）：供「Kafka 消费」接收器接入
+  # 容器内地址 kafka:9092（接收器 bootstrap 填这个）；
+  # 其它系统/宿主机走 EXTERNAL 监听：<KAFKA_ADVERTISE_HOST>:19092
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: soar-kafka
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://${KAFKA_ADVERTISE_HOST:-localhost}:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      # 单节点：所有内部 topic 单副本；允许自动建 topic 便于快速接入
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      TZ: Asia/Shanghai
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      # 对局域网开放（Windows 防火墙需放行 TCP 19092）
+      - "19092:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [soar-net]
+    restart: unless-stopped
+    mem_limit: 1g
+
   backend-dev:
     image: soar-backend:latest
     container_name: soar-backend-dev
@@ -240,5 +279,8 @@ volumes:
   backups:
     external: true
     name: soaragent_backups
+  # Kafka 数据（固定 name，避免 compose 项目名变化导致重建丢数据）
+  kafka_data:
+    name: soaragent_kafka_data
   # frontend node_modules 匿名卷（隔离 Windows/容器两种平台的依赖）
   frontend_node_modules:

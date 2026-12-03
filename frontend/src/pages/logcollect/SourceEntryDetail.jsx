@@ -92,8 +92,9 @@ export default function SourceEntryDetail() {
   const deviceTypeLabel = entry.device_type ? (DEVICE_TYPE_LABELS[entry.device_type] || entry.device_type) : ''
 
   return (
-    <div className="mx-auto flex w-full max-w-[1200px] flex-col gap-4 px-6 py-6">
-      {/* 页头：返回 + 名称/IP + 状态徽标 + 接收器 */}
+    <div className="flex w-full flex-col gap-4 px-6 py-6">
+      {/* 页头卡片：返回 + 名称/IP + 状态徽标 + 接收器 + 视图切换 */}
+      <div className="rounded-xl border border-border bg-card px-6 py-4">
       <div className="flex items-start justify-between gap-4">
         <div className="flex min-w-0 items-center gap-3">
           <button
@@ -125,8 +126,7 @@ export default function SourceEntryDetail() {
         </Button>
       </div>
 
-      {/* Tab 切换 */}
-      <div className="mb-4">
+      <div className="mt-4">
         <PillTabs
           items={[
             { key: 'basic', label: '基本信息', icon: Info },
@@ -136,6 +136,7 @@ export default function SourceEntryDetail() {
           value={tab}
           onChange={setTab}
         />
+      </div>
       </div>
 
       {tab === 'basic' && <BasicInfoTab entry={entry} devices={devices} onSaved={load} onDeleted={() => navigate('/source-entries')} />}

@@ -321,6 +321,18 @@ async def lifespan(app: FastAPI):
             _db.close()
     except Exception as exc:  # noqa: BLE001
         logger.warning("工单安全分析研判智能体初始化失败（忽略，首次调用时惰性重试）: %s", exc)
+    # IP 封禁研判智能体幂等初始化（缺失自动创建、提示词版本变化刷新）
+    try:
+        from app.core.ban_analyst.ensure import ensure_ban_analyst_agent
+        from app.database import SessionLocal
+
+        _db = SessionLocal()
+        try:
+            ensure_ban_analyst_agent(_db)
+        finally:
+            _db.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("IP 封禁研判智能体初始化失败（忽略，首次调用时惰性重试）: %s", exc)
     # 推送系统更新通知（版本变化时广播到通知中心）
     try:
         from app.core.changelog import notify_system_update

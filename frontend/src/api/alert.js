@@ -55,6 +55,11 @@ export const alertApi = {
 
   // 处置时间线
   handleLogs: (id) => request(`/alerts/${id}/handle-logs`),
+
+  // P4 分析溯源：按事件还原 run → 证据 → 结论时间线
+  analysisTimeline: (id) => request(`/event-analysis/events/${id}/timeline`),
+  // P4 分析包导出（JSON 下载地址，用于浏览器直接打开）
+  analysisExportUrl: (id) => `/api/v1/event-analysis/events/${id}/export`,
 }
 
 // 告警规则 API：规则 CRUD / 启停 / 拖拽排序 / 批量操作 / 命中记录 / 快速开始模板 / 样例测试
@@ -109,6 +114,16 @@ export const alertRuleApi = {
     }
     return res.blob()
   },
+}
+
+// 事件策略 API（R2）：过滤/抑制/标签/优先级 + 决策记录
+export const eventPolicyApi = {
+  list: () => request('/event-policies'),
+  decisions: (params = {}) => request(`/event-policies/decisions${_qs(params)}`),
+  create: (body) => request('/event-policies', { method: 'POST', body }),
+  update: (id, body) => request(`/event-policies/${id}`, { method: 'PUT', body }),
+  remove: (id) => request(`/event-policies/${id}`, { method: 'DELETE' }),
+  toggle: (id) => request(`/event-policies/${id}/toggle`, { method: 'PATCH' }),
 }
 
 // 告警规则分组 API：列表（含计数）/ 新建 / 重命名 / 删除（规则移入「其他」）

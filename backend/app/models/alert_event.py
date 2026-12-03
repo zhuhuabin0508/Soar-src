@@ -17,6 +17,22 @@ class AlertEvent(Base):
     # ===== 标识与租户 =====
     id = Column(Integer, primary_key=True, index=True)
     uuid = Column(String(128), unique=True, index=True, nullable=False, comment="告警唯一ID")
+    # A2：XDR 原始告警 ID（同 ID 内容变化走版本更新，不新增重复行）
+    xdr_alert_id = Column(String(128), default="", index=True, comment="XDR 原始告警 ID")
+    # A2：内容指纹（同内容不同 uuid 视为重复投递）
+    dedup_fingerprint = Column(String(64), default="", index=True, comment="去重内容指纹")
+    # A2：同一 XDR 告警的更新版本号
+    event_version = Column(Integer, default=1, nullable=False, comment="事件版本号")
+    # L3：Event v1 活动投影（actor / action / resource / outcome）
+    event_schema_version = Column(String(16), default="1.0", nullable=False, comment="事件模型版本")
+    actor_id = Column(String(128), default="", comment="主体 ID")
+    actor_kind = Column(String(32), default="", comment="主体类型：human/service_account/workload/unknown")
+    actor_name = Column(String(255), default="", comment="主体名称")
+    action = Column(String(128), default="", comment="动作")
+    resource_type = Column(String(64), default="", comment="资源类型")
+    resource_id = Column(String(128), default="", comment="资源 ID")
+    resource_name = Column(String(255), default="", comment="资源名称")
+    outcome = Column(String(64), default="", comment="结果")
     seq_id = Column(String(128), default="", comment="序列号")
     tenant = Column(String(128), default="", index=True, comment="租户")
     customer = Column(String(128), default="", comment="客户")

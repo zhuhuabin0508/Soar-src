@@ -814,7 +814,7 @@ function SystemMonitor() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex items-center justify-between border-b border-border bg-card px-6 py-4">
+      <header className="flex items-center justify-between bg-card px-6 py-4">
         <div className="flex items-center gap-4">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">系统监控</h1>
         </div>

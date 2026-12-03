@@ -66,6 +66,9 @@ _EXPORT_COLUMNS = [
     ("方向", "direction_name"), ("协议", "protocol"), ("攻击阶段", "stage_name"),
     ("威胁大类", "threat_class"), ("威胁类型", "threat_type"),
     ("处置状态", "deal_status_name"), ("解析状态", "parse_status"),
+    ("XDR告警ID", "xdr_alert_id"), ("事件版本", "event_version"),
+    ("主体", "actor_name"), ("主体类型", "actor_kind"), ("动作", "action"),
+    ("资源", "resource_name"), ("资源类型", "resource_type"), ("结果", "outcome"),
     ("发生时间", "occur_timestamp"), ("上报时间", "upload_time"), ("uuid", "uuid"),
 ]
 
@@ -127,7 +130,9 @@ def _build_query(
     if stages:
         query = query.filter(AlertEvent.stage.in_(stages))
     if directions:
-        query = query.filter(AlertEvent.direction.in_(directions))
+        # direction 列是 VARCHAR，前端筛选值按 int 传入；必须转字符串再比较，
+        # 否则 PostgreSQL 报 operator does not exist: character varying = integer
+        query = query.filter(AlertEvent.direction.in_([str(v) for v in directions]))
     if parse_status:
         query = query.filter(AlertEvent.parse_status == parse_status)
     if device_type:
@@ -187,6 +192,20 @@ def _serialize(row: AlertEvent, *, full: bool = False, list_mode: bool = False) 
         "created_at": row.created_at,
         # 告警聚合（XDR：同键同窗合并计数，1=未聚合）
         "aggregation_count": row.aggregation_count if row.aggregation_count is not None else 1,
+        # A2：XDR 原始告警 ID / 事件版本 / 去重指纹
+        "xdr_alert_id": row.xdr_alert_id or "",
+        "event_version": row.event_version if row.event_version is not None else 1,
+        "dedup_fingerprint": row.dedup_fingerprint or "",
+        # L3：Event v1 活动投影
+        "event_schema_version": row.event_schema_version or "1.0",
+        "actor_id": row.actor_id or "",
+        "actor_kind": row.actor_kind or "",
+        "actor_name": row.actor_name or "",
+        "action": row.action or "",
+        "resource_type": row.resource_type or "",
+        "resource_id": row.resource_id or "",
+        "resource_name": row.resource_name or "",
+        "outcome": row.outcome or "",
     }
     if not (full or list_mode):
         return data

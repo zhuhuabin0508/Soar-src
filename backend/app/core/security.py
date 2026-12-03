@@ -631,6 +631,39 @@ def run_lightweight_migrations(engine) -> None:
                 "aggregation_key": "VARCHAR(255) NOT NULL DEFAULT ''",
             },
         )
+        # A2：事件身份/去重指纹/版本（同 XDR 告警更新走版本，不新增重复行）
+        ensure_columns(
+            engine,
+            "alert_events",
+            {
+                "xdr_alert_id": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "dedup_fingerprint": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "event_version": "INTEGER NOT NULL DEFAULT 1",
+                # L3：Event v1 活动投影
+                "event_schema_version": "VARCHAR(16) NOT NULL DEFAULT '1.0'",
+                "actor_id": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "actor_kind": "VARCHAR(32) NOT NULL DEFAULT ''",
+                "actor_name": "VARCHAR(255) NOT NULL DEFAULT ''",
+                "action": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "resource_type": "VARCHAR(64) NOT NULL DEFAULT ''",
+                "resource_id": "VARCHAR(128) NOT NULL DEFAULT ''",
+                "resource_name": "VARCHAR(255) NOT NULL DEFAULT ''",
+                "outcome": "VARCHAR(64) NOT NULL DEFAULT ''",
+            },
+        )
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(
+                    'CREATE INDEX IF NOT EXISTS "ix_alert_events_xdr_alert_id" '
+                    'ON "alert_events" ("xdr_alert_id")'
+                ))
+                conn.execute(text(
+                    'CREATE UNIQUE INDEX IF NOT EXISTS "uq_alert_events_dedup_fingerprint" '
+                    'ON "alert_events" ("dedup_fingerprint") '
+                    "WHERE \"dedup_fingerprint\" <> ''"
+                ))
+        except Exception:  # noqa: BLE001
+            logger.exception("轻量迁移: alert_events 事件身份索引创建失败（不阻塞启动）")
         # ban_records 表新增工单同步来源列
         # （工单应急处置节点提交后同步封禁记录：来源工单 + 封禁设备信息）
         ensure_columns(

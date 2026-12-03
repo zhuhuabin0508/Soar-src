@@ -736,7 +736,7 @@ function DeviceManagement() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="flex items-center justify-between gap-4 bg-card px-6 py-4">
         <div className="flex min-w-0 items-baseline gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">设备对接</h1>
           {activeTab === 'devices' && !loading && (

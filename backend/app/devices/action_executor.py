@@ -522,14 +522,16 @@ def execute_device_action(
         return {"success": False, "status_code": None, "response_body": None,
                 "error": str(exc), "latency_ms": 0}
     start = _time.perf_counter()
-    # 若调用方未显式传超时，则用设备配置，缺省 30
-    timeout = timeout if timeout is not None else (device.timeout or 30)
-    verify = bool(device.verify_tls)
-    max_retries = device.max_retries if device.max_retries is not None else 0
+    # 直接使用设备自身连接参数
+    dev_for_build = device
+    # 若调用方未显式传超时，则用设备/Profile 配置，缺省 30
+    timeout = timeout if timeout is not None else (dev_for_build.timeout or 30)
+    verify = bool(dev_for_build.verify_tls)
+    max_retries = dev_for_build.max_retries if dev_for_build.max_retries is not None else 0
 
     try:
         method, url, headers, auth, req_body = _build_request(
-            device, action, params, skip_required_check=skip_required_check
+            dev_for_build, action, params, skip_required_check=skip_required_check
         )
     except ValueError as exc:
         return {"success": False, "status_code": None, "response_body": None,
@@ -546,9 +548,9 @@ def execute_device_action(
     # 设备 HTTP（含青藤登录与重试退避）。因此先把 HTTP 阶段需要的属性快照成
     # 纯值对象，rollback 后到 HTTP 结束一律使用快照，不再触碰 ORM 实例。
     dev_snap = SimpleNamespace(
-        id=device.id, name=device.name, api_url=device.api_url,
-        auth_type=device.auth_type, username=device.username,
-        password=device.password, api_key=device.api_key,
+        id=device.id, name=device.name, api_url=dev_for_build.api_url,
+        auth_type=dev_for_build.auth_type, username=dev_for_build.username,
+        password=dev_for_build.password, api_key=dev_for_build.api_key,
     )
     act_snap = SimpleNamespace(
         id=action.id, name=action.name, auth_type=action.auth_type,

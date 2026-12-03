@@ -91,29 +91,41 @@ export function PageContainer({ children, className = '' }) {
 }
 
 // ===== PageHeader =====
-// 统一页面标题栏：标题 + 右侧操作区
+// 统一页面标题栏：标题 + 右侧操作区 + 可选视图切换行
 // 视觉基线对齐「工具」页：卡片底色 + 底边分隔 + text-2xl 标题，右侧操作按钮右对齐
-export function PageHeader({ title, extra, actions, className = '' }) {
+// tabs 传入 SegmentedTabs 时与标题共享同一张卡、同一条底边，不再独立成行
+export function PageHeader({ title, extra, actions, tabs, className = '' }) {
   return (
-    <div className={`flex shrink-0 flex-wrap items-center justify-between gap-3 border-b border-border bg-card px-6 py-4 ${className}`}>
-      <div className="min-w-0">
-        <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
-          {extra}
+    <div className={`shrink-0 border-b border-border bg-card ${className}`}>
+      <div className="flex flex-wrap items-center justify-between gap-3 px-6 py-4">
+        <div className="min-w-0">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <h1 className="text-2xl font-semibold tracking-tight text-foreground">{title}</h1>
+            {extra}
+          </div>
         </div>
+        {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
       </div>
-      {actions && <div className="flex shrink-0 flex-wrap items-center gap-2">{actions}</div>}
+      {tabs && <div className="px-6 pb-4">{tabs}</div>}
     </div>
   )
 }
 
 // ===== PillTabs =====
-// 全站唯一 Tab 入口：胶囊式标签页，视觉规范对齐「工具」页筛选胶囊
-// 选中：主色浅底 + 主色文字 + 主色描边；未选中：次色底 + 边框，hover 主色描边
+// 全站 Tab 入口（兼容旧名称）：视觉统一为分段式，与 PageHeader 同卡时由 tabs 插槽承接
+// 历史页面无需改动调用方式即可获得新的分段式外观
 // items: [{ key, label, icon?, count?, disabled?, title? }]
 export function PillTabs({ items = [], value, onChange, className = '' }) {
+  return <SegmentedTabs items={items} value={value} onChange={onChange} className={className} />
+}
+
+// ===== SegmentedTabs =====
+// 页面视图切换专用（与 PageHeader 同卡渲染）：浅灰轨道 + 白色滑块
+// 轨道：圆角 12 / 内边距 4 / 间距 2；滑块：高 32 / 圆角 8 / 选中白底 + 描边 + 阴影
+// items: [{ key, label, icon?, count?, disabled?, title? }]
+export function SegmentedTabs({ items = [], value, onChange, className = '' }) {
   return (
-    <div role="tablist" className={`flex items-center gap-2 overflow-x-auto ${className}`}>
+    <div role="tablist" className={`inline-flex max-w-full items-center gap-0.5 overflow-x-auto rounded-xl bg-muted p-1 ${className}`}>
       {items.map((it) => {
         const Icon = it.icon
         const active = it.key === value
@@ -126,10 +138,10 @@ export function PillTabs({ items = [], value, onChange, className = '' }) {
             disabled={it.disabled}
             title={it.title}
             onClick={() => onChange?.(it.key)}
-            className={`inline-flex shrink-0 items-center gap-1.5 whitespace-nowrap rounded-full border px-3 py-1 text-xs font-medium transition-all duration-200 disabled:cursor-not-allowed disabled:opacity-50 ${
+            className={`inline-flex h-8 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-lg border px-3 text-xs font-medium transition-colors duration-150 disabled:cursor-not-allowed disabled:opacity-50 ${
               active
-                ? 'border-transparent bg-primary/15 text-primary ring-1 ring-primary/40'
-                : 'border-border bg-secondary text-muted-foreground hover:border-primary/40 hover:text-foreground'
+                ? 'border-border bg-card text-primary shadow-sm'
+                : 'border-transparent text-muted-foreground hover:bg-card/60 hover:text-foreground'
             }`}
           >
             {Icon && <Icon className="h-3.5 w-3.5 shrink-0" />}
@@ -137,7 +149,7 @@ export function PillTabs({ items = [], value, onChange, className = '' }) {
             {it.count != null && (
               <span
                 className={`rounded-full px-1.5 text-[10px] tabular-nums ${
-                  active ? 'bg-primary/20 text-primary' : 'bg-card text-muted-foreground'
+                  active ? 'bg-primary/15 text-primary' : 'bg-card text-muted-foreground'
                 }`}
               >
                 {it.count}

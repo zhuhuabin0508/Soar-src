@@ -190,7 +190,14 @@ function JsonCell({ v }) {
   let text = ''
   if (Array.isArray(v)) text = v.map((x) => (x != null && typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ')
   else if (v != null && typeof v === 'object') text = JSON.stringify(v)
-  else if (v != null && v !== '') text = String(v)
+  else if (typeof v === 'string' && v !== '') {
+    // 仍是 JSON 字符串的字段（如 proof_type='["ids"]'）尝试解析成可读列表
+    try {
+      const parsed = JSON.parse(v)
+      if (Array.isArray(parsed)) text = parsed.map((x) => (x != null && typeof x === 'object' ? JSON.stringify(x) : String(x))).join(', ')
+      else text = v
+    } catch { text = v }
+  }
   if (!text) return <span className="text-muted-foreground">--</span>
   return <span className="font-mono text-xs text-muted-foreground" title={text}>{text}</span>
 }
@@ -214,6 +221,13 @@ function AssetLinkCell({ id, name, ip }) {
 // 告警名称与操作列固定显示，在组件内合并；列表接口已返回全量普通字段
 const COL_DEFS = [
   { key: 'uuid', header: 'UUID', width: '150px', cat: '标识', render: (r) => <TextCell v={r.uuid} mono muted /> },
+  { key: 'xdr_alert_id', header: 'XDR告警ID', width: '150px', cat: '标识', render: (r) => <TextCell v={r.xdr_alert_id} mono muted /> },
+  {
+    key: 'event_version', header: '事件版本', width: '86px', cat: '标识', def: true,
+    render: (r) => <span className="font-mono text-xs text-muted-foreground">v{r.event_version || 1}</span>,
+  },
+  { key: 'actor_name', header: '主体', width: '140px', cat: '威胁分类', render: (r) => <TextCell v={r.actor_name} /> },
+  { key: 'action', header: '动作', width: '140px', cat: '威胁分类', render: (r) => <TextCell v={r.action} /> },
   { key: 'seq_id', header: '序列号', width: '130px', cat: '标识', render: (r) => <TextCell v={r.seq_id} mono muted /> },
   { key: 'risk_level', header: '风险等级', width: '90px', cat: '等级', def: true, render: (r) => <RiskBadge level={r.risk_level} name={r.risk_level_name} /> },
   { key: 'severity', header: '严重度', width: '80px', cat: '等级', numeric: true, render: (r) => <NumCell v={r.severity} /> },
@@ -273,7 +287,7 @@ const COL_DEFS = [
   { key: 'first_timestamp', header: '首次发生', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.first_timestamp} /> },
   { key: 'last_timestamp', header: '最近发生', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.last_timestamp} /> },
   { key: 'upload_timestamp', header: '上报时间戳', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.upload_timestamp} /> },
-  { key: 'upload_time', header: '上报时间', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.upload_time} /> },
+  { key: 'upload_time', header: '上报时间', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.upload_time || r.upload_timestamp} /> },
   { key: 'upload_time_raw', header: '上报时间(原始)', width: '150px', cat: '时间', render: (r) => <TextCell v={r.upload_time_raw} mono muted /> },
   { key: 'time_region', header: '时区', width: '90px', cat: '时间', render: (r) => <TextCell v={r.time_region} /> },
   {
@@ -310,7 +324,7 @@ const COL_DEFS = [
   { key: 'created_at', header: '入库时间', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.created_at} /> },
   { key: 'description', header: '告警描述', width: '220px', cat: '内容', render: (r) => <TextCell v={r.description} muted /> },
   { key: 'recommendation', header: '处置建议', width: '220px', cat: '内容', render: (r) => <TextCell v={r.recommendation} muted /> },
-  { key: 'proof_type', header: '举证类型', width: '100px', cat: '内容', render: (r) => <TextCell v={r.proof_type} /> },
+  { key: 'proof_type', header: '举证类型', width: '100px', cat: '内容', render: (r) => <JsonCell v={r.proof_type} /> },
   { key: 'tenant', header: '租户', width: '110px', cat: '租户', render: (r) => <TextCell v={r.tenant} /> },
   { key: 'customer', header: '客户', width: '110px', cat: '租户', render: (r) => <TextCell v={r.customer} /> },
   { key: 'data_version', header: '数据版本', width: '90px', cat: '租户', render: (r) => <TextCell v={r.data_version} /> },
@@ -523,6 +537,7 @@ export default function AlertList() {
     else if (key === '24h') st = new Date(nowD.getTime() - 24 * 3600 * 1000)
     else if (key === 'today') st = new Date(nowD.getFullYear(), nowD.getMonth(), nowD.getDate())
     else if (key === '7d') st = new Date(nowD.getTime() - 7 * 24 * 3600 * 1000)
+    else if (key === 'all') st = new Date('1970-01-01T00:00:00')
     if (st) setF({ start_time: iso(st), end_time: '' })
   }
 
@@ -809,7 +824,7 @@ export default function AlertList() {
         <div className="flex flex-wrap items-center gap-2.5">
           {/* 时间范围快捷 */}
           <div className="flex items-center gap-1 rounded-lg border border-border bg-muted p-1">
-            {[['1h', '1小时'], ['24h', '24小时'], ['today', '今天'], ['7d', '7天']].map(([key, label]) => (
+            {[['1h', '1小时'], ['24h', '24小时'], ['today', '今天'], ['7d', '7天'], ['all', '全部']].map(([key, label]) => (
               <button
                 key={key}
                 className={`rounded-md px-2.5 py-1 text-xs transition ${quickRange === key ? 'bg-primary text-white' : 'text-muted-foreground hover:text-foreground'}`}
@@ -1086,6 +1101,9 @@ export default function AlertList() {
                   </button>
                   <button type="button" onClick={() => setQuick('7d')} className="btn-secondary btn-sm">
                     <CalendarRange className="mr-1 h-3.5 w-3.5" /> 扩大时间范围（7 天）
+                  </button>
+                  <button type="button" onClick={() => setQuick('all')} className="btn-secondary btn-sm">
+                    <CalendarRange className="mr-1 h-3.5 w-3.5" /> 查看全部时间
                   </button>
                   <button type="button" onClick={() => navigate('/ingest-monitor?tab=errors')} className="btn-secondary btn-sm">
                     <AlertOctagon className="mr-1 h-3.5 w-3.5" /> 查看解析失败

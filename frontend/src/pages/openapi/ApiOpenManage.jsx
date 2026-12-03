@@ -1,7 +1,7 @@
 // API 开放：应用/密钥管理 + 调用监控 + 调用日志 + 对接指南
 // 布局对齐「工具」页：PageHeader 固定标题栏 + 分段 Tab + 独立滚动内容区
 import { useState } from 'react'
-import { PageContainer, PageHeader, PillTabs } from '../../components/ui'
+import { PageContainer, PageHeader, SegmentedTabs } from '../../components/ui'
 import { KeyRound, Activity, ScrollText, BookOpen, RefreshCw } from 'lucide-react'
 import AppsTab from './AppsTab'
 import StatsTab from './StatsTab'
@@ -34,11 +34,8 @@ export default function ApiOpenManage() {
             <RefreshCw className="h-3.5 w-3.5" /> 刷新
           </button>
         }
+        tabs={<SegmentedTabs items={TABS} value={tab} onChange={setTab} />}
       />
-
-      <div className="mb-4 flex flex-wrap items-center gap-3">
-        <PillTabs items={TABS} value={tab} onChange={setTab} />
-      </div>
 
       {tab === 'apps' && <AppsTab refreshKey={refreshKey} />}
       {tab === 'stats' && <StatsTab refreshKey={refreshKey} />}

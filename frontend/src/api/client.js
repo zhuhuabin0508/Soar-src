@@ -600,6 +600,41 @@ export const executions = {
   detail: (id) => request(`/executions/${id}`),
 }
 
+// ============ 名单库（L4：LookupList） ============
+export const lookupLists = {
+  list: () => request('/lookup-lists'),
+  detail: (id) => request(`/lookup-lists/${id}`),
+  create: (body) => request('/lookup-lists', { method: 'POST', body }),
+  update: (id, body) => request(`/lookup-lists/${id}`, { method: 'PUT', body }),
+  toggle: (id, enabled) => request(`/lookup-lists/${id}/status?enabled=${enabled ? 1 : 0}`, { method: 'PATCH' }),
+  remove: (id) => request(`/lookup-lists/${id}`, { method: 'DELETE' }),
+  versions: (id) => request(`/lookup-lists/${id}/versions`),
+  versionDetail: (id, versionNo) => request(`/lookup-lists/${id}/versions/${versionNo}`),
+  rollback: (id, versionNo, remark = '') =>
+    request(`/lookup-lists/${id}/rollback`, { method: 'POST', body: { version_no: versionNo, remark } }),
+}
+
+// ============ 事件脊柱（L2：状态 / DLQ / 重放） ============
+export const eventSpine = {
+  stats: () => request('/event-spine/stats'),
+  events: (status = '') => request(`/event-spine/events${status ? `?status=${encodeURIComponent(status)}` : ''}`),
+  replay: (id) => request(`/event-spine/${id}/replay`, { method: 'POST' }),
+  replayBatch: (status = 'failed', limit = 50) => request('/event-spine/replay', { method: 'POST', body: { status, limit } }),
+}
+
+// ============ XDR 查询游标与预算（D3） ============
+export const xdrQueries = {
+  stats: () => request('/xdr-queries/stats'),
+  cursors: (params = {}) => {
+    const q = new URLSearchParams()
+    Object.entries(params).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') q.set(k, v)
+    })
+    const s = q.toString()
+    return request(`/xdr-queries/cursors${s ? `?${s}` : ''}`)
+  },
+}
+
 // ============ 安全设备 & 设备动作 ============
 export const devices = {
   list: () => request('/devices'),

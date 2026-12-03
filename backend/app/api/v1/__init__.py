@@ -24,6 +24,9 @@ from app.api.v1 import (
     device_templates,
     devices,
     duty,
+    event_policies,
+    event_spine,
+    event_analysis,
     executions,
     feedback,
     file_receive,
@@ -35,7 +38,9 @@ from app.api.v1 import (
     llm_config,
     log_center,
     log_receivers,
+    lookup_lists,
     monitor,
+    normalization,
     notification_rules,
     notifications,
     open_api,
@@ -58,6 +63,7 @@ from app.api.v1 import (
     workflows,
     workflow_versions,
     ws,
+    xdr_queries,
 )
 
 api_router = APIRouter()
@@ -86,6 +92,8 @@ api_router.include_router(llm_config.router)
 api_router.include_router(devices.router)
 # 内置设备库（模板条目与模板动作，复用模板创建设备）
 api_router.include_router(device_templates.router)
+# XDR 查询游标与预算（D3：分页续查、限流退避、预算消耗）
+api_router.include_router(xdr_queries.router)
 # 智能体
 api_router.include_router(agents.router)
 # 知识库
@@ -134,12 +142,22 @@ api_router.include_router(log_receivers.router)
 api_router.include_router(duty.router)
 # 告警解析入库引擎（策略驱动：接入/策略管理/错误队列/指标）
 api_router.include_router(ingest.router)
+# 归一化真实样本回放门禁（R5：样本/证明/发布前回放）
+api_router.include_router(normalization.router)
 # 标准告警列表（分页筛选/详情/统计/导出）
 api_router.include_router(alerts.router)
 # 告警规则（告警规则引擎：解析成功的日志匹配规则后才产生告警）
 api_router.include_router(alert_rules.router)
 # 告警规则分组（XDR 列表页左侧分组树面板）
 api_router.include_router(alert_rule_groups.router)
+# 轻量事件策略（过滤/抑制/标签/优先级，R2）
+api_router.include_router(event_policies.router)
+# 名单库（L4：LookupList，供 in_list / not_in_list 条件引用）
+api_router.include_router(lookup_lists.router)
+# 事件脊柱（L2：状态、DLQ、重放）
+api_router.include_router(event_spine.router)
+# 分析溯源与证据（P4：分析运行/证据时间线/分析包导出）
+api_router.include_router(event_analysis.router)
 # 解析入库监控（概览/策略统计/趋势/服务日志/健康/错误队列重试）
 api_router.include_router(monitor.router)
 # 告警自动封禁工作流（实例管理/触发规则/熔断/审批/封禁工作台/统计）

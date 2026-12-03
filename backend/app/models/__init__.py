@@ -10,6 +10,11 @@ from app.models.alert_handle_log import AlertHandleLog
 from app.models.alert_rule import AlertRule
 from app.models.alert_rule_group import AlertRuleGroup
 from app.models.alert_rule_hit import AlertRuleHit
+from app.models.event_analysis import EventAnalysisRun, EventEvidence
+from app.models.event_policy import EventPolicy, EventPolicyDecision
+from app.models.event_spine import EventSpine
+from app.models.normalization import NormalizationProof, NormalizationSample
+from app.models.xdr_query import XdrQueryCursor
 from app.models.anbotong_whitelist import AnbotongWhitelist
 from app.models.asset import (
     Asset,
@@ -81,6 +86,7 @@ from app.models.ip_library import (
     IpLibOverseas,
 )
 from app.models.log_source_entry import LogSourceEntry
+from app.models.lookup_list import LookupList, LookupListVersion
 from app.models.ticket import (
     TicketGroup,
     TicketGroupMember,
@@ -157,6 +163,14 @@ __all__ = [
     "AuditLog",
     "BannedIP",
     "BanHitStat",
+    "EventPolicy",
+    "EventPolicyDecision",
+    "EventSpine",
+    "EventAnalysisRun",
+    "EventEvidence",
+    "NormalizationProof",
+    "NormalizationSample",
+    "XdrQueryCursor",
 
     "ChatMessage",
     "ChatSession",
@@ -220,6 +234,8 @@ __all__ = [
     "StatsDailyModelCallDim",
     "LogReceiver",
     "LogSourceEntry",
+    "LookupList",
+    "LookupListVersion",
     "DeviceReceiveLog",
     "DeviceReceiveMetric",
     "TicketGroup",

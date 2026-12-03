@@ -50,4 +50,8 @@ def reset_bus() -> None:
 def _make_inprocess() -> RawEventBus:
     from .inprocess_bus import InProcessBus
 
-    return InProcessBus()
+    # L1：默认多队列隔离；LOG_BUS_SINGLE_QUEUE=1 可一键回退单队列
+    single = (os.environ.get("LOG_BUS_SINGLE_QUEUE") or "").strip().lower() in (
+        "1", "true", "yes", "on",
+    )
+    return InProcessBus(multi_queue=not single)

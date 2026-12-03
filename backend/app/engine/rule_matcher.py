@@ -149,6 +149,12 @@ def _match_condition(raw: dict, cond: dict) -> bool:
             return actual is None
         if op == "regex":
             return re.fullmatch(str(expected), str(actual)) is not None
+        if op in ("in_list", "not_in_list"):
+            if not expected:
+                return False
+            from app.core.lookup_list import match as lookup_match
+
+            return lookup_match(actual, str(expected), negate=(op == "not_in_list"))
         if op in ("gte", "gt", "lte", "lt"):
             return _compare(actual, expected, op)
     except (TypeError, ValueError, re.error) as exc:

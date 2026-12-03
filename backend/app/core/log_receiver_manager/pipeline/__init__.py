@@ -1,6 +1,6 @@
-"""范式化流水线包：预处理插件链 + 六步可插拔组件 + Runner。
+"""范式化流水线包：预处理插件链 + 七步可插拔组件 + Runner。
 
-六步：Parser → Filter → Enricher → Translator → AlertRule → Normalizer
+七步：Parser → Filter → Enricher → Translator → EventPolicy → AlertRule → Normalizer
 （组件均按 StageRegistry 模式注册，新增步骤零侵入）。
 """
 from .alert_rule_stage import (
@@ -13,6 +13,7 @@ from .alert_rule_stage import (
 )
 from .base_stage import BaseStage, PipelineData
 from .enricher_stage import EnricherStage, enricher_registry
+from .event_policy_stage import EventPolicyStage
 from .filter_stage import FilterStage
 from .normalizer_stage import NormalizerStage
 from .parser_stage import ParserStage
@@ -35,6 +36,7 @@ __all__ = [
     "EnricherStage",
     "TranslatorStage",
     "AlertRuleStage",
+    "EventPolicyStage",
     "NormalizerStage",
     "invalidate_alert_rules_cache",
     "load_enabled_rules",

@@ -16,7 +16,7 @@ import { toast } from '../store/toastStore'
 import { confirm } from '../components/ConfirmDialog'
 import { Modal } from '../components/Dialog'
 import { inputCls, inputBaseCls, labelCls, hintCls } from '../components/property/FormControls'
-import { Button, PageContainer, PageHeader, DataTable, Pagination, CompactSelect, ComboInput, DatePicker, Badge, SearchInput, PillTabs } from '../components/ui'
+import { Button, PageContainer, PageHeader, DataTable, Pagination, CompactSelect, ComboInput, DatePicker, Badge, SearchInput, SegmentedTabs } from '../components/ui'
 import { hasPermission, isAdmin } from '../utils/permissions'
 import ticketApi, { attachmentUrl } from '../api/tickets'
 import banWorkflowApi from '../api/banWorkflow'
@@ -1090,21 +1090,19 @@ export default function TicketCenter() {
             )}
           </>
         }
+        tabs={
+          <SegmentedTabs
+            items={VIEWS}
+            value={view}
+            onChange={(v) => { setView(v); setPage(1) }}
+          />
+        }
       />
-
-      {/* 视图 Tab 单独一行（胶囊式） */}
-      <div className="px-6 py-3">
-        <PillTabs
-          items={VIEWS}
-          value={view}
-          onChange={(v) => { setView(v); setPage(1) }}
-        />
-      </div>
 
       {/* 筛选行：流程模板 / 状态 / 优先级 / 关键词 + 查询，同一行。
           定宽 wrapper 包 block 下拉：block 时组件自带 w-full，若直接拼 w-XX 类
           会与其同 specificity 冲突（w-full 胜出导致下拉撑满整行、逐个堆叠换行） */}
-      <div className="mt-3 flex flex-wrap items-center gap-2">
+      <div className="flex flex-wrap items-center gap-2">
         <div className="w-36 shrink-0">
           <CompactSelect size="lg" block value={filterFlowId}
             onChange={(e) => { setFilterFlowId(e.target.value); setPage(1) }}>

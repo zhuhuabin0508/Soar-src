@@ -56,6 +56,7 @@ logger = logging.getLogger(__name__)
 VALID_OPS = {
     "eq", "ne", "in", "not_in", "gte", "lte", "gt", "lt",
     "regex", "contains", "exists", "empty", "in_cidr",
+    "in_list", "not_in_list",
 }
 NO_VALUE_OPS = ("exists", "empty")  # 无需比较值的操作符
 VALID_TYPES = {"match", "stats"}  # correlation P2 预留
@@ -160,6 +161,8 @@ def _validate_ip_condition_value(field: str, op: str, value: Any) -> None:
 
     if field not in _IP_CONDITION_FIELDS or op in NO_VALUE_OPS or value is None:
         return
+    if op in ("in_list", "not_in_list"):
+        return  # 名单名称不是 IP 值，由 L4 加载器解析
     items = value if isinstance(value, list) else [value]
     for item in items:
         if not isinstance(item, str) or not item.strip():

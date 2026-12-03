@@ -561,7 +561,8 @@ export default function AssetTemplates() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="shrink-0 border-b border-border bg-card">
+        <div className="flex items-center justify-between gap-4 px-6 py-4">
         <div className="flex min-w-0 items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">类型模板与标签</h1>
           {tab === 'templates' && !loading && (
@@ -604,21 +605,20 @@ export default function AssetTemplates() {
             </>
           )}
         </div>
+        </div>
+        <div className="px-6 pb-4">
+          <PillTabs
+            items={[
+              { key: 'templates', label: '类型模板' },
+              { key: 'tags', label: '标签管理' },
+            ]}
+            value={tab}
+            onChange={setTab}
+          />
+        </div>
       </header>
 
       <div className="flex-1 overflow-y-auto p-6">
-
-      {/* Tab 切换 */}
-      <div className="mb-4">
-        <PillTabs
-          items={[
-            { key: 'templates', label: '类型模板' },
-            { key: 'tags', label: '标签管理' },
-          ]}
-          value={tab}
-          onChange={setTab}
-        />
-      </div>
 
       {tab === 'templates' ? (
         loading ? (

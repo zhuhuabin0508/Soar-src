@@ -1182,19 +1182,17 @@ export default function TicketDetail() {
             )}
           </div>
         </div>
-      </div>
-
-      {/* Tab 行：工单详情（流转历史）/ 安全上下文（自动研判） */}
-      <div className="mb-4">
-        <PillTabs
-          items={[
-            { key: 'detail', label: '工单详情', icon: ClipboardList },
-            { key: 'enrich', label: '安全上下文', icon: ShieldCheck },
-            { key: 'score', label: '价值评分', icon: Gauge },
-          ]}
-          value={activeTab}
-          onChange={setActiveTab}
-        />
+        <div className="mt-4">
+          <PillTabs
+            items={[
+              { key: 'detail', label: '工单详情', icon: ClipboardList },
+              { key: 'enrich', label: '安全上下文', icon: ShieldCheck },
+              { key: 'score', label: '价值评分', icon: Gauge },
+            ]}
+            value={activeTab}
+            onChange={setActiveTab}
+          />
+        </div>
       </div>
 
       <div className="flex items-start gap-4">

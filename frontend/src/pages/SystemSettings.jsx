@@ -647,7 +647,7 @@ function SystemSettings() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       {/* ===== Header ===== */}
-      <header className="flex items-center justify-between border-b border-border bg-card px-6 py-4">
+      <header className="flex items-center justify-between bg-card px-6 py-4">
         <div className="flex items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">系统设置</h1>
           {dirty && (

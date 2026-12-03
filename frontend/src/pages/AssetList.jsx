@@ -12,7 +12,7 @@ import { Modal } from '../components/Dialog'
 import { inputCls, inputBaseCls, labelCls } from '../components/property/FormControls'
 import {
   PageContainer, PageHeader, Card, DataTable, Pagination, Badge, StatusBadge,
-  LoadingState, ErrorState, CompactSelect, DatePicker, AutoGrowTextarea, SearchInput, PillTabs,
+  LoadingState, ErrorState, CompactSelect, DatePicker, AutoGrowTextarea, SearchInput, SegmentedTabs,
 } from '../components/ui'
 import { toast } from '../store/toastStore'
 import { confirm } from '../components/ConfirmDialog'
@@ -1507,28 +1507,26 @@ export default function AssetList() {
             </button>
           </>
         }
+        tabs={
+          <SegmentedTabs
+            items={[
+              {
+                key: '',
+                label: '全部',
+                count: overview ? (overview.total ?? 0).toLocaleString() : undefined,
+              },
+              ...templates.map((t) => ({
+                key: t.code,
+                label: t.name,
+                icon: TEMPLATE_ICONS[t.code] || Boxes,
+                count: (overview?.by_template?.[t.code] ?? 0).toLocaleString(),
+              })),
+            ]}
+            value={activeTypeCode}
+            onChange={switchType}
+          />
+        }
       />
-
-      {/* 类型 Tab（胶囊式，含数量徽章） */}
-      <div className="mb-3">
-        <PillTabs
-          items={[
-            {
-              key: '',
-              label: '全部',
-              count: overview ? (overview.total ?? 0).toLocaleString() : undefined,
-            },
-            ...templates.map((t) => ({
-              key: t.code,
-              label: t.name,
-              icon: TEMPLATE_ICONS[t.code] || Boxes,
-              count: (overview?.by_template?.[t.code] ?? 0).toLocaleString(),
-            })),
-          ]}
-          value={activeTypeCode}
-          onChange={switchType}
-        />
-      </div>
 
       {/* 工具栏：搜索 + 筛选触发（新增/导入/导出/刷新已上移至页面头部操作区） */}
       <Card className="mb-4">

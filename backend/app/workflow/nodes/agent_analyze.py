@@ -20,11 +20,42 @@ class AgentAnalyzeNode(BaseNode):
     def execute(self, db: Session, instance: WorkflowInstance, ctx: dict[str, Any]) -> NodeResult:
         ip = str(ctx.get("ip") or "")
         alert_context = {
+            "alert_id": ctx.get("alert_id"),
+            "alert_uuid": ctx.get("alert_uuid") or "",
+            "xdr_alert_id": ctx.get("xdr_alert_id") or "",
             "alert_name": ctx.get("alert_name") or "",
             "risk_level": ctx.get("risk_level") or "",
-            "threat_class": ctx.get("alert_type") or "",
+            "alert_type": ctx.get("alert_type") or ctx.get("threat_class") or "",
+            "threat_class": ctx.get("threat_class") or "",
+            "threat_type": ctx.get("threat_type") or "",
+            "threat_sub_type": ctx.get("threat_sub_type") or "",
+            "severity": ctx.get("severity"),
+            "confidence": ctx.get("confidence"),
             "occur_timestamp": ctx.get("occur_timestamp") or "",
+            "attack_state_name": ctx.get("attack_state_name") or "",
+            "stage_name": ctx.get("stage_name") or "",
+            "deal_status_name": ctx.get("deal_status_name") or "",
+            "src_ip": ctx.get("src_ip") or "",
+            "dst_ip": ctx.get("dst_ip") or "",
+            "src_port": ctx.get("src_port") or "",
+            "dst_port": ctx.get("dst_port") or "",
+            "src_ip_tag_name": ctx.get("src_ip_tag_name") or "",
+            "src_region_name": ctx.get("src_region_name") or "",
+            "dst_region_name": ctx.get("dst_region_name") or "",
+            "host_ip": ctx.get("host_ip") or "",
+            "protocol": ctx.get("protocol") or "",
+            "direction": ctx.get("direction") or "",
+            "direction_name": ctx.get("direction_name") or "",
             "src_country": ctx.get("src_country") or "",
+            "risk_tag": ctx.get("risk_tag") or "",
+            "attck_technique": ctx.get("attck_technique") or "",
+            "device_type": ctx.get("device_type") or "",
+            "tenant": ctx.get("tenant") or "",
+            "relate_asset_id": ctx.get("relate_asset_id") or "",
+            "relate_asset_name": ctx.get("relate_asset_name") or "",
+            "relate_asset_ip": ctx.get("relate_asset_ip") or "",
+            "description": str(ctx.get("description") or "")[:800],
+            "recommendation": str(ctx.get("recommendation") or "")[:800],
         }
         instance_id = instance.id
         # 研判为分钟级外部 I/O，执行前释放 ORM 会话占用的连接
@@ -36,6 +67,8 @@ class AgentAnalyzeNode(BaseNode):
                 alert_context,
                 instance_id=instance_id,
                 node_key=self.key,
+                event_id=instance.alert_id,
+                alert_uuid=instance.alert_uuid or "",
             )
         except agent_client.AgentCallError as exc:
             # 熔断统计：连续失败计数 +1（成功在下方清零）

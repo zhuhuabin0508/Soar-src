@@ -711,6 +711,9 @@ class _FakeDB:
     def add(self, obj):
         self.added.append(obj)
 
+    def flush(self):
+        return None
+
 
 class TestRuleValidation:
     def _payload(self, **kw):

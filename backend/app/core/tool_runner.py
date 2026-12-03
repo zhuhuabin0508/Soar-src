@@ -2041,13 +2041,16 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 联动码（XDR_OPENAPI_AUTH_CODE）由部署环境变量注入，工具代码与日志均不接触凭据。
     # 注入函数供 query_xdr_openapi / search_xdr_api_docs / query_xdr_api_doc 使用：
     # - call_xdr_openapi(method, path, query, body, headers)：签名并请求，永不抛异常
+    # - run_xdr_bounded_query(...)：带单轮预算/分页游标/限流退避的查询（D3）
     # - summarize_xdr_data(data)：生成 total/returned/has_more 摘要
     # - search_xdr_docs(keyword, domain, limit) / read_xdr_doc(path)：接口文档检索与读取
     try:
         from app.tools.xdr_docs import read_xdr_doc, search_xdr_docs
-        from app.tools.xdr_openapi import call_xdr_openapi, summarize_xdr_data
+        from app.tools.xdr_openapi import summarize_xdr_data
+        from app.tools.xdr_query import budgeted_call_xdr_openapi, run_bounded_query
 
-        namespace["call_xdr_openapi"] = call_xdr_openapi
+        namespace["call_xdr_openapi"] = budgeted_call_xdr_openapi
+        namespace["run_xdr_bounded_query"] = run_bounded_query
         namespace["summarize_xdr_data"] = summarize_xdr_data
         namespace["search_xdr_docs"] = search_xdr_docs
         namespace["read_xdr_doc"] = read_xdr_doc

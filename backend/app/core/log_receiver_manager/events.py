@@ -30,6 +30,7 @@ class RawEvent:
     raw: str                    # 原始报文文本
     meta: dict = field(default_factory=dict)       # topic/partition、游标等适配器附加信息
     receiver: dict = field(default_factory=dict)   # 渠道配置快照（扁平 dict，沿用现有结构）
+    spine_id: Optional[int] = None                 # L2：事件脊柱行 ID（重放/状态回写）
 
     def to_dict(self) -> dict:
         """序列化为可 JSON 化 dict（跨进程总线如 KafkaBus 使用）。"""
@@ -43,6 +44,7 @@ class RawEvent:
             "raw": self.raw,
             "meta": self.meta,
             "receiver": self.receiver,
+            "spine_id": self.spine_id,
         }
 
     @classmethod
@@ -61,6 +63,7 @@ class RawEvent:
             raw=d.get("raw") or "",
             meta=d.get("meta") or {},
             receiver=d.get("receiver") or {},
+            spine_id=d.get("spine_id"),
         )
 
 
@@ -124,6 +127,16 @@ _ALERT_FIELD_MAP: dict[str, str] = {
     "account_id": "account_id",
     "account_name": "account_name",
     "agent_id": "agent_id",
+    # L3 Event v1 活动投影
+    "event_schema_version": "event_schema_version",
+    "actor_id": "actor_id",
+    "actor_kind": "actor_kind",
+    "actor_name": "actor_name",
+    "action": "action",
+    "resource_type": "resource_type",
+    "resource_id": "resource_id",
+    "resource_name": "resource_name",
+    "outcome": "outcome",
     # 时间
     "occur_timestamp": "occur_timestamp",
     "first_timestamp": "first_timestamp",
@@ -206,6 +219,16 @@ class NormalizedEvent:
     account_id: Any = None
     account_name: Any = None
     agent_id: Any = None
+    # L3 Event v1 活动投影
+    event_schema_version: Any = None
+    actor_id: Any = None
+    actor_kind: Any = None
+    actor_name: Any = None
+    action: Any = None
+    resource_type: Any = None
+    resource_id: Any = None
+    resource_name: Any = None
+    outcome: Any = None
     # 时间
     occur_timestamp: Any = None
     first_timestamp: Any = None

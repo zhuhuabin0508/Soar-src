@@ -38,6 +38,9 @@ class AgentInvokeResult:
     logs: list = field(default_factory=list)
     decision: Optional[dict] = None
     raw: Optional[dict] = None
+    # 本次调用的 token 用量（执行器未提供时为 None）
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
 
 
 def resolve_runtime_user(db: Session):
@@ -433,6 +436,11 @@ async def invoke_agent(
     final_text = await _collect_hermes_text(executor, user_message, session_id)
     new_messages = executor.get_new_messages()
 
+    # Hermes 执行器在流式响应中累计 token 用量；0 视为未知，避免写入误导性的 0
+    usage = getattr(executor, "_token_usage", None) or {}
+    input_tokens = int(usage.get("input_tokens") or 0) or None
+    output_tokens = int(usage.get("output_tokens") or 0) or None
+
     if output_mode == OUTPUT_MODE_SOC_DECISION:
         src_ip = (
             payload.get("src_ip")
@@ -446,6 +454,8 @@ async def invoke_agent(
             messages=new_messages,
             decision=decision,
             raw={**decision, "messages": new_messages, "logs": []},
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
         )
 
     if output_mode == OUTPUT_MODE_BAN_RISK_ANALYZE:
@@ -455,6 +465,8 @@ async def invoke_agent(
             messages=new_messages,
             decision=decision,
             raw=decision,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
         )
 
     if output_mode == OUTPUT_MODE_TICKET_ANALYST:
@@ -464,12 +476,16 @@ async def invoke_agent(
             messages=new_messages,
             decision=decision,
             raw=decision,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
         )
 
     return AgentInvokeResult(
         response=final_text,
         messages=new_messages,
         raw={"response": final_text, "messages": new_messages},
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
     )
 
 

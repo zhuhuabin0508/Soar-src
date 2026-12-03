@@ -18,6 +18,7 @@ import {Button, PageContainer, Card, Badge, EmptyState, CompactSelect, AutoGrowT
 import { inputCls, inputBaseCls, labelCls } from '../components/property/FormControls'
 import { hasPermission } from '../utils/permissions'
 import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
+import NormalizationGateDrawer from '../components/NormalizationGateDrawer'
 import strategyApi from '../api/strategy'
 import { devices as devicesApi } from '../api/client'
 
@@ -427,6 +428,8 @@ export default function StrategyEdit() {
   const [onlineConfig, setOnlineConfig] = useState(null) // 线上版本快照（查看线上版本用）
   const [publishOpen, setPublishOpen] = useState(false)
   const [publishRemark, setPublishRemark] = useState('')
+  const [publishBreakGlass, setPublishBreakGlass] = useState('')
+  const [gateOpen, setGateOpen] = useState(false)
   const [publishing, setPublishing] = useState(false)
   const [onlineOpen, setOnlineOpen] = useState(false)
 
@@ -777,11 +780,19 @@ export default function StrategyEdit() {
   // ===== 发布草稿 =====
   const handlePublish = () => {
     setPublishing(true)
-    strategyApi.publish(id, publishRemark.trim())
+    strategyApi.publish(id, publishRemark.trim(), publishBreakGlass.trim())
       .then((res) => {
-        toast.success(`已发布 v${res.published_version_no}，线上立即生效`)
+        const gate = res.normalization_gate || {}
+        if (gate.break_glass) {
+          toast.warning(`已破例发布 v${res.published_version_no}（门禁未通过，原因已留证）`)
+        } else if (gate.skipped === false) {
+          toast.success(`已发布 v${res.published_version_no}，归一化门禁通过（覆盖率 ${Math.round((gate.coverage || 0) * 100)}%）`)
+        } else {
+          toast.success(`已发布 v${res.published_version_no}，线上立即生效`)
+        }
         setPublishOpen(false)
         setPublishRemark('')
+        setPublishBreakGlass('')
         return reloadDetail()
       })
       .catch((e) => toast.error(e.message || '发布失败'))
@@ -948,6 +959,11 @@ export default function StrategyEdit() {
           {!isNew && (
             <Button variant="ghost" size="sm" onClick={openVersions}>
               <History className="h-4 w-4" /> 版本历史
+            </Button>
+          )}
+          {!isNew && (
+            <Button variant="ghost" size="sm" onClick={() => setGateOpen(true)} title="真实样本回放与发布门禁证明">
+              <FlaskConical className="h-4 w-4" /> 样本门禁
             </Button>
           )}
           {canEdit && !isNew && editingDraft && (
@@ -1930,8 +1946,30 @@ export default function StrategyEdit() {
               onChange={(e) => setPublishRemark(e.target.value)}
             />
           </div>
+          <div>
+            <label className={labelCls}>Break-glass 原因（归一化门禁未通过时必填）</label>
+            <AutoGrowTextarea
+              className={`${inputCls} min-h-[56px]`}
+              placeholder="仅紧急场景填写；发布时会记录证明与原因，供复核"
+              value={publishBreakGlass}
+              onChange={(e) => setPublishBreakGlass(e.target.value)}
+            />
+            <p className="mt-1 text-xs text-muted-foreground">
+              已有启用样本时，发布前会自动回放；建议先在「样本门禁」查看覆盖率。
+            </p>
+          </div>
         </div>
       </Modal>
+
+      {!isNew && (
+        <NormalizationGateDrawer
+          open={gateOpen}
+          strategyId={Number(id)}
+          strategyName={config.strategy_name}
+          canEdit={canEdit}
+          onClose={() => setGateOpen(false)}
+        />
+      )}
 
       {/* 保存前变更预览（diff） */}
       <Modal

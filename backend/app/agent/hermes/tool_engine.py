@@ -889,6 +889,20 @@ class HermesToolEngine:
                 close_db_session(self.db)
                 self.db = None
 
+        # P4：分析 run 期间的每次工具调用记入证据台账（无 run 上下文时零开销）
+        try:
+            from app.core.analysis_ledger import record_tool_evidence
+
+            record_tool_evidence(
+                tool_name=effective_name,
+                arguments=tc.arguments,
+                result=raw_result,
+                is_error=is_error,
+                duration_ms=int((time.time() - start_time) * 1000),
+            )
+        except Exception:  # noqa: BLE001
+            logger.debug("分析证据记录失败（不影响工具执行）", exc_info=True)
+
         # 6. guardrail after_call（可 warn / halt）
         guard_action = "allow"
         if self.guardrail_controller is not None:

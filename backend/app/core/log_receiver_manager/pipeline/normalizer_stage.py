@@ -130,6 +130,13 @@ class NormalizerStage(BaseStage):
                     .filter(AlertEvent.uuid == fields.get("uuid"))
                     .first()
                 )
+                if alert_row is None and fields.get("xdr_alert_id"):
+                    alert_row = (
+                        db.query(AlertEvent.id)
+                        .filter(AlertEvent.xdr_alert_id == fields.get("xdr_alert_id"))
+                        .order_by(AlertEvent.id.desc())
+                        .first()
+                    )
                 _record(
                     sink, raw, result, result.status,
                     alert_id=alert_row[0] if alert_row else None,

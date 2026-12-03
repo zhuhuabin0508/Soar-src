@@ -218,14 +218,17 @@ class TestPipelineConfig:
         cfg = get_default_config()
         assert cfg["preprocessors"] == ["json", "qingteng_syslog", "plain_message"]
         assert cfg["filter"]["enabled"] is False     # 默认禁用（等价保证）
-        assert cfg["enricher"]["enrichers"] == []    # 默认无富化
+        assert cfg["enricher"]["enrichers"] == ["asset_lib"]  # 默认资产富化
         assert cfg["translator"]["maps"] == {}       # 默认无词表
 
-    def test_runner_builds_six_stages(self):
+    def test_runner_builds_seven_stages(self):
         runner = PipelineRunner(get_default_config())
         names = [type(s).name for s in runner.stages]
-        # alert_rule 位于 translator 与 normalizer 之间（告警规则严格匹配）
-        assert names == ["parser", "filter", "enricher", "translator", "alert_rule", "normalizer"]
+        # event_policy 在 alert_rule 之前，先过滤/打标再进入规则匹配
+        assert names == [
+            "parser", "filter", "enricher", "translator",
+            "event_policy", "alert_rule", "normalizer",
+        ]
 
     def test_for_receiver_cache_and_override(self):
         r1 = PipelineRunner.for_receiver({"id": 99})

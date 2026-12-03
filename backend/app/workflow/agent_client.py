@@ -13,6 +13,7 @@ from typing import Any, Optional
 import requests
 
 from app.config import settings
+from app.core.ban_analyst.prompt import OUTPUT_CONTRACT as _OUTPUT_CONTRACT
 from app.database import LinkageSessionLocal, close_db_session, linkage_db
 from app.models.workflow_ban import AgentInvocationLog
 
@@ -23,15 +24,6 @@ AGENT_TIMEOUT_SECONDS = 60
 AGENT_MAX_ATTEMPTS = 3
 
 REQUIRED_FIELDS = ("is_banned", "risk_level", "action", "need_confirm", "ban_plan", "monitoring_advice", "reasons")
-
-_OUTPUT_CONTRACT = (
-    "输出要求：最终回答必须只包含一个 JSON 对象，不要任何解释文字或 markdown 代码块标记，"
-    '字段：is_banned(bool)、risk_level(str)、action(str)、need_confirm(bool)、'
-    "ban_plan(object)、monitoring_advice(str)、reasons(str数组)。"
-    "数据要求：reasons 等字段必须引用本次工具调用实际返回的数据"
-    "（威胁标签、置信度、恶意软件等以威胁情报工具返回值为准），"
-    "严禁照搬系统提示词示例中的数值。"
-)
 
 
 class AgentCallError(Exception):
@@ -76,7 +68,10 @@ async def _invoke_ban_risk_analyze(
     agent_id: int,
     instance_id: Optional[int],
     node_key: str,
-) -> dict[str, Any]:
+    event_id: Optional[int] = None,
+    alert_uuid: str = "",
+    trigger_source: str = "ban_workflow",
+) -> tuple[dict[str, Any], Optional[int], Optional[int]]:
     from app.models.agent import Agent
     from app.platform.agent_runtime import (
         OUTPUT_MODE_BAN_RISK_ANALYZE,
@@ -109,7 +104,8 @@ async def _invoke_ban_risk_analyze(
 
     if result.decision is None:
         raise AgentCallError("invoke_agent 未返回 ban_risk_analyze 决策")
-    return result.decision
+    # 同时返回 token 用量，供分析台账/调用日志落库
+    return result.decision, result.input_tokens, result.output_tokens
 
 
 async def _analyze_ip_risk_via_runtime(
@@ -119,16 +115,32 @@ async def _analyze_ip_risk_via_runtime(
     agent_id: int,
     instance_id: Optional[int],
     node_key: str,
+    event_id: Optional[int] = None,
+    alert_uuid: str = "",
+    trigger_source: str = "ban_workflow",
 ) -> dict[str, Any]:
     request_body = {"ip": ip, "alert_context": alert_context}
     last_error = ""
     response_body: Optional[dict] = None
+    input_tokens: Optional[int] = None
+    output_tokens: Optional[int] = None
     status = "fail"
     started = time.perf_counter()
 
+    # P4：一次研判 = 一条分析 run；工具证据由 analysis_ledger 上下文自动记录
+    from app.core.analysis_ledger import finish_run, start_run
+
+    run_id = start_run(
+        event_id=event_id,
+        alert_uuid=alert_uuid,
+        agent_id=agent_id,
+        model_name="hermes",
+        trigger_source=trigger_source,
+    )
+
     for attempt in range(1, AGENT_MAX_ATTEMPTS + 1):
         try:
-            response_body = await _invoke_ban_risk_analyze(
+            response_body, input_tokens, output_tokens = await _invoke_ban_risk_analyze(
                 ip, alert_context,
                 agent_id=agent_id,
                 instance_id=instance_id,
@@ -146,6 +158,32 @@ async def _analyze_ip_risk_via_runtime(
             if attempt < AGENT_MAX_ATTEMPTS:
                 await asyncio.sleep(min(2 ** attempt, 5))
 
+    if status == "success" and isinstance(response_body, dict):
+        conclusion = json.dumps(
+            {
+                "is_banned": response_body.get("is_banned"),
+                "risk_level": response_body.get("risk_level"),
+                "action": response_body.get("action"),
+                "need_confirm": response_body.get("need_confirm"),
+                "ban_plan": response_body.get("ban_plan") or {},
+                "summary": response_body.get("summary") or "",
+                "attack_path": response_body.get("attack_path") or {},
+                "reasons": (response_body.get("reasons") or [])[:5],
+                "monitoring_advice": response_body.get("monitoring_advice") or "",
+            },
+            ensure_ascii=False,
+        )
+    else:
+        conclusion = ""
+    finish_run(
+        run_id,
+        status="success" if status == "success" else "failed",
+        conclusion=conclusion,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
+        error=last_error,
+    )
+
     duration_ms = int((time.perf_counter() - started) * 1000)
     _write_invocation_log(
         instance_id=instance_id,
@@ -153,8 +191,8 @@ async def _analyze_ip_risk_via_runtime(
         request_body=request_body,
         response_body=response_body,
         model_name="hermes",
-        input_tokens=None,
-        output_tokens=None,
+        input_tokens=input_tokens,
+        output_tokens=output_tokens,
         duration_ms=duration_ms,
         status=status,
         error_msg=last_error or None,
@@ -236,13 +274,26 @@ def analyze_ip_risk(
     instance_id: Optional[int] = None,
     node_key: str = "agent_analyze",
     agent_id: Optional[int] = None,
+    event_id: Optional[int] = None,
+    alert_uuid: str = "",
     db=None,  # noqa: ARG001 — 兼容旧签名，忽略
 ) -> dict[str, Any]:
     """调用 IP 风险研判智能体（ban_risk_analyze）。
 
     长耗时推理期间不占用调用方 Session；日志与配置加载使用联动池短会话。
+    ``event_id`` 用于 P4 分析台账关联（工具证据自动挂到该 run）。
     """
     aid = agent_id if agent_id and agent_id > 0 else int(getattr(settings, "BAN_ANALYST_AGENT_ID", 0) or 0)
+    # 未显式配置时按名称解析代码托管的封禁研判智能体（对齐工单研判链路）
+    if aid <= 0:
+        from app.core.ban_analyst.ensure import resolve_ban_analyst_agent
+
+        _db = LinkageSessionLocal()
+        try:
+            managed = resolve_ban_analyst_agent(_db, create=False)
+            aid = int(managed.id) if managed is not None else 0
+        finally:
+            close_db_session(_db)
     if aid > 0:
         return asyncio.run(
             _analyze_ip_risk_via_runtime(
@@ -250,6 +301,8 @@ def analyze_ip_risk(
                 agent_id=aid,
                 instance_id=instance_id,
                 node_key=node_key,
+                event_id=event_id,
+                alert_uuid=alert_uuid,
             )
         )
     if not getattr(settings, "ENABLE_DEV_CODE", False):
