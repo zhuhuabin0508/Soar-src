@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
+import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
   Building2, Download, FileSpreadsheet, Pencil, Plus, RefreshCw, Trash2, Upload, X,
 } from 'lucide-react'
@@ -34,6 +34,32 @@ const FIELDS = [
 const EMPTY_FORM = {
   org_node_id: null,
   ...Object.fromEntries(FIELDS.map((field) => [field.key, ''])),
+}
+
+// 组织节点按 parent_id 展开成带层级的扁平列表，便于在导入弹窗里选择下级节点。
+// 父节点不在范围内的节点（如仅授权了某个下级）兜底按根层级追加。
+function flattenOrgNodes(items) {
+  const byParent = new Map()
+  for (const item of items || []) {
+    const key = item.parent_id ?? null
+    if (!byParent.has(key)) byParent.set(key, [])
+    byParent.get(key).push(item)
+  }
+  const result = []
+  const seen = new Set()
+  const walk = (parentId, depth) => {
+    for (const node of byParent.get(parentId) || []) {
+      if (seen.has(node.id)) continue
+      seen.add(node.id)
+      result.push({ ...node, depth })
+      walk(node.id, depth + 1)
+    }
+  }
+  walk(null, 0)
+  for (const item of items || []) {
+    if (!seen.has(item.id)) result.push({ ...item, depth: 0 })
+  }
+  return result
 }
 
 function DepartmentAssetModal({ open, editing, form, setForm, orgNodes, saving, onClose, onSave }) {
@@ -96,6 +122,60 @@ function DepartmentAssetModal({ open, editing, form, setForm, orgNodes, saving, 
   )
 }
 
+function DepartmentAssetImportModal({
+  open, orgNodes, orgNodeId, setOrgNodeId, file, setFile, importing, onClose, onImport,
+}) {
+  return (
+    <Modal
+      open={open}
+      title="导入部门资产"
+      onClose={onClose}
+      maxWidth="max-w-lg"
+      footer={
+        <>
+          <button type="button" onClick={onClose} className="btn-secondary">取消</button>
+          <button type="button" onClick={onImport} disabled={importing || !file} className="btn-primary btn-sm">
+            {importing ? '导入中...' : '开始导入'}
+          </button>
+        </>
+      }
+    >
+      <div className="space-y-3">
+        <div>
+          <label className={labelCls}>导入到组织节点</label>
+          <select
+            className={inputCls}
+            value={orgNodeId ?? ''}
+            onChange={(e) => setOrgNodeId(e.target.value ? Number(e.target.value) : null)}
+          >
+            <option value="">默认（当前账号所属节点）</option>
+            {(orgNodes || []).map((node) => (
+              <option key={node.id} value={node.id}>
+                {'　'.repeat(node.depth || 0)}{node.name}
+              </option>
+            ))}
+          </select>
+          <p className="mt-1 text-xs text-muted-foreground">
+            超管可选择任意部门；部门用户只显示自己有数据权限的节点（含下级）。文件内「组织节点」列优先于此处选择。
+          </p>
+        </div>
+        <div>
+          <label className={labelCls}>选择文件</label>
+          <input
+            type="file"
+            accept=".csv,.xlsx,.xls"
+            className={inputCls}
+            onChange={(e) => setFile(e.target.files?.[0] || null)}
+          />
+          <p className="mt-1 text-xs text-muted-foreground">
+            支持 CSV/XLSX/XLS，表头使用中文列名；可先下载模板填写。
+          </p>
+        </div>
+      </div>
+    </Modal>
+  )
+}
+
 export default function DepartmentAssets() {
   const [items, setItems] = useState([])
   const [total, setTotal] = useState(0)
@@ -112,7 +192,10 @@ export default function DepartmentAssets() {
   const [saving, setSaving] = useState(false)
   const [importing, setImporting] = useState(false)
   const [importResult, setImportResult] = useState(null)
-  const fileInputRef = useRef(null)
+  const [importOpen, setImportOpen] = useState(false)
+  const [importNodeId, setImportNodeId] = useState(null)
+  const [importFile, setImportFile] = useState(null)
+  const [importNodes, setImportNodes] = useState([])
 
   const canEdit = hasPermission('asset_department', 'edit')
   const canDelete = hasPermission('asset_department', 'delete')
@@ -269,15 +352,27 @@ export default function DepartmentAssets() {
     }
   }
 
-  const handleImportFile = async (event) => {
-    const file = event.target.files?.[0]
-    event.target.value = ''
-    if (!file) return
+  const openImport = async () => {
+    setImportNodeId(null)
+    setImportFile(null)
+    setImportOpen(true)
+    try {
+      const res = await departmentAssetsApi.importOptions()
+      setImportNodes(flattenOrgNodes(res?.items || []))
+    } catch (e) {
+      setImportNodes([])
+      toast.error(e.message || '加载组织节点失败')
+    }
+  }
+
+  async function handleImport() {
+    if (!importFile) return
     setImporting(true)
     setImportResult(null)
     try {
-      const res = await departmentAssetsApi.importFile(file)
+      const res = await departmentAssetsApi.importFile(importFile, importNodeId)
       setImportResult(res)
+      setImportOpen(false)
       if (res.failed > 0) {
         toast.error(`导入完成：成功 ${res.success} 条，失败 ${res.failed} 条`)
       } else {
@@ -322,19 +417,11 @@ export default function DepartmentAssets() {
                 </button>
                 <button
                   type="button"
-                  onClick={() => fileInputRef.current?.click()}
-                  disabled={importing}
+                  onClick={openImport}
                   className="btn-secondary btn-sm"
                 >
-                  <Upload className="h-4 w-4" /> {importing ? '导入中…' : '导入'}
+                  <Upload className="h-4 w-4" /> 导入
                 </button>
-                <input
-                  ref={fileInputRef}
-                  type="file"
-                  accept=".csv,.xlsx,.xls"
-                  className="hidden"
-                  onChange={handleImportFile}
-                />
               </>
             )}
             {canExport && (
@@ -430,6 +517,18 @@ export default function DepartmentAssets() {
         saving={saving}
         onClose={() => setModalOpen(false)}
         onSave={handleSave}
+      />
+
+      <DepartmentAssetImportModal
+        open={importOpen}
+        orgNodes={importNodes}
+        orgNodeId={importNodeId}
+        setOrgNodeId={setImportNodeId}
+        file={importFile}
+        setFile={setImportFile}
+        importing={importing}
+        onClose={() => setImportOpen(false)}
+        onImport={handleImport}
       />
     </PageContainer>
   )

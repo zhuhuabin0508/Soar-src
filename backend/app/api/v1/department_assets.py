@@ -260,6 +260,37 @@ def download_import_template(
     )
 
 
+@router.get("/import-options")
+def department_asset_import_options(
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_department", "import")),
+) -> dict:
+    """导入目标节点选项：只返回当前操作人数据范围内的活跃节点。
+
+    - 超管/全量范围：整棵树；
+    - 普通用户：所属节点（勾选含下级时含全部下级）+ 被授权的节点，
+      可以选自己的下级节点导入，但不能选其他部门。
+    """
+    scope = resolve_org_scope(db, current)
+    query = db.query(OrgNode).filter(OrgNode.status == "active")
+    if not scope.all:
+        if not scope.node_ids:
+            return {"items": []}
+        query = query.filter(OrgNode.id.in_(scope.node_ids))
+    nodes = query.order_by(OrgNode.sort_order, OrgNode.id).all()
+    return {
+        "items": [
+            {
+                "id": node.id,
+                "parent_id": node.parent_id,
+                "name": node.name,
+                "code": node.code,
+            }
+            for node in nodes
+        ]
+    }
+
+
 def _decode_import_text(raw: bytes) -> str:
     for enc in ("utf-8-sig", "gb18030"):
         try:
@@ -329,12 +360,18 @@ def _match_org_node(db: Session, raw_value: str) -> OrgNode:
 async def import_department_assets(
     request: Request,
     file: UploadFile = File(..., description="CSV/XLSX/XLS 文件"),
+    org_node_id: int | None = Query(
+        None,
+        description="导入到的组织节点；留空时按行内「组织节点」列，再回退到调用人所属节点",
+    ),
     db: Session = Depends(get_db),
     current: User = Depends(require_permission("asset_department", "import")),
 ) -> dict:
     """导入部门资产。
 
-    表头使用中文列名；「组织节点」列可选（编码或名称），留空落到调用人所属节点。
+    表头使用中文列名；目标组织节点按优先级确定：
+    行内「组织节点」列（编码或名称）> 导入时选择的 ``org_node_id`` >
+    调用人所属节点。超管可在导入时指定任意部门，普通用户只能选自己的范围。
     单行失败不影响其他行，返回成功数与失败明细。
     """
     raw = await file.read()
@@ -345,10 +382,16 @@ async def import_department_assets(
 
     scope = resolve_org_scope(db, current)
     default_node_id: int | None
-    try:
-        default_node_id = _resolve_org_node(db, current, None)
-    except HTTPException:
-        default_node_id = None
+    if org_node_id is not None:
+        node = _active_node(db, int(org_node_id))
+        if not assert_in_scope(node.id, scope):
+            raise HTTPException(status_code=403, detail="不能在权限范围外导入部门资产")
+        default_node_id = node.id
+    else:
+        try:
+            default_node_id = _resolve_org_node(db, current, None)
+        except HTTPException:
+            default_node_id = None
 
     success = 0
     errors: list[dict] = []

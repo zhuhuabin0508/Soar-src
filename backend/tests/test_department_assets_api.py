@@ -69,13 +69,17 @@ def _role(db, name: str, permissions: dict) -> Role:
     return role
 
 
-def _user(db, username: str, role: Role, org_node_id: int | None = None, *, admin: bool = False) -> User:
+def _user(
+    db, username: str, role: Role, org_node_id: int | None = None, *,
+    admin: bool = False, include_descendants: bool = False,
+) -> User:
     user = User(
         username=username,
         password_hash="x",
         role="admin" if admin else "analyst",
         role_id=role.id,
         org_node_id=org_node_id,
+        org_include_descendants=include_descendants,
         data_scope_all=admin,
         is_active=True,
     )
@@ -213,6 +217,67 @@ def test_import_csv_with_headers_and_org_node():
     assert listed["total"] == 3
     names = {item["asset_name"] for item in listed["items"]}
     assert {"导入资产", "导入资产2"} <= names
+
+
+def test_import_with_selected_org_node():
+    """超管导入时选择目标部门：未填组织节点列的行落到所选节点。"""
+    _, node_a, node_b, _, _, admin, _ = _setup()
+    client = _client(admin)
+    csv_content = "系统名称,资产名称,IP\n导入系统,选节点资产,10.0.0.21\n"
+    response = client.post(
+        f"/department-assets/import?org_node_id={node_b.id}",
+        files={"file": ("dept.csv", io.BytesIO(csv_content.encode("utf-8")), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    assert response.json()["success"] == 1
+
+    listed = client.get(f"/department-assets?org_node_id={node_b.id}").json()
+    names = {item["asset_name"] for item in listed["items"]}
+    assert "选节点资产" in names
+
+
+def test_import_selected_node_outside_scope_rejected():
+    """普通用户不能把导入目标指定到范围外节点。"""
+    _, _, node_b, user_a, _, _, _ = _setup()
+    client = _client(user_a)
+    csv_content = "资产名称,IP\n越界导入,10.0.0.22\n"
+    response = client.post(
+        f"/department-assets/import?org_node_id={node_b.id}",
+        files={"file": ("dept.csv", io.BytesIO(csv_content.encode("utf-8")), "text/csv")},
+    )
+    assert response.status_code == 403
+
+
+def test_import_options_scoped_to_data_scope():
+    """部门用户只拿到自己节点及下级，超管拿到全部。"""
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        child = _node(db, "A-1", node_a.id)
+        node_b = _node(db, "B", root.id)
+        role = _role(db, "dept_importer", {
+            "asset_department": ["view", "edit", "import"],
+        })
+        dept_user = _user(
+            db, "dept_a", role, node_a.id, include_descendants=True,
+        )
+        admin_role = _role(db, "admin2", {"asset_department": ["view", "edit", "import"]})
+        admin = _user(db, "admin2", admin_role, root.id, admin=True)
+    finally:
+        db.close()
+
+    dept_client = _client(dept_user)
+    items = dept_client.get("/department-assets/import-options").json()["items"]
+    ids = {item["id"] for item in items}
+    assert ids == {node_a.id, child.id}
+    assert node_b.id not in ids
+
+    admin_client = _client(admin)
+    admin_ids = {
+        item["id"] for item in admin_client.get("/department-assets/import-options").json()["items"]
+    }
+    assert {root.id, node_a.id, child.id, node_b.id} <= admin_ids
 
 
 def test_import_permission_denied_without_import():

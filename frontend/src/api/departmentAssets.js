@@ -45,11 +45,14 @@ export const departmentAssetsApi = {
   remove: (id) => request(`/department-assets/${id}`, { method: 'DELETE' }),
   // 导入模板（CSV）
   downloadTemplate: () => downloadBlob('/department-assets/import-template', 'department_assets_template.csv'),
-  // 导入（CSV/XLSX/XLS）
-  importFile: (file) => {
+  // 导入目标节点（仅返回当前操作人有数据权限的活跃节点）
+  importOptions: () => request('/department-assets/import-options'),
+  // 导入（CSV/XLSX/XLS）；orgNodeId 为统一落库的组织节点，行内「组织节点」列优先
+  importFile: (file, orgNodeId) => {
     const fd = new FormData()
     fd.append('file', file)
-    return request('/department-assets/import', { method: 'POST', body: fd })
+    const qs = orgNodeId ? `?org_node_id=${orgNodeId}` : ''
+    return request(`/department-assets/import${qs}`, { method: 'POST', body: fd })
   },
   // 导出（CSV）
   exportCsv: (params) =>
