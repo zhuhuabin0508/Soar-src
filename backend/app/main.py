@@ -33,6 +33,29 @@ logging.basicConfig(
 )
 logger = logging.getLogger(__name__)
 
+_UNIFIED_ASSET_TABLES = (
+    "unified_assets",
+    "unified_asset_links",
+    "unified_asset_observations",
+    "unified_asset_reconcile_runs",
+    "unified_asset_sync_policies",
+)
+
+
+def _verify_unified_asset_tables(engine) -> None:
+    missing: list[str] = []
+    with engine.connect() as conn:
+        for name in _UNIFIED_ASSET_TABLES:
+            reg = conn.execute(text("SELECT to_regclass(:n)"), {"n": name}).scalar()
+            if not reg:
+                missing.append(name)
+    if not missing:
+        return
+    msg = "统一资产表缺失: " + ", ".join(missing)
+    logger.error(msg)
+    if settings.APP_ENV.strip().lower() == "production":
+        raise RuntimeError(msg)
+
 
 def _init_db() -> None:
     """建表、运行轻量迁移、同步工具目录与种子默认 admin 用户（幂等）。
@@ -56,11 +79,13 @@ def _init_db() -> None:
 
     Base.metadata.create_all(bind=engine)
     logger.info("DB tables ensured via Base.metadata.create_all")
+    _verify_unified_asset_tables(engine)
 
     # 轻量迁移：补齐新增列（不引入 Alembic 的过渡方案）
     run_lightweight_migrations(engine)
     # 迁移可能 DROP 重建政务云分表，补一次建表
     Base.metadata.create_all(bind=engine)
+    _verify_unified_asset_tables(engine)
 
     # 迁移完成后重新同步 Hermes 内置工具（确保 is_preset 等新增字段被正确标记）。
     # entrypoint.sh 中的 ensure_seed_data() 在迁移前运行，此时 is_preset 列可能尚不存在，
@@ -113,6 +138,12 @@ def _init_db() -> None:
             seed_builtin_device_templates(db)
             # 深信服 XDR 模板（安全告警 / 安全事件全部 OpenAPI 动作）独立幂等注册
             seed_sangfor_xdr_template(db)
+            # 天擎 ODP 只读动作包：为存量/新增天擎设备幂等补齐动作
+            from app.core.tianqing_odp_actions import ensure_tianqing_actions
+            ensure_tianqing_actions(db)
+            # 椒图云锁只读动作包：为存量/新增椒图设备幂等补齐动作
+            from app.core.jiaotu_actions import ensure_jiaotu_actions
+            ensure_jiaotu_actions(db)
             db.commit()
         except Exception as exc:  # noqa: BLE001
             logger.warning("内置设备库模板注册失败（忽略）: %s", exc)
@@ -278,7 +309,9 @@ async def lifespan(app: FastAPI):
     try:
         _init_db()
     except Exception as exc:  # noqa: BLE001
-        # 建表失败不应阻断 API 启动（例如 DB 暂未就绪时仍允许健康检查）
+        if settings.APP_ENV.strip().lower() == "production":
+            raise
+        # 开发环境：DB 未就绪时仍允许健康检查，但统一资产表缺失会 error 日志
         logger.warning("启动初始化失败（忽略，继续启动）: %s", exc)
     # 上次进程未完成的「同步中」占位已无在途请求，恢复为待同步（避免永久卡在同步中）
     try:

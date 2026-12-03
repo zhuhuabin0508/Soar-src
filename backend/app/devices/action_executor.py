@@ -473,6 +473,61 @@ def _validate_action_params(action: DeviceAction, params: dict[str, Any]) -> Non
         validate_ip_expression(str(value), label, allow_wildcard=False)
 
 
+def _execute_jiaotu_sync_action(
+    device: Device,
+    action: DeviceAction,
+    *,
+    source: str,
+    user_id: Optional[int],
+) -> dict[str, Any]:
+    """椒图资产同步动作：派发 Celery 同步任务，不直接调用设备 HTTP。"""
+    if (device.auth_type or "") != "jiaotu":
+        return {
+            "success": False,
+            "status_code": None,
+            "response_body": None,
+            "error": "椒图资产同步动作仅支持 auth_type=jiaotu 的设备",
+            "latency_ms": 0,
+        }
+    try:
+        from app.tasks.jiaotu_asset_tasks import (
+            sync_jiaotu_assets,
+            sync_jiaotu_assets_chunked,
+        )
+
+        if source == "manual_test":
+            # 设备动作测试只同步 1 台，避免误触发全量拉取
+            task = sync_jiaotu_assets.delay([device.id], int(user_id or 0), "full", 1)
+            mode = "test"
+            message = "椒图资产同步已派发（测试仅同步 1 台主机）"
+        else:
+            task = sync_jiaotu_assets_chunked.delay([device.id], int(user_id or 0), "full")
+            mode = "full"
+            message = "椒图资产全量同步已派发（分批续跑）"
+        task_id = str(getattr(task, "id", "") or "")
+        logger.info(
+            "椒图资产同步动作已派发: device=%s action=%s task=%s mode=%s",
+            device.id, action.id, task_id, mode,
+        )
+        return {
+            "success": True,
+            "status_code": None,
+            "response_body": {"task_id": task_id, "mode": mode, "message": message},
+            "error": None,
+            "latency_ms": 0,
+        }
+    except Exception as exc:  # noqa: BLE001
+        msg = f"{type(exc).__name__}: {exc}"
+        logger.warning("椒图资产同步动作派发失败: device=%s err=%s", device.id, msg)
+        return {
+            "success": False,
+            "status_code": None,
+            "response_body": None,
+            "error": msg,
+            "latency_ms": 0,
+        }
+
+
 def execute_device_action(
     device: Device,
     action: DeviceAction,
@@ -515,6 +570,11 @@ def execute_device_action(
         }
     """
     params = params or {}
+    # 椒图资产同步是平台侧 Celery 任务，不是设备 HTTP 动作，单独分流
+    if (action.action_type or "") == "sync_asset":
+        return _execute_jiaotu_sync_action(
+            device, action, source=source, user_id=user_id
+        )
     # 参数格式硬拦截：IP/CIDR 类参数非法时直接失败，不向设备下发
     try:
         _validate_action_params(action, params)
@@ -605,6 +665,47 @@ def execute_device_action(
             # 签名可能为 GET 追加查询串，审计摘要更新为最终 URL
             request_summary = json.dumps({"url": url, "method": method}, ensure_ascii=False)
 
+    # 奇安信天擎 ODP：ZEUS-HMAC-SHA256 签名；自动获取并注入 oid / asset_id
+    if auth_type == "tianqing":
+        def _fail_tianqing(msg: str) -> dict[str, Any]:
+            logger.warning("天擎动作鉴权失败: %s", msg)
+            if not skip_log:
+                _record_device_call_isolated(
+                    dev_snap, act_snap, source=source,
+                    workflow_id=workflow_id, agent_id=agent_id,
+                    user_id=user_id, source_ip=source_ip,
+                    request_summary=request_summary, status="failed",
+                    latency_ms=0, error_message=msg,
+                )
+            return {"success": False, "status_code": None, "response_body": None,
+                    "error": msg, "latency_ms": 0}
+
+        try:
+            from app.core.tianqing_asset_sync import _sign_headers, get_asset_ids
+
+            oid, asset_id = get_asset_ids(dev_snap, timeout=timeout, verify=verify)
+            headers.update(_sign_headers(dev_snap))
+            headers["Content-Type"] = "application/json"
+
+            def _inject_ids(value):
+                if isinstance(value, dict):
+                    return {k: _inject_ids(v) for k, v in value.items()}
+                if isinstance(value, list):
+                    return [_inject_ids(v) for v in value]
+                if isinstance(value, str):
+                    return value.replace("{{oid}}", oid).replace("{{asset_id}}", asset_id)
+                return value
+
+            req_body = _inject_ids(req_body)
+            if isinstance(req_body, dict):
+                req_body.setdefault("project", "skylar.business.odp")
+                req_body.setdefault("variables", {})
+        except Exception as exc:  # noqa: BLE001
+            return _fail_tianqing(f"{type(exc).__name__}: {exc}")
+        request_summary = json.dumps(
+            {"url": url, "method": method, "auth": "tianqing"}, ensure_ascii=False
+        )
+
     # 深信服 XDR：AK/SK 联动码签名；GET 参数转 Query，其余走 JSON 请求体。
     if auth_type == "sangfor_xdr":
         try:
@@ -626,6 +727,43 @@ def execute_device_action(
                     "error": msg, "latency_ms": 0}
         request_summary = json.dumps(
             {"url": url, "method": method, "auth": "sangfor_xdr"}, ensure_ascii=False
+        )
+
+    # 奇安信椒图云锁：NGSOC Token 动态签名，token 必须放在 JSON body。
+    if auth_type == "jiaotu":
+        def _fail_jiaotu(msg: str) -> dict[str, Any]:
+            logger.warning("椒图动作鉴权失败: %s", msg)
+            if not skip_log:
+                _record_device_call_isolated(
+                    dev_snap, act_snap, source=source,
+                    workflow_id=workflow_id, agent_id=agent_id,
+                    user_id=user_id, source_ip=source_ip,
+                    request_summary=request_summary, status="failed",
+                    latency_ms=0, error_message=msg,
+                )
+            return {"success": False, "status_code": None, "response_body": None,
+                    "error": msg, "latency_ms": 0}
+
+        try:
+            from app.core.jiaotu_asset_sync import _build_signed_token
+
+            raw_token = decrypt_device_secret(dev_snap.api_key or "").strip()
+            signed_token = _build_signed_token(raw_token)
+            if req_body is None:
+                req_body = {}
+            elif isinstance(req_body, str):
+                try:
+                    req_body = json.loads(req_body) if req_body.strip() else {}
+                except ValueError as exc:
+                    raise ValueError("椒图动作请求体必须是 JSON 对象") from exc
+            if not isinstance(req_body, dict):
+                raise ValueError("椒图动作请求体必须是 JSON 对象")
+            req_body = {**req_body, "token": signed_token}
+            headers["Content-Type"] = "application/json"
+        except Exception as exc:  # noqa: BLE001
+            return _fail_jiaotu(f"{type(exc).__name__}: {exc}")
+        request_summary = json.dumps(
+            {"url": url, "method": method, "auth": "jiaotu"}, ensure_ascii=False
         )
 
     def _do_request() -> httpx.Response:
@@ -683,6 +821,14 @@ def execute_device_action(
 
     success = r.status_code < 400
     error = None if success else f"HTTP {r.status_code}"
+    # 椒图接口 HTTP 200 也可能返回业务失败（如 code=10 身份认证非法），
+    # 统一按业务码判定，避免设备动作页把失败误报为成功。
+    if auth_type == "jiaotu" and isinstance(resp_body, dict):
+        biz_code = str(resp_body.get("code") or "")
+        if biz_code != "1":
+            success = False
+            biz_msg = resp_body.get("msg") or resp_body.get("message") or ""
+            error = f"椒图业务错误 code={biz_code or '-'}: {biz_msg}"
     logger.info("设备动作执行完成: status=%s, success=%s, device=%s, action=%s",
                 r.status_code, success, dev_snap.id, act_snap.id)
 

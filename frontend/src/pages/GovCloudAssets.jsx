@@ -14,12 +14,17 @@ import {
 import { Modal, Drawer } from '../components/Dialog'
 import { inputCls } from '../components/property/FormControls'
 import { hasPermission } from '../utils/permissions'
+import { useRequestGate } from '../hooks/useRequestGate'
 
 const TYPE_ICONS = {
   cloud_host: Server,
   bare_metal: Cpu,
   e_government_network: Network,
   elastic_ip: Globe,
+  tianqing_endpoint: Monitor,
+  tianqing_software: Package,
+  jiaotu_host: Shield,
+  jiaotu_asset: Boxes,
 }
 
 const SOURCE_ICONS = {
@@ -28,8 +33,10 @@ const SOURCE_ICONS = {
   qingteng_host: Server,
   qingteng_component: Package,
   qingteng_asset: Boxes,
-  jiaotu_yunsuo: Shield,
+  jiaotu_host: Shield,
+  jiaotu_asset: Boxes,
   tianqing_endpoint: Monitor,
+  tianqing_software: Package,
 }
 
 function fmtTime(iso) {
@@ -44,6 +51,10 @@ const HIDE_COLS = new Set([
   'extra_excel', 'batch_id',
   // 青藤内部字段：归一化值与内部主键不展示，避免表格过宽
   'source_id', 'qingteng_device_id', 'name_norm', 'version_norm',
+  // 天擎内部字段
+  'extra', 'tianqing_device_id',
+  // 椒图内部字段
+  'jiaotu_device_id',
 ])
 
 function cellText(v) {
@@ -71,7 +82,7 @@ const DETAIL_PRIORITY = [
   'ip', 'ip_address', 'private_ip', 'public_ip', 'manage_ip', 'inner_ip',
 ]
 
-function ImportDialog({ open, tableName, sourceName, importing, importPhase, onClose, onConfirm }) {
+function ImportDialog({ open, tableName, sourceName, onClose, onConfirm }) {
   const [mode, setMode] = useState('full')
   const [file, setFile] = useState(null)
   // 格式错误在字段正下方红字提示（普通录入报错不弹全局弹窗）
@@ -105,7 +116,6 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
   function handleDrop(e) {
     e.preventDefault()
     setDragOver(false)
-    if (importing) return
     validateAndSet(e.dataTransfer.files?.[0])
   }
 
@@ -113,19 +123,19 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
     <Modal
       open={open}
       title={`导入「${tableName}」`}
-      onClose={importing ? undefined : onClose}
+      onClose={onClose}
       size="md"
       footer={
         <>
-          <Button variant="secondary" size="sm" disabled={importing} onClick={onClose}>取消</Button>
+          <Button variant="secondary" size="sm" onClick={onClose}>取消</Button>
           <Button
             variant="primary"
             size="sm"
-            disabled={importing || !file}
+            disabled={!file}
             onClick={() => onConfirm(file, mode)}
           >
-            {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-            {importing ? importPhase || '导入中' : (mode === 'full' ? '开始全量导入' : '开始增量导入')}
+            <Upload className="h-4 w-4" />
+            {mode === 'full' ? '提交后台导入' : '提交后台增量导入'}
           </Button>
         </>
       }
@@ -136,7 +146,6 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
       <div className="grid gap-2 sm:grid-cols-2">
         <button
           type="button"
-          disabled={importing}
           onClick={() => setMode('full')}
           className={`rounded-lg border p-3 text-left transition-colors ${
             mode === 'full' ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted'
@@ -152,7 +161,6 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
         </button>
         <button
           type="button"
-          disabled={importing}
           onClick={() => setMode('incremental')}
           className={`rounded-lg border p-3 text-left transition-colors ${
             mode === 'incremental' ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted'
@@ -182,14 +190,12 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
         {/* 拖拽上传区：点击选择或直接拖入文件 */}
         <button
           type="button"
-          disabled={importing}
           onClick={() => pickRef.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); if (!importing) setDragOver(true) }}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
           className={`flex w-full flex-col items-center gap-1.5 rounded-lg border border-dashed p-4 text-center transition-colors ${
-            importing ? 'cursor-not-allowed opacity-60'
-              : dragOver ? 'border-primary bg-primary/10'
+            dragOver ? 'border-primary bg-primary/10'
               : 'border-border hover:border-primary/40 hover:bg-muted/50'
           }`}
         >
@@ -203,16 +209,14 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
             <FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />
             <span className="min-w-0 flex-1 truncate text-sm text-foreground">{file.name}</span>
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{fmtSize(file.size)}</span>
-            {!importing && (
-              <button
-                type="button"
-                onClick={() => setFile(null)}
-                className="shrink-0 rounded p-1 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
-                aria-label="移除已选文件"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setFile(null)}
+              className="shrink-0 rounded p-1 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
+              aria-label="移除已选文件"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
       </div>
@@ -466,6 +470,7 @@ export default function GovCloudAssets() {
   const canEdit = hasPermission('asset_discovery', 'edit')
   const canImport = hasPermission('asset_discovery', 'import')
   const canExport = hasPermission('asset_discovery', 'export')
+  const requestGate = useRequestGate()
   const [importOpen, setImportOpen] = useState(false)
   const [searchParams, setSearchParams] = useSearchParams()
   const [fieldLabels, setFieldLabels] = useState({})
@@ -477,8 +482,6 @@ export default function GovCloudAssets() {
   const [items, setItems] = useState([])
   const [total, setTotal] = useState(0)
   const [cons, setCons] = useState(null)
-  const [importing, setImporting] = useState(false)
-  const [importPhase, setImportPhase] = useState('')
   // 青藤主机 API 同步中（登录青藤平台 → 分页拉取 linux/win 主机 → 入库）
   const [syncing, setSyncing] = useState(false)
   const [syncProgress, setSyncProgress] = useState(null)
@@ -528,6 +531,13 @@ export default function GovCloudAssets() {
   const isQingtengComponent = currentGroup?.code === 'qingteng_component'
   const isQingtengAsset = currentGroup?.code === 'qingteng_asset'
   const isQingtengApi = isQingteng || isQingtengComponent || isQingtengAsset
+  const isTianqing = currentGroup?.code === 'tianqing_endpoint'
+  const isTianqingSoftware = currentGroup?.code === 'tianqing_software'
+  const isJiaotuHost = currentGroup?.code === 'jiaotu_host'
+  const isJiaotuAsset = currentGroup?.code === 'jiaotu_asset'
+  const isJiaotuApi = isJiaotuHost || isJiaotuAsset
+  const hasModules = isQingtengAsset || isJiaotuAsset
+  const isApiSync = isQingtengApi || isTianqing || isTianqingSoftware || isJiaotuApi
   const currentModuleLabel = currentTable?.modules?.find((m) => m.value === assetModule)?.label || ''
 
   const displayColumns = useMemo(() => {
@@ -606,7 +616,7 @@ export default function GovCloudAssets() {
         govCloudApi.list({
           resource_type: type,
           keyword,
-          module: isQingtengAsset ? assetModule : '',
+          module: hasModules ? assetModule : '',
           page: targetPage,
           page_size: pageSize,
         }),
@@ -648,7 +658,7 @@ export default function GovCloudAssets() {
     setAssetModule('')
   }
 
-  async function handleImport(file, mode) {
+  function handleImport(file, mode) {
     if (!file || !currentTable?.code) return
     const name = file.name.toLowerCase()
     if (!name.endsWith('.xlsx') && !name.endsWith('.csv')) {
@@ -657,31 +667,24 @@ export default function GovCloudAssets() {
     }
     const tableName = currentTable.excel_name || currentTable.label
     const isFull = mode !== 'incremental'
-    setImporting(true)
-    setImportPhase('上传中…')
-    try {
-      const result = await govCloudApi.importExcel(file, currentTable.code, ({ phase, percent }) => {
-        if (phase === 'uploading') setImportPhase(`上传中 ${percent || 0}%`)
-        if (phase === 'processing') setImportPhase('服务端处理中，请稍候…')
-      }, isFull ? 'full' : 'incremental')
-      if (isFull) {
-        if (result.consistent) {
-          toast.success(`${tableName} 全量已对齐：Excel ${result.excel_rows} 行 / 库内 ${result.live_count} 条`)
+    // 静默模式：点击后立即关闭弹窗，后台解析/入库，不再展示上传或处理进度。
+    setImportOpen(false)
+    return requestGate.runOnce(`import:${currentTable.code}`, async () => {
+      try {
+        const result = await govCloudApi.importExcelAsync(
+          file,
+          currentTable.code,
+          isFull ? 'full' : 'incremental',
+        )
+        if (result?.deduplicated) {
+          toast.info(`${tableName} 相同文件已在后台处理中`)
         } else {
-          toast.error(result.note || '全量导入完成但一致性校验未通过')
+          toast.success(`${tableName} 已提交后台导入`)
         }
-      } else {
-        toast.success(`${tableName} 增量完成：新增 ${result.inserted} / 更新 ${result.updated} / 库内 ${result.live_count} 条`)
+      } catch (e) {
+        toast.error(e.message || '导入提交失败')
       }
-      setImportOpen(false)
-      setPage(1)
-      await load(1)
-    } catch (e) {
-      toast.error(e.message || '导入失败')
-    } finally {
-      setImporting(false)
-      setImportPhase('')
-    }
+    })
   }
 
   async function handleExport() {
@@ -689,7 +692,7 @@ export default function GovCloudAssets() {
     const name = currentTable.excel_name || currentTable.label
     setExporting(true)
     try {
-      const module = isQingtengAsset ? assetModule : ''
+      const module = hasModules ? assetModule : ''
       await govCloudApi.exportCsv(currentTable.code, keyword, name, module)
       const scope = [keyword ? `关键词：${keyword}` : '', module ? `模块：${module}` : '']
         .filter(Boolean).join('，')
@@ -708,6 +711,10 @@ export default function GovCloudAssets() {
     setSyncing(true)
     try {
       const result = await govCloudApi.syncQingteng(deviceIds)
+      if (result?.async) {
+        toast.success(result.message || '青藤主机同步已提交后台执行')
+        return
+      }
       const results = result?.results || []
       const okItems = results.filter((r) => r.success)
       const failItems = results.filter((r) => !r.success)
@@ -727,6 +734,165 @@ export default function GovCloudAssets() {
     }
   }
 
+  // 天擎终端同步：登录设备管理中配置的天擎平台，通过 ODP 拉取全网终端入库。
+  async function handleTianqingSync() {
+    const deviceIds = currentTable?.device_id ? [currentTable.device_id] : []
+    setSyncing(true)
+    try {
+      const result = await govCloudApi.syncTianqing(deviceIds)
+      if (result?.async) {
+        toast.success(result.message || '天擎终端同步已提交后台执行')
+        return
+      }
+      const results = result?.results || []
+      const okItems = results.filter((r) => r.success)
+      const failItems = results.filter((r) => !r.success)
+      okItems.forEach((r) => {
+        toast.success(
+          `${r.device_name} 同步完成：接口 ${r.api_total ?? r.excel_rows} 台 / 库内 ${r.live_count} 台${r.consistent ? '（已对齐）' : ''}`,
+        )
+      })
+      failItems.forEach((r) => toast.error(`${r.device_name} 同步失败：${r.error || '未知错误'}`))
+      if (!results.length) toast.success('同步完成')
+      setPage(1)
+      await load(1)
+    } catch (e) {
+      toast.error(e.message || '天擎终端同步失败')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
+  // 批量轮询异步同步批次：全部进入终态返回 statuses，超时/中止返回 null
+  async function pollSyncBatches(statusChecks, {
+    intervalMs = 2000,
+    timeoutMs = 30 * 60 * 1000,
+    onProgress,
+  } = {}) {
+    const deadline = Date.now() + timeoutMs
+    while (syncPollRef.current && Date.now() < deadline) {
+      await new Promise((resolve) => setTimeout(resolve, intervalMs))
+      if (!syncPollRef.current) break
+      const statuses = await Promise.all(statusChecks.map((check) => check()))
+      if (onProgress) onProgress(statuses)
+      if (statuses.every((s) => ['success', 'partial', 'failed'].includes(s.status))) {
+        return statuses
+      }
+    }
+    return null
+  }
+
+  // 天擎组件异步同步：逐台终端拉取已安装软件，终端量大时耗时较长
+  async function handleTianqingSoftwareSync() {
+    const deviceIds = currentTable?.device_id ? [currentTable.device_id] : []
+    setSyncing(true)
+    setSyncProgress({ status: 'pending', phase: '派发任务', percent: 0 })
+    syncPollRef.current = true
+    let lastStatus = null
+    try {
+      const result = await govCloudApi.syncTianqingSoftware({ deviceIds })
+      const batches = result?.batches || []
+      if (!batches.length) throw new Error('未创建同步批次')
+      const nameByBatch = new Map(batches.map((b) => [b.batch_id, b.device_name]))
+      // 逐台终端拉取，万级终端耗时较长：前端轮询 30 分钟，未完成则提示稍后刷新
+      const final = await pollSyncBatches(
+        batches.map((b) => () => govCloudApi.tianqingSoftwareSyncStatus({ batchId: b.batch_id })),
+        {
+          intervalMs: 3000,
+          timeoutMs: 30 * 60 * 1000,
+          onProgress: (statuses) => {
+            lastStatus = statuses.find((s) => s.status === 'running') || statuses[0]
+            setSyncProgress(lastStatus)
+          },
+        },
+      )
+      if (!final) {
+        toast.info(`天擎组件同步仍在后台进行（${lastStatus?.percent ?? 0}%），可稍后刷新查看进度`)
+        return
+      }
+      final.forEach((s) => {
+        const name = nameByBatch.get(s.id) || s.resource_type
+        if (s.status === 'failed') {
+          toast.error(`${name} 组件同步失败：${s.note || '未知错误'}`)
+        } else {
+          toast.success(
+            `${name} 组件同步${s.status === 'partial' ? '部分完成' : '完成'}：拉取 ${s.excel_rows} 条 / 库内 ${s.live_count} 条`,
+          )
+        }
+      })
+      setPage(1)
+      await load(1)
+    } catch (e) {
+      toast.error(e.message || '组件同步失败')
+    } finally {
+      syncPollRef.current = false
+      setSyncing(false)
+      setSyncProgress(null)
+    }
+  }
+
+  // 椒图云锁异步同步：主机清单 + 主机资产明细，前端轮询两批批次进度
+  async function handleJiaotuSync() {
+    const deviceIds = currentTable?.device_id ? [currentTable.device_id] : []
+    setSyncing(true)
+    setSyncProgress({ status: 'pending', phase: '派发任务', percent: 0 })
+    syncPollRef.current = true
+    let lastStatus = null
+    try {
+      const result = await govCloudApi.syncJiaotu({ deviceIds })
+      const batches = result?.batches || []
+      if (!batches.length) throw new Error('未创建同步批次')
+      const tracked = batches.flatMap((b) => [
+        { id: b.host_batch_id, name: b.device_name, kind: 'host' },
+        { id: b.asset_batch_id, name: b.device_name, kind: 'asset' },
+      ])
+      // 逐主机拉取详情，耗时较长：前端轮询 30 分钟，未完成则提示稍后刷新
+      const final = await pollSyncBatches(
+        tracked.map((t) => () => govCloudApi.jiaotuSyncStatus({ batchId: t.id })),
+        {
+          intervalMs: 3000,
+          timeoutMs: 30 * 60 * 1000,
+          onProgress: (statuses) => {
+            // 优先展示资产明细批次（主机批次先完成）
+            lastStatus = statuses.find((s, i) => tracked[i].kind === 'asset' && ['pending', 'running'].includes(s.status))
+              || statuses.find((s) => ['pending', 'running'].includes(s.status))
+              || statuses[statuses.length - 1]
+            setSyncProgress(lastStatus)
+          },
+        },
+      )
+      if (!final) {
+        toast.info(`椒图资产同步仍在后台进行（${lastStatus?.percent ?? 0}%），可稍后刷新查看进度`)
+        return
+      }
+      const byDevice = new Map()
+      final.forEach((s, i) => {
+        const t = tracked[i]
+        const cur = byDevice.get(t.name) || {}
+        if (t.kind === 'host') cur.host = s
+        else cur.asset = s
+        byDevice.set(t.name, cur)
+      })
+      byDevice.forEach((v, name) => {
+        if (v.asset?.status === 'failed' || v.host?.status === 'failed') {
+          toast.error(`${name} 椒图同步失败：${v.asset?.note || v.host?.note || '未知错误'}`)
+        } else {
+          toast.success(
+            `${name} 椒图同步${v.asset?.status === 'partial' ? '部分完成' : '完成'}：主机 ${v.host?.live_count ?? 0} 台 / 明细 ${v.asset?.live_count ?? 0} 条`,
+          )
+        }
+      })
+      setPage(1)
+      await load(1)
+    } catch (e) {
+      toast.error(e.message || '椒图资产同步失败')
+    } finally {
+      syncPollRef.current = false
+      setSyncing(false)
+      setSyncProgress(null)
+    }
+  }
+
   // 青藤组件异步同步：创建批次后轮询进度（phase/percent），完成后刷新列表
   async function handleComponentSync() {
     const deviceIds = currentTable?.device_id ? [currentTable.device_id] : []
@@ -739,21 +905,15 @@ export default function GovCloudAssets() {
       if (!batches.length) throw new Error('未创建同步批次')
       const nameByBatch = new Map(batches.map((b) => [b.batch_id, b.device_name]))
       // 后端任务上限 65 分钟（time_limit=3900s），前端轮询留出余量
-      const deadline = Date.now() + 70 * 60 * 1000
-      let final = null
-      while (syncPollRef.current && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 2000))
-        if (!syncPollRef.current) break
-        const statuses = await Promise.all(
-          batches.map((b) => govCloudApi.componentSyncStatus({ batchId: b.batch_id })),
-        )
-        const running = statuses.find((s) => s.status === 'running') || statuses[0]
-        setSyncProgress(running)
-        if (statuses.every((s) => ['success', 'partial', 'failed'].includes(s.status))) {
-          final = statuses
-          break
-        }
-      }
+      const final = await pollSyncBatches(
+        batches.map((b) => () => govCloudApi.componentSyncStatus({ batchId: b.batch_id })),
+        {
+          timeoutMs: 70 * 60 * 1000,
+          onProgress: (statuses) => setSyncProgress(
+            statuses.find((s) => s.status === 'running') || statuses[0],
+          ),
+        },
+      )
       if (!final) {
         toast.error('组件同步耗时较长，请稍后刷新查看结果')
         return
@@ -791,21 +951,15 @@ export default function GovCloudAssets() {
       const batches = result?.batches || []
       if (!batches.length) throw new Error('未创建同步批次')
       const nameByBatch = new Map(batches.map((b) => [b.batch_id, b.device_name]))
-      const deadline = Date.now() + 70 * 60 * 1000
-      let final = null
-      while (syncPollRef.current && Date.now() < deadline) {
-        await new Promise((resolve) => setTimeout(resolve, 2000))
-        if (!syncPollRef.current) break
-        const statuses = await Promise.all(
-          batches.map((b) => govCloudApi.moduleSyncStatus({ batchId: b.batch_id })),
-        )
-        const running = statuses.find((s) => s.status === 'running') || statuses[0]
-        setSyncProgress(running)
-        if (statuses.every((s) => ['success', 'partial', 'failed'].includes(s.status))) {
-          final = statuses
-          break
-        }
-      }
+      const final = await pollSyncBatches(
+        batches.map((b) => () => govCloudApi.moduleSyncStatus({ batchId: b.batch_id })),
+        {
+          timeoutMs: 70 * 60 * 1000,
+          onProgress: (statuses) => setSyncProgress(
+            statuses.find((s) => s.status === 'running') || statuses[0],
+          ),
+        },
+      )
       if (!final) {
         toast.error('资产同步耗时较长，请稍后刷新查看结果')
         return
@@ -865,11 +1019,11 @@ export default function GovCloudAssets() {
             </span>
           )}
           <span className="hidden text-xs text-muted-foreground xl:inline">
-            发现来源同级展示，综合运管平台每周全量爬取，青藤主机/组件/资产明细按设备 API 同步
+            发现来源同级展示，综合运管平台每周全量爬取，青藤 / 天擎按设备 API 同步
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={load} disabled={loading || importing || syncing || !sourceEnabled}>
+          <Button variant="secondary" size="sm" onClick={load} disabled={loading || syncing || !sourceEnabled}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
@@ -902,53 +1056,76 @@ export default function GovCloudAssets() {
               variant="secondary"
               size="sm"
               onClick={handleExport}
-              disabled={exporting || loading || importing || syncing || !currentTable || total === 0}
+              disabled={exporting || loading || syncing || !currentTable || total === 0}
               title="导出当前数据表为 CSV（遵循搜索条件，含全部数据）"
             >
               {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
               {exporting
                 ? '导出中'
-                : isQingtengAsset
+                : hasModules
                   ? `导出${currentModuleLabel || '资产明细'}`
                   : `导出${currentTable?.excel_name || ' CSV'}`}
             </Button>
           )}
-          {canEdit && sourceEnabled && (isQingteng || isQingtengComponent || isQingtengAsset) ? (
+          {canEdit && sourceEnabled && (isQingteng || isQingtengComponent || isQingtengAsset || isTianqing || isTianqingSoftware || isJiaotuApi) ? (
             <Button
               variant="primary"
               size="sm"
-              disabled={syncing || loading || importing || !currentTable}
-              onClick={
-                isQingtengAsset
-                  ? handleAssetModuleSync
-                  : isQingtengComponent ? handleComponentSync : handleSync
-              }
+              disabled={syncing || loading || !currentTable}
+              onClick={() => {
+                const key = `sync:${currentTable?.code || 'all'}`
+                // 防抖 + 仅保留最后一次：短时间连续点击只提交最后一次有效同步
+                requestGate.runLatest(key, () => {
+                  const handler = isTianqing
+                    ? handleTianqingSync
+                    : isTianqingSoftware
+                      ? handleTianqingSoftwareSync
+                      : isJiaotuApi
+                        ? handleJiaotuSync
+                        : isQingtengAsset
+                          ? handleAssetModuleSync
+                          : isQingtengComponent ? handleComponentSync : handleSync
+                  return handler()
+                }, 300)
+              }}
               title={
-                isQingtengAsset
-                  ? '异步同步该设备的资产明细模块（当前 tab 有值时只同步该模块）'
-                  : isQingtengComponent
-                    ? '异步同步该青藤设备的组件清单（安装包 / 软件应用 / 数据库 / Jar 包 / Web 框架）'
-                    : '登录设备管理中配置的青藤平台，API 拉取 linux / win 主机清单入库'
+                isTianqing
+                  ? '登录设备管理中配置的天擎平台，通过 ODP 拉取全网终端清单入库'
+                  : isTianqingSoftware
+                    ? '按已同步的天擎终端逐台拉取已安装软件清单（终端量大时耗时较长）'
+                    : isJiaotuApi
+                      ? '登录设备管理中配置的椒图平台，拉取主机清单与安装包 / 端口 / 进程等资产明细'
+                      : isQingtengAsset
+                        ? '异步同步该设备的资产明细模块（当前 tab 有值时只同步该模块）'
+                        : isQingtengComponent
+                          ? '异步同步该青藤设备的组件清单（安装包 / 软件应用 / 数据库 / Jar 包 / Web 框架）'
+                          : '登录设备管理中配置的青藤平台，API 拉取 linux / win 主机清单入库'
               }
             >
               {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               {syncing
-                ? ((isQingtengComponent || isQingtengAsset) && syncProgress?.percent != null
+                ? ((isQingtengComponent || isQingtengAsset || isTianqingSoftware || isJiaotuApi) && syncProgress?.percent != null
                   ? `同步中 ${syncProgress.percent}%`
                   : '同步中')
-                : isQingtengAsset
-                  ? (currentModuleLabel ? `同步${currentModuleLabel}` : '同步资产明细')
-                  : isQingtengComponent ? '同步组件' : `同步${currentTable?.excel_name || '青藤主机'}`}
+                : isTianqing
+                  ? '同步天擎终端'
+                  : isTianqingSoftware
+                    ? '同步天擎组件'
+                    : isJiaotuApi
+                      ? '同步椒图资产'
+                      : isQingtengAsset
+                        ? (currentModuleLabel ? `同步${currentModuleLabel}` : '同步资产明细')
+                        : isQingtengComponent ? '同步组件' : `同步${currentTable?.excel_name || '青藤主机'}`}
             </Button>
-          ) : canImport && sourceEnabled ? (
+          ) : canImport && sourceEnabled && !isTianqing && !isTianqingSoftware && !isJiaotuApi ? (
             <Button
               variant="primary"
               size="sm"
-              disabled={importing || syncing || !currentTable}
+              disabled={syncing || !currentTable}
               onClick={() => setImportOpen(true)}
             >
-              {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-              {importing ? importPhase || '导入中' : `导入${currentTable?.excel_name || ' Excel'}`}
+              <Upload className="h-3.5 w-3.5" />
+              导入{currentTable?.excel_name || ' Excel'}
             </Button>
           ) : null}
         </div>
@@ -1042,7 +1219,7 @@ export default function GovCloudAssets() {
                     当前筛选下无数据表，点击指标条可取消筛选
                   </div>
                 ) : visibleTables.map((t) => {
-                  const Icon = TYPE_ICONS[t.code] || FileSpreadsheet
+                  const Icon = TYPE_ICONS[t.code] || TYPE_ICONS[String(t.code).split(':')[0]] || FileSpreadsheet
                   const on = t.code === currentTable?.code
                   return (
                     <button
@@ -1061,7 +1238,15 @@ export default function GovCloudAssets() {
                               ? <Package className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />
                               : isQingtengAsset
                                 ? <Boxes className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />
-                                : <FileSpreadsheet className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />}
+                                : isTianqing
+                                  ? <Monitor className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />
+                                  : isTianqingSoftware
+                                    ? <Package className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />
+                                    : isJiaotuHost
+                                      ? <Shield className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />
+                                      : isJiaotuAsset
+                                        ? <Boxes className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />
+                                        : <FileSpreadsheet className={`h-4 w-4 shrink-0 ${on ? 'text-primary' : 'text-primary/70'}`} />}
                           <span className={`truncate text-sm font-medium ${on ? 'text-primary' : 'text-foreground'}`}>
                             {t.excel_name || t.label}
                           </span>
@@ -1091,6 +1276,26 @@ export default function GovCloudAssets() {
                           API 同步 · 账号 / Web / 站点
                         </div>
                       )}
+                      {isTianqing && (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          API 同步 · 天擎终端
+                        </div>
+                      )}
+                      {isTianqingSoftware && (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          API 同步 · 终端已安装软件
+                        </div>
+                      )}
+                      {isJiaotuHost && (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          API 同步 · 椒图服务器
+                        </div>
+                      )}
+                      {isJiaotuAsset && (
+                        <div className="mt-1 text-xs text-muted-foreground">
+                          API 同步 · 安装包 / 端口 / 进程
+                        </div>
+                      )}
                     </button>
                   )
                 })}
@@ -1111,8 +1316,8 @@ export default function GovCloudAssets() {
                     </div>
                     {cons.last_batch && (
                       <div className="mt-1 text-xs tabular-nums text-muted-foreground">
-                        {isQingtengApi ? '最近同步' : '最近导入'} {cons.last_batch.filename} ·
-                        {isQingtengApi ? ' 拉取' : ' Excel'} {(cons.excel_rows ?? 0).toLocaleString()} 行 ·
+                        {isApiSync ? '最近同步' : '最近导入'} {cons.last_batch.filename} ·
+                        {isApiSync ? ' 拉取' : ' Excel'} {(cons.excel_rows ?? 0).toLocaleString()} 行 ·
                         唯一 ID {(cons.unique_source_ids ?? 0).toLocaleString()} · 库内 {(cons.live_count ?? 0).toLocaleString()} ·
                         {fmtTime(cons.last_batch.created_at)}
                         {cons.last_batch.note ? ` · ${cons.last_batch.note}` : ''}
@@ -1122,8 +1327,28 @@ export default function GovCloudAssets() {
                 </div>
               )}
 
+              {/* 异步同步进度：组件 / 资产明细 / 天擎组件等长任务展示阶段与百分比 */}
+              {syncing && syncProgress?.percent != null && (
+                <div className="mb-4 flex items-center gap-3 rounded-lg border border-info/30 bg-info/10 px-4 py-3 text-sm text-foreground">
+                  <Loader2 className="h-4 w-4 shrink-0 animate-spin text-info" />
+                  <div className="min-w-0">
+                    <div className="font-medium">
+                      {syncProgress.phase || '同步中'} · {syncProgress.percent}%
+                      {syncProgress.stats?.terminals_total
+                        ? `（终端 ${syncProgress.stats.terminals_done || 0}/${syncProgress.stats.terminals_total}）`
+                        : ''}
+                    </div>
+                    {syncProgress.stats?.terminals_failed > 0 && (
+                      <div className="mt-0.5 text-xs text-warning">
+                        拉取失败终端 {syncProgress.stats.terminals_failed} 台，完成后保留其旧数据
+                      </div>
+                    )}
+                  </div>
+                </div>
+              )}
+
               {/* 青藤资产明细：按模块 tab 浏览（全部 / 系统账号 / 用户组 / Web 应用 / Web 站点） */}
-              {isQingtengAsset && currentTable?.modules?.length > 0 && (
+              {hasModules && currentTable?.modules?.length > 0 && (
                 <div className="mb-3 flex flex-wrap items-center gap-1.5">
                   {[{ value: '', label: '全部' }, ...currentTable.modules].map((m) => {
                     const on = assetModule === m.value
@@ -1150,9 +1375,15 @@ export default function GovCloudAssets() {
                 <SearchInput
                   className="min-w-[220px] max-w-md flex-1"
                   placeholder={
-                    isQingtengAsset
-                      ? `搜索${currentModuleLabel ? `「${currentModuleLabel}」` : '「资产明细」'}名称 / IP / 主机名`
-                      : `搜索「${currentTable?.excel_name || '当前表'}」名称 / IP / 部门 / CMDB ID`
+                    hasModules
+                      ? `搜索${currentModuleLabel ? `「${currentModuleLabel}」` : '「资产明细」'}名称 / IP / 主机名${isJiaotuAsset ? ' / 端口' : ''}`
+                      : isTianqingSoftware
+                        ? `搜索「${currentTable?.excel_name || '天擎组件'}」软件名 / 版本 / 主机名 / IP`
+                        : isJiaotuHost
+                          ? `搜索「${currentTable?.excel_name || '椒图主机'}」服务器名 / IP / 操作系统`
+                          : isTianqing
+                            ? `搜索「${currentTable?.excel_name || '天擎终端'}」计算机名 / IP / MAC / 终端 ID`
+                            : `搜索「${currentTable?.excel_name || '当前表'}」名称 / IP / 部门 / CMDB ID`
                   }
                   value={keyword}
                   onChange={(v) => { setKeyword(v); setPage(1) }}
@@ -1188,12 +1419,6 @@ export default function GovCloudAssets() {
                     </button>
                   )
                 })}
-                {importing && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-transparent bg-info/15 px-3 py-1 text-xs font-medium text-info ring-1 ring-info/40">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
-                    导入中
-                  </span>
-                )}
                 <div className="ml-auto flex items-center gap-4 text-xs text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5" title="当前来源各数据表资产总量">
                     <Boxes className="h-3.5 w-3.5 text-primary/80" />
@@ -1221,7 +1446,7 @@ export default function GovCloudAssets() {
               ) : items.length === 0 ? (
                 <div className="min-h-0 flex-1 overflow-auto">
                 <EmptyState
-                  icon={isQingteng ? Server : isQingtengComponent ? Package : isQingtengAsset ? Boxes : FileSpreadsheet}
+                  icon={isQingteng ? Server : isQingtengComponent ? Package : isQingtengAsset ? Boxes : isTianqing ? Monitor : isTianqingSoftware ? Package : isJiaotuHost ? Shield : isJiaotuAsset ? Boxes : FileSpreadsheet}
                   title={keyword ? '未找到匹配的资产' : `${currentTable?.excel_name || '当前表'}暂无数据`}
                   description={
                     keyword
@@ -1232,13 +1457,31 @@ export default function GovCloudAssets() {
                           ? (canEdit ? '点击同步从青藤平台拉取组件清单' : '等待管理员从青藤平台同步组件清单')
                           : isQingtengAsset
                             ? (canEdit ? '点击同步从青藤平台拉取资产明细' : '等待管理员从青藤平台同步资产明细')
-                            : (canEdit ? '请导入对应全量爬取 Excel（Sheet「原始数据」）' : '等待管理员导入全量爬取结果')
+                            : isTianqing
+                              ? (canEdit ? '点击同步从天擎 ODP 拉取终端清单' : '等待管理员从天擎平台同步终端清单')
+                              : isTianqingSoftware
+                                ? (canEdit ? '点击同步按终端拉取已安装软件清单' : '等待管理员从天擎平台同步组件清单')
+                                : isJiaotuApi
+                                  ? (canEdit ? '点击同步从椒图云锁拉取主机与资产明细' : '等待管理员从椒图云锁同步资产')
+                                  : (canEdit ? '请导入对应全量爬取 Excel（Sheet「原始数据」）' : '等待管理员导入全量爬取结果')
                   }
                   bordered
                   action={
                     keyword ? (
                       <Button variant="secondary" size="sm" onClick={() => { setKeyword(''); setPage(1) }}>
                         清除筛选
+                      </Button>
+                    ) : canEdit && isTianqing ? (
+                      <Button variant="primary" size="sm" disabled={syncing} onClick={handleTianqingSync}>
+                        <RefreshCw className="h-3.5 w-3.5" /> 同步天擎终端
+                      </Button>
+                    ) : canEdit && isTianqingSoftware ? (
+                      <Button variant="primary" size="sm" disabled={syncing} onClick={handleTianqingSoftwareSync}>
+                        <RefreshCw className="h-3.5 w-3.5" /> 同步天擎组件
+                      </Button>
+                    ) : canEdit && isJiaotuApi ? (
+                      <Button variant="primary" size="sm" disabled={syncing} onClick={handleJiaotuSync}>
+                        <RefreshCw className="h-3.5 w-3.5" /> 同步椒图资产
                       </Button>
                     ) : canEdit && isQingtengAsset ? (
                       <Button variant="primary" size="sm" disabled={syncing} onClick={handleAssetModuleSync}>
@@ -1252,7 +1495,7 @@ export default function GovCloudAssets() {
                       <Button variant="primary" size="sm" disabled={syncing} onClick={handleSync}>
                         <RefreshCw className="h-3.5 w-3.5" /> 同步青藤主机
                       </Button>
-                    ) : canImport ? (
+                    ) : canImport && !isTianqing && !isTianqingSoftware && !isJiaotuApi ? (
                       <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
                         <Upload className="h-3.5 w-3.5" /> 导入 Excel
                       </Button>
@@ -1317,15 +1560,13 @@ export default function GovCloudAssets() {
         open={importOpen}
         tableName={currentTable?.excel_name || currentTable?.label || '当前表'}
         sourceName={sourceTitle(currentGroup)}
-        importing={importing}
-        importPhase={importPhase}
-        onClose={() => { if (!importing) setImportOpen(false) }}
+        onClose={() => setImportOpen(false)}
         onConfirm={handleImport}
       />
       {/* 资产详情：右侧抽屉（保留列表背景上下文，便于对照相邻行浏览） */}
       <Drawer
         open={detailOpen}
-        title={detail?.instance_name || detail?.inst_name || detail?.name || '资产详情'}
+        title={detail?.instance_name || detail?.inst_name || detail?.name || detail?.computer_name || '资产详情'}
         onClose={() => setDetailOpen(false)}
         width="w-[640px]"
         footer={

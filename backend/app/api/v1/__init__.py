@@ -132,6 +132,11 @@ api_router.include_router(feedback.router)
 api_router.include_router(deliverables.router)
 # 政务云爬取资产（Excel 全量导入与展示）
 api_router.include_router(govcloud.router)
+# 统一资产（发现数据归集视图）
+from app.api.v1 import unified_assets, unified_asset_sync  # noqa: E402
+
+api_router.include_router(unified_assets.router)
+api_router.include_router(unified_asset_sync.router)
 # IP地址信息库（4 库 IPv4 数据源：查询/导入/批次）
 api_router.include_router(ip_library.router)
 # 日志中心（统一查看操作日志/执行日志/模型调用日志 + 保留策略）

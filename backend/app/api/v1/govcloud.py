@@ -8,6 +8,7 @@ import csv
 import io
 import json
 import logging
+import os
 import time
 from datetime import datetime, timedelta
 from urllib.parse import quote
@@ -15,10 +16,16 @@ from urllib.parse import quote
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_, text
-from sqlalchemy.dialects.postgresql import insert
+from sqlalchemy import String, cast, func, or_, text
 from sqlalchemy.orm import Session
 
+from app.core.asset_upsert import chunked_bulk_upsert
+from app.core.async_job_utils import (
+    UploadValidationError,
+    build_idempotency_key,
+    idempotency_lock,
+    save_upload_to_disk,
+)
 from app.core.audit import get_client_ip, log_audit
 from app.core.govcloud_schema import (
     HEADER_ALIAS,
@@ -36,6 +43,8 @@ from app.core.qingteng_asset_sync import get_qingteng_devices, sync_device_hosts
 from app.core.qingteng_component_search import search_components
 from app.core.qingteng_cve import query_cve_hosts
 from app.core.qingteng_realtime import REALTIME_MODULES, realtime_query
+from app.core.jiaotu_asset_sync import get_jiaotu_devices
+from app.core.tianqing_asset_sync import get_tianqing_devices, sync_device_endpoints
 from app.core.timezone import beijing_now
 from app.database import get_db
 from app.dependencies import require_permission
@@ -62,11 +71,41 @@ from app.models.qingteng_asset_item import (
     QINGTENG_ASSET_FIELDS,
     QINGTENG_ASSET_LIST_FIELDS,
 )
+from app.models.jiaotu_asset_item import (
+    JIAOTU_ASSET_FIELD_LABELS,
+    JIAOTU_ASSET_FIELDS,
+    JIAOTU_ASSET_LIST_FIELDS,
+    JIAOTU_MODULE_LABELS,
+    JIAOTU_MODULES,
+    JiaotuAssetItem,
+)
+from app.models.jiaotu_host import (
+    JIAOTU_HOST_FIELD_LABELS,
+    JIAOTU_HOST_FIELDS,
+    JIAOTU_HOST_LIST_FIELDS,
+    JiaotuHostAsset,
+)
+from app.models.tianqing_endpoint import (
+    TIANQING_ENDPOINT_FIELDS,
+    TIANQING_FIELD_LABELS,
+    TIANQING_LIST_FIELDS,
+)
+from app.models.tianqing_software import (
+    TIANQING_SOFTWARE_FIELD_LABELS,
+    TIANQING_SOFTWARE_FIELDS,
+    TIANQING_SOFTWARE_LIST_FIELDS,
+    TianqingSoftwareAsset,
+)
 from app.models.user import User
 from app.tasks.qingteng_component_tasks import (
     sync_qingteng_components,
     sync_qingteng_modules,
 )
+from app.tasks.jiaotu_asset_tasks import (
+    sync_jiaotu_assets,
+    sync_jiaotu_assets_chunked,
+)
+from app.tasks.tianqing_software_tasks import sync_tianqing_software
 
 logger = logging.getLogger(__name__)
 
@@ -113,6 +152,56 @@ RESOURCE_TYPES = {
             "user_department", "applicant_department", "source_id",
         ),
     },
+    # 椒图云锁：凭据来自设备管理（auth_type=jiaotu），API 拉取主机与资产明细。
+    # resource_type 实际取值带设备维度："jiaotu_host:<设备ID>" / "jiaotu_asset:<设备ID>"
+    "jiaotu_host": {
+        "label": "椒图主机",
+        "excel_name": "椒图云锁主机资产",
+        "source_group": "jiaotu_host",
+        "filename_hints": (),
+        "search_fields": (
+            "machine_name", "intranet_ip", "extranet_ip", "machine_uuid",
+            "os_name", "cpu", "jiaotu_device_name",
+        ),
+        "api_sync": True,
+    },
+    "jiaotu_asset": {
+        "label": "椒图资产明细",
+        "excel_name": "椒图云锁资产明细",
+        "source_group": "jiaotu_asset",
+        "filename_hints": (),
+        "search_fields": (
+            "name", "name_norm", "version", "machine_name", "intranet_ip",
+            "protocol", "port", "path", "module", "jiaotu_device_name",
+        ),
+        "api_sync": True,
+    },
+    # 奇安信天擎终端：凭据来自设备管理（auth_type=tianqing），ODP API 拉取入库。
+    # resource_type 实际取值带设备维度："tianqing_endpoint:<设备ID>"（每台天擎一张数据表卡片）。
+    "tianqing_endpoint": {
+        "label": "天擎终端",
+        "excel_name": "天擎终端资产",
+        "source_group": "tianqing_endpoint",
+        "filename_hints": (),
+        "search_fields": (
+            "computer_name", "ip", "report_ip", "mac", "client_id",
+            "login_account", "group_name", "tianqing_device_name",
+        ),
+        "api_sync": True,
+    },
+    # 天擎组件（终端已安装软件）：同样按设备维度生成 "tianqing_software:<设备ID>"
+    "tianqing_software": {
+        "label": "天擎组件",
+        "excel_name": "天擎组件资产",
+        "source_group": "tianqing_software",
+        "filename_hints": (),
+        "search_fields": (
+            "soft_name", "name_norm", "version", "soft_id", "corp",
+            "computer_name", "ip", "client_id", "install_source",
+            "group_name", "tianqing_device_name",
+        ),
+        "api_sync": True,
+    },
     # 青藤主机：凭据来自设备管理（auth_type=qingteng），API 拉取入库而非 Excel 导入。
     # resource_type 实际取值带设备维度："qingteng_host:<设备ID>"（每台青藤一张数据表卡片）。
     "qingteng_host": {
@@ -153,9 +242,19 @@ RESOURCE_TYPES = {
 RESOURCE_MODELS["qingteng_host"] = QingtengHostAsset
 RESOURCE_MODELS["qingteng_component"] = QingtengComponentAsset
 RESOURCE_MODELS["qingteng_asset"] = QingtengAssetItem
+RESOURCE_MODELS["tianqing_software"] = TianqingSoftwareAsset
+RESOURCE_MODELS["jiaotu_host"] = JiaotuHostAsset
+RESOURCE_MODELS["jiaotu_asset"] = JiaotuAssetItem
 
-# 支持 "<类型>:<设备ID>" 后缀的青藤资源类型
+# 支持 "<类型>:<设备ID>" 后缀的资产类型（青藤 + 天擎 + 椒图）
 QINGTENG_DEVICE_TYPES = ("qingteng_host", "qingteng_component", "qingteng_asset")
+JIAOTU_DEVICE_TYPES = ("jiaotu_host", "jiaotu_asset")
+DEVICE_DIMENSION_TYPES = (
+    *QINGTENG_DEVICE_TYPES,
+    *JIAOTU_DEVICE_TYPES,
+    "tianqing_endpoint",
+    "tianqing_software",
+)
 
 SOURCE_GROUPS = {
     "itsm_ops": {
@@ -193,31 +292,51 @@ SOURCE_GROUPS = {
         "sort_order": 3,
         "description": "按模块同步系统账号 / 用户组 / Web 应用 / Web 站点等资产明细，支持按模块 tab 浏览",
     },
-    "jiaotu_yunsuo": {
+    "jiaotu_host": {
         "label": "椒图云锁主机资产发现",
         "index": "1.3",
-        "enabled": False,
+        "enabled": False,  # 实际启用状态按设备列表动态派生（meta/summary 内覆盖）
         "sort_order": 4,
-        "description": "椒图云锁主机资产发现结果，后续接入",
+        "description": "登录设备管理中配置的椒图云锁平台（支持多台），API 拉取服务器清单与硬件概况",
+    },
+    "jiaotu_asset": {
+        "label": "椒图云锁资产明细",
+        "index": "1.3.1",
+        "enabled": False,  # 实际启用状态按设备列表动态派生（meta/summary 内覆盖）
+        "sort_order": 5,
+        "description": "按主机同步安装包 / 端口 / 进程 / 数据库 / Web 服务 / Web 框架 / 账号等资产明细",
     },
     "tianqing_endpoint": {
         "label": "天擎终端资产发现",
         "index": "1.4",
-        "enabled": False,
-        "sort_order": 5,
-        "description": "天擎终端资产发现结果，后续接入",
+        "enabled": False,  # 实际启用状态按设备列表动态派生（meta/summary 内覆盖）
+        "sort_order": 6,
+        "description": "登录设备管理中配置的奇安信天擎平台（ODP），API 拉取终端基础信息、在线状态与版本",
+    },
+    "tianqing_software": {
+        "label": "天擎组件资产发现",
+        "index": "1.4.1",
+        "enabled": False,  # 实际启用状态按设备列表动态派生（meta/summary 内覆盖）
+        "sort_order": 7,
+        "description": "按天擎终端逐台拉取已安装软件清单（名称 / 版本 / 厂商 / 安装时间），支撑 CVE 版本匹配",
     },
 }
 
 MAX_ROWS = 250000
 MAX_FILE_SIZE = 200 * 1024 * 1024
 UPSERT_CHUNK = 500
+# 上传文件落盘目录：backend / worker 共享 uploads 卷
+GOVCLOUD_IMPORT_DIR = os.path.join("uploads", "govcloud_imports")
 # 导出流式分块行数：每块一次查询，避免一次性加载全表
 EXPORT_CHUNK = 2000
 # 导出尾部追加的业务列（与列表页展示口径一致，便于追溯入库/同步时间）
 EXPORT_TAIL_COLUMNS = ("source_id", "created_at", "updated_at")
 # 青藤导出尾部业务列（额外带来源青藤平台名，多平台数据可追溯）
 QT_EXPORT_TAIL_COLUMNS = ("source_id", "qingteng_device_name", "created_at", "updated_at")
+# 天擎导出尾部业务列
+TQ_EXPORT_TAIL_COLUMNS = ("source_id", "tianqing_device_name", "created_at", "updated_at")
+# 椒图导出尾部业务列
+JT_EXPORT_TAIL_COLUMNS = ("source_id", "jiaotu_device_name", "created_at", "updated_at")
 
 
 def _keyword_clauses(model, meta: dict, kw: str) -> list:
@@ -231,7 +350,11 @@ def _keyword_clauses(model, meta: dict, kw: str) -> list:
             continue
         col = getattr(model, excel_attr(field), None)
         if col is not None:
-            clauses.append(col.ilike(like))
+            # 非字符串列（如端口）先转文本再模糊匹配，列表与导出口径一致
+            if isinstance(col.type, String):
+                clauses.append(col.ilike(like))
+            else:
+                clauses.append(cast(col, String).ilike(like))
     extra = getattr(model, "extra_excel", None)
     if extra is not None:
         for key in (*EXTRA_IP_KEYS, *EXTRA_NAME_KEYS):
@@ -275,12 +398,12 @@ def _resolve_type(resource_type: str) -> tuple[str, dict, int | None]:
     if not meta:
         raise HTTPException(status_code=400, detail="不支持的资源类型")
     if ":" in (resource_type or ""):
-        if base not in QINGTENG_DEVICE_TYPES:
+        if base not in DEVICE_DIMENSION_TYPES:
             raise HTTPException(status_code=400, detail="该资源类型不支持设备维度参数")
         if not dev or not dev.isdigit():
             raise HTTPException(
                 status_code=400,
-                detail=f"青藤资源类型格式应为 {base}:<设备ID>",
+                detail=f"该资源类型格式应为 {base}:<设备ID>",
             )
         return base, meta, int(dev)
     return base, meta, None
@@ -298,9 +421,13 @@ def _model(resource_type: str):
 
 
 def _device_filter(model, base: str, device_id: int | None):
-    """青藤模型按设备维度过滤（None 表示全部设备）。其它类型返回 None。"""
+    """设备维度过滤（青藤 / 天擎）；None 表示全部设备，其它类型返回 None。"""
     if base in QINGTENG_DEVICE_TYPES and device_id is not None:
         return model.qingteng_device_id == device_id
+    if base in ("tianqing_endpoint", "tianqing_software") and device_id is not None:
+        return model.tianqing_device_id == device_id
+    if base in JIAOTU_DEVICE_TYPES and device_id is not None:
+        return model.jiaotu_device_id == device_id
     return None
 
 
@@ -353,6 +480,67 @@ def _qt_asset_columns(module: str = "") -> list[dict]:
     ]
 
 
+# 椒图资产明细：按模块的列表列定义（模块 tab 切换时复用）
+_JIAOTU_ASSET_MODULE_COLUMNS: dict[str, list[tuple[str, str]]] = {
+    "install_package": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "安装包"), ("version", "版本"), ("releaseNo", "发布号"),
+        ("installTime", "安装时间"), ("publisher", "厂商"), ("path", "安装路径"),
+        ("packageSizeStr", "大小"),
+    ],
+    "port": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "进程名"), ("port", "端口"), ("protocol", "协议"), ("status", "状态"),
+    ],
+    "process": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "进程名"), ("version", "版本"), ("start_user", "运行用户"), ("pid", "PID"),
+    ],
+    "database": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "数据库"), ("version", "版本"), ("port", "端口"),
+        ("path", "绑定 IP"), ("start_user", "运行用户"),
+    ],
+    "web_server": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "Web 服务"), ("version", "版本"), ("port", "端口"),
+        ("path", "进程路径"), ("start_user", "运行用户"), ("status", "服务类型"),
+    ],
+    "web_frame": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "Web 框架"), ("version", "版本"), ("path", "框架路径"),
+    ],
+    "account": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "账号名"), ("status", "角色"), ("lastLoginTime", "最后登录"),
+    ],
+    "network_connection": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "进程名"), ("protocol", "协议"), ("path", "连接"), ("status", "连接状态"),
+    ],
+    "start_service": [
+        ("machine_name", "服务器名"), ("intranet_ip", "内网 IP"), ("os_type", "系统类型"),
+        ("name", "服务名"), ("status", "启动状态"), ("path", "脚本路径"),
+        ("publisher", "发布者"),
+    ],
+}
+
+
+def _jiaotu_asset_columns(module: str = "") -> list[dict]:
+    """椒图资产明细列表页展示列；指定模块时按模块字段展示。"""
+    columns = _JIAOTU_ASSET_MODULE_COLUMNS.get(module)
+    if columns:
+        return [{"key": k, "label": label} for k, label in columns]
+    return [
+        {"key": k, "label": JIAOTU_ASSET_FIELD_LABELS.get(k, k)}
+        for k in JIAOTU_ASSET_LIST_FIELDS
+    ]
+
+
+def _jiaotu_module_tabs() -> list[dict]:
+    return [{"value": m, "label": JIAOTU_MODULE_LABELS[m]} for m in JIAOTU_MODULES]
+
+
 def _columns(resource_type: str, module: str = "") -> list[dict]:
     base, _, _ = _resolve_type(resource_type)
     if base == "qingteng_host":
@@ -361,6 +549,23 @@ def _columns(resource_type: str, module: str = "") -> list[dict]:
         return _qt_component_columns()
     if base == "qingteng_asset":
         return _qt_asset_columns(module)
+    if base == "jiaotu_host":
+        return [
+            {"key": k, "label": JIAOTU_HOST_FIELD_LABELS.get(k, k)}
+            for k in JIAOTU_HOST_LIST_FIELDS
+        ]
+    if base == "jiaotu_asset":
+        return _jiaotu_asset_columns(module)
+    if base == "tianqing_endpoint":
+        return [
+            {"key": k, "label": TIANQING_FIELD_LABELS.get(k, k)}
+            for k in TIANQING_LIST_FIELDS
+        ]
+    if base == "tianqing_software":
+        return [
+            {"key": k, "label": TIANQING_SOFTWARE_FIELD_LABELS.get(k, k)}
+            for k in TIANQING_SOFTWARE_LIST_FIELDS
+        ]
     cols = []
     for key in RESOURCE_EXCEL_FIELDS[base]:
         cols.append({"key": key, "label": FIELD_LABELS.get(key, key)})
@@ -504,6 +709,146 @@ def _row_to_values(resource_type: str, row: dict, batch_id: int, now) -> dict:
     return values
 
 
+def _prepare_import_rows(
+    rows: list[dict],
+) -> tuple[list[dict], set[str], int, int]:
+    """按 source_id 去重并统计跳过/重复行。"""
+    skipped = 0
+    duplicate = 0
+    seen: dict[str, dict] = {}
+    for row in rows:
+        sid = _source_id(row)
+        if not sid:
+            skipped += 1
+            continue
+        if sid in seen:
+            duplicate += 1
+        seen[sid] = row
+    return list(seen.values()), set(seen.keys()), skipped, duplicate
+
+
+def _run_govcloud_import(
+    db: Session,
+    *,
+    batch: GovCloudImportBatch,
+    rtype: str,
+    unique_rows: list[dict],
+    unique_ids: set[str],
+    excel_rows: int,
+    skipped: int,
+    duplicate: int,
+    import_mode: str,
+    start_offset: int = 0,
+    started: float | None = None,
+) -> dict:
+    """分块 upsert；每块提交并回写 ``processed_rows``，支持失败后从检查点续跑。"""
+    model = _model(rtype)
+    total = len(unique_rows)
+    offset = max(0, min(int(start_offset or 0), total))
+    stats = dict(batch.stats or {})
+    seeded_inserted = int(stats.get("inserted", 0) or 0)
+    seeded_updated = int(stats.get("updated", 0) or 0)
+    now = beijing_now()
+    values = [
+        _row_to_values(rtype, row, batch.id, now)
+        for row in unique_rows
+    ]
+    excel_attrs = [excel_attr(f) for f in RESOURCE_EXCEL_FIELDS[rtype]]
+    update_cols = [*excel_attrs, "extra_excel", "batch_id", "updated_at"]
+
+    batch.status = "running"
+
+    def _checkpoint(processed: int, total_rows: int, ins: int, upd: int) -> None:
+        # 与数据写入同一次 commit 落库，重试时从 processed_rows 续跑
+        stats.update({
+            "processed_rows": processed,
+            "total_rows": total_rows,
+            "inserted": ins,
+            "updated": upd,
+        })
+        batch.stats = dict(stats)
+        batch.phase = f"入库 {processed}/{total_rows}"
+        batch.percent = min(96, 5 + int(90 * processed / max(1, total_rows)))
+
+    inserted, updated = chunked_bulk_upsert(
+        db,
+        model,
+        values,
+        update_cols=update_cols,
+        chunk_size=UPSERT_CHUNK,
+        start_offset=offset,
+        initial_inserted=seeded_inserted,
+        initial_updated=seeded_updated,
+        on_chunk=_checkpoint,
+    )
+
+    deleted = 0
+    if import_mode == "full":
+        deleted = (
+            db.query(model)
+            .filter(model.batch_id != batch.id)
+            .delete(synchronize_session=False)
+        )
+
+    live = int(db.query(func.count(model.id)).scalar() or 0)
+    consistent = (
+        live == len(unique_ids) and skipped == 0
+        if import_mode == "full"
+        else skipped == 0
+    )
+    notes = []
+    notes.append(
+        "全量导入：已删除文件中不存在的旧记录"
+        if import_mode == "full"
+        else "增量导入：仅新增/更新，未删除库内既有记录"
+    )
+    if duplicate:
+        notes.append(f"文件内重复 source_id {duplicate} 条，已按最后一条保留")
+    if skipped:
+        notes.append(f"缺少 _id/instance_id 跳过 {skipped} 条")
+    if not consistent:
+        notes.append(f"同步后库内 {live} 与唯一 ID {len(unique_ids)} 不一致")
+
+    batch.unique_source_ids = len(unique_ids)
+    batch.excel_rows = excel_rows
+    batch.inserted = inserted
+    batch.updated = updated
+    batch.deleted = deleted
+    batch.skipped = skipped
+    batch.live_count = live
+    batch.consistent = int(consistent)
+    batch.note = "；".join(notes)
+    batch.phase = "完成"
+    batch.percent = 100
+    batch.status = "success" if consistent else "partial"
+    if started is not None:
+        batch.duration_ms = int((time.perf_counter() - started) * 1000)
+    stats.update({
+        "processed_rows": total,
+        "total_rows": total,
+        "inserted": inserted,
+        "updated": updated,
+        "deleted": deleted,
+    })
+    batch.stats = dict(stats)
+    db.commit()
+    return {
+        "resource_type": rtype,
+        "import_mode": import_mode,
+        "excel_rows": excel_rows,
+        "unique_source_ids": len(unique_ids),
+        "inserted": inserted,
+        "updated": updated,
+        "deleted": deleted,
+        "skipped": skipped,
+        "live_count": live,
+        "consistent": consistent,
+        "duration_ms": batch.duration_ms,
+        "note": batch.note,
+        "batch": batch.to_dict(),
+    }
+
+
 def infer_resource_type(filename: str, explicit: str) -> str:
     if explicit:
         _require_type(explicit)
@@ -519,14 +864,6 @@ def infer_resource_type(filename: str, explicit: str) -> str:
     )
 
 
-def _excel_columns(resource_type: str) -> list[dict]:
-    cols = []
-    base, _, _ = _resolve_type(resource_type)
-    for key in RESOURCE_EXCEL_FIELDS[base]:
-        cols.append({"key": key, "label": FIELD_LABELS.get(key, key)})
-    return cols
-
-
 def _type_payload(code: str, meta: dict, device: Device | None = None) -> dict:
     """资源类型 payload；青藤按设备生成（code 带设备维度，卡片名 = 设备名）。"""
     real_code = f"{code}:{device.id}" if device else code
@@ -537,6 +874,7 @@ def _type_payload(code: str, meta: dict, device: Device | None = None) -> dict:
         "source_group": meta.get("source_group", "itsm_ops"),
         "excel_columns": _columns(real_code),
         "device_id": device.id if device else None,
+        "api_sync": bool(meta.get("api_sync")),
     }
 
 
@@ -614,6 +952,94 @@ def _qingteng_group_tables(db: Session, gcode: str, devices: list[Device]) -> li
     return tables
 
 
+def _group_payload(code: str, meta: dict, tables: list[dict], enabled: bool) -> dict:
+    """资产发现来源分组 payload（meta/summary 共用，避免字段口径漂移）。"""
+    return {
+        "code": code,
+        "label": meta["label"],
+        "index": meta.get("index", ""),
+        "enabled": enabled,
+        "sort_order": meta.get("sort_order", 0),
+        "description": meta.get("description", ""),
+        "tables": tables,
+    }
+
+
+def _new_pending_sync_batch(
+    *,
+    resource_type: str,
+    filename: str,
+    import_mode: str,
+    user_id: int,
+    now,
+) -> GovCloudImportBatch:
+    """构造异步同步的 pending 批次（各 API 来源共用，字段口径一致）。"""
+    return GovCloudImportBatch(
+        resource_type=resource_type,
+        filename=filename[:300],
+        file_size=0,
+        excel_rows=0,
+        unique_source_ids=0,
+        inserted=0,
+        updated=0,
+        deleted=0,
+        skipped=0,
+        live_count=0,
+        consistent=0,
+        import_mode=import_mode,
+        status="pending",
+        phase="等待执行",
+        percent=0,
+        stats={},
+        note="",
+        created_by=user_id,
+        created_at=now,
+    )
+
+
+def _api_device_group_tables(
+    db: Session,
+    devices: list[Device],
+    base: str,
+    device_attr: str,
+    module_tabs: list[dict] | None = None,
+) -> list[dict]:
+    """API 同步来源按设备生成数据表卡片（天擎 / 椒图共用）。"""
+    model = RESOURCE_MODELS[base]
+    device_column = getattr(model, device_attr)
+    columns = _columns(base)
+    tables = []
+    for dev in devices:
+        code = f"{base}:{dev.id}"
+        live = int(
+            db.query(func.count(model.id))
+            .filter(device_column == dev.id)
+            .scalar() or 0
+        )
+        last_batch = (
+            db.query(GovCloudImportBatch)
+            .filter(GovCloudImportBatch.resource_type == code)
+            .order_by(GovCloudImportBatch.id.desc())
+            .first()
+        )
+        table = {
+            "code": code,
+            "label": dev.name,
+            "excel_name": dev.name,
+            "source_group": base,
+            "excel_columns": columns,
+            "total": live,
+            "consistent": _batch_consistent(live, last_batch),
+            "last_batch": last_batch.to_dict() if last_batch else None,
+            "device_id": dev.id,
+            "api_sync": True,
+        }
+        if module_tabs:
+            table["modules"] = module_tabs
+        tables.append(table)
+    return tables
+
+
 @router.get("/meta")
 def govcloud_meta(
     db: Session = Depends(get_db),
@@ -623,14 +1049,32 @@ def govcloud_meta(
     qingteng_host_tables = _qingteng_table_payloads(db, "qingteng_host", qingteng_devices)
     qingteng_component_tables = _qingteng_table_payloads(db, "qingteng_component", qingteng_devices)
     qingteng_asset_tables = _qingteng_table_payloads(db, "qingteng_asset", qingteng_devices)
+    tianqing_devices = get_tianqing_devices(db)
+    tianqing_tables = _api_device_group_tables(
+        db, tianqing_devices, "tianqing_endpoint", "tianqing_device_id",
+    )
+    tianqing_software_tables = _api_device_group_tables(
+        db, tianqing_devices, "tianqing_software", "tianqing_device_id",
+    )
+    jiaotu_devices = get_jiaotu_devices(db)
+    jiaotu_host_tables = _api_device_group_tables(
+        db, jiaotu_devices, "jiaotu_host", "jiaotu_device_id",
+    )
+    jiaotu_asset_tables = _api_device_group_tables(
+        db, jiaotu_devices, "jiaotu_asset", "jiaotu_device_id", _jiaotu_module_tabs(),
+    )
     types = [
         _type_payload(code, meta)
         for code, meta in RESOURCE_TYPES.items()
-        if code not in QINGTENG_DEVICE_TYPES
+        if code not in DEVICE_DIMENSION_TYPES
     ]
     types.extend(qingteng_host_tables)
     types.extend(qingteng_component_tables)
     types.extend(qingteng_asset_tables)
+    types.extend(tianqing_tables)
+    types.extend(tianqing_software_tables)
+    types.extend(jiaotu_host_tables)
+    types.extend(jiaotu_asset_tables)
     groups = []
     for gcode, gmeta in SOURCE_GROUPS.items():
         if gcode == "qingteng_host":
@@ -639,18 +1083,18 @@ def govcloud_meta(
             tables, enabled = qingteng_component_tables, bool(qingteng_component_tables)
         elif gcode == "qingteng_asset":
             tables, enabled = qingteng_asset_tables, bool(qingteng_asset_tables)
+        elif gcode == "jiaotu_host":
+            tables, enabled = jiaotu_host_tables, bool(jiaotu_host_tables)
+        elif gcode == "jiaotu_asset":
+            tables, enabled = jiaotu_asset_tables, bool(jiaotu_asset_tables)
+        elif gcode == "tianqing_endpoint":
+            tables, enabled = tianqing_tables, bool(tianqing_tables)
+        elif gcode == "tianqing_software":
+            tables, enabled = tianqing_software_tables, bool(tianqing_software_tables)
         else:
-            tables = [t for t in types if t["source_group"] == gcode]
+            tables = [t for t in types if t.get("source_group") == gcode]
             enabled = bool(gmeta.get("enabled", True))
-        groups.append({
-            "code": gcode,
-            "label": gmeta["label"],
-            "index": gmeta.get("index", ""),
-            "enabled": enabled,
-            "sort_order": gmeta.get("sort_order", 0),
-            "description": gmeta.get("description", ""),
-            "tables": tables,
-        })
+        groups.append(_group_payload(gcode, gmeta, tables, enabled))
     groups.sort(key=lambda g: g["sort_order"])
     return {
         "types": types,
@@ -660,6 +1104,10 @@ def govcloud_meta(
             **QINGTENG_FIELD_LABELS,
             **QINGTENG_COMPONENT_FIELD_LABELS,
             **QINGTENG_ASSET_FIELD_LABELS,
+            **TIANQING_FIELD_LABELS,
+            **TIANQING_SOFTWARE_FIELD_LABELS,
+            **JIAOTU_HOST_FIELD_LABELS,
+            **JIAOTU_ASSET_FIELD_LABELS,
         },
     }
 
@@ -671,23 +1119,41 @@ def govcloud_summary(
 ) -> dict:
     groups = []
     qingteng_devices = get_qingteng_devices(db)
+    tianqing_devices = get_tianqing_devices(db)
+    jiaotu_devices = get_jiaotu_devices(db)
     for gcode, gmeta in SOURCE_GROUPS.items():
         tables = []
         if gcode in QINGTENG_DEVICE_TYPES:
             # 每台青藤设备一张数据表卡片（主机 / 组件）：总数/一致性按设备维度统计
             tables = _qingteng_group_tables(db, gcode, qingteng_devices)
-            groups.append({
-                "code": gcode,
-                "label": gmeta["label"],
-                "index": gmeta.get("index", ""),
-                "enabled": bool(qingteng_devices),
-                "sort_order": gmeta.get("sort_order", 0),
-                "description": gmeta.get("description", ""),
-                "tables": tables,
-            })
+            groups.append(_group_payload(gcode, gmeta, tables, bool(qingteng_devices)))
+            continue
+        if gcode == "jiaotu_host":
+            tables = _api_device_group_tables(
+                db, jiaotu_devices, "jiaotu_host", "jiaotu_device_id",
+            )
+            groups.append(_group_payload(gcode, gmeta, tables, bool(jiaotu_devices)))
+            continue
+        if gcode == "jiaotu_asset":
+            tables = _api_device_group_tables(
+                db, jiaotu_devices, "jiaotu_asset", "jiaotu_device_id", _jiaotu_module_tabs(),
+            )
+            groups.append(_group_payload(gcode, gmeta, tables, bool(jiaotu_devices)))
+            continue
+        if gcode == "tianqing_endpoint":
+            tables = _api_device_group_tables(
+                db, tianqing_devices, "tianqing_endpoint", "tianqing_device_id",
+            )
+            groups.append(_group_payload(gcode, gmeta, tables, bool(tianqing_devices)))
+            continue
+        if gcode == "tianqing_software":
+            tables = _api_device_group_tables(
+                db, tianqing_devices, "tianqing_software", "tianqing_device_id",
+            )
+            groups.append(_group_payload(gcode, gmeta, tables, bool(tianqing_devices)))
             continue
         for code, meta in RESOURCE_TYPES.items():
-            if meta.get("source_group") != gcode or code in QINGTENG_DEVICE_TYPES:
+            if meta.get("source_group") != gcode or code in DEVICE_DIMENSION_TYPES:
                 continue
             model = RESOURCE_MODELS[code]
             live = int(db.query(func.count(model.id)).scalar() or 0)
@@ -707,15 +1173,9 @@ def govcloud_summary(
                 "consistent": consistent,
                 "last_batch": last_batch.to_dict() if last_batch else None,
             })
-        groups.append({
-            "code": gcode,
-            "label": gmeta["label"],
-            "index": gmeta.get("index", ""),
-            "enabled": bool(gmeta.get("enabled", True)),
-            "sort_order": gmeta.get("sort_order", 0),
-            "description": gmeta.get("description", ""),
-            "tables": tables,
-        })
+        groups.append(_group_payload(
+            gcode, gmeta, tables, bool(gmeta.get("enabled", True)),
+        ))
     groups.sort(key=lambda g: g["sort_order"])
     return {"groups": groups}
 
@@ -736,7 +1196,7 @@ def list_govcloud_assets(
     dev_filter = _device_filter(model, base, device_id)
     if dev_filter is not None:
         query = query.filter(dev_filter)
-    if module and base == "qingteng_asset":
+    if module and base in ("qingteng_asset", "jiaotu_asset"):
         query = query.filter(model.module == module)
     kw = keyword.strip()
     if kw:
@@ -781,7 +1241,7 @@ def export_govcloud_assets(
     kw_clauses = _keyword_clauses(model, meta, kw) if kw else []
     dev_filter = _device_filter(model, base, device_id)
     module_filter = (
-        model.module == module if module and base == "qingteng_asset" else None
+        model.module == module if module and base in ("qingteng_asset", "jiaotu_asset") else None
     )
 
     if base == "qingteng_host":
@@ -804,6 +1264,28 @@ def export_govcloud_assets(
         labels = QINGTENG_ASSET_FIELD_LABELS
         extra_col = "payload"
         tail = QT_EXPORT_TAIL_COLUMNS
+    elif base == "tianqing_endpoint":
+        fields = list(TIANQING_ENDPOINT_FIELDS)
+        labels = TIANQING_FIELD_LABELS
+        extra_col = "extra"
+        tail = TQ_EXPORT_TAIL_COLUMNS
+    elif base == "tianqing_software":
+        fields = list(TIANQING_SOFTWARE_FIELDS)
+        labels = TIANQING_SOFTWARE_FIELD_LABELS
+        extra_col = "extra"
+        tail = TQ_EXPORT_TAIL_COLUMNS
+    elif base == "jiaotu_host":
+        fields = list(JIAOTU_HOST_FIELDS)
+        labels = JIAOTU_HOST_FIELD_LABELS
+        extra_col = "extra"
+        tail = JT_EXPORT_TAIL_COLUMNS
+    elif base == "jiaotu_asset":
+        fields = ["module_label"] + [
+            f for f in JIAOTU_ASSET_FIELDS if f != "module"
+        ]
+        labels = JIAOTU_ASSET_FIELD_LABELS
+        extra_col = "payload"
+        tail = JT_EXPORT_TAIL_COLUMNS
     else:
         fields = RESOURCE_EXCEL_FIELDS[base]
         labels = FIELD_LABELS
@@ -1005,10 +1487,26 @@ def import_govcloud_excel(
         raise HTTPException(status_code=413, detail="文件超过 200MB")
 
     rtype = infer_resource_type(filename, resource_type)
-    if rtype.split(":", 1)[0] in QINGTENG_DEVICE_TYPES:
+    rtype_base = rtype.split(":", 1)[0]
+    if rtype_base in QINGTENG_DEVICE_TYPES:
         raise HTTPException(
             status_code=400,
             detail="青藤主机/组件来自 API 同步（设备管理配置青藤设备后一键拉取），不支持 Excel 导入",
+        )
+    if rtype_base == "tianqing_endpoint":
+        raise HTTPException(
+            status_code=400,
+            detail="天擎终端为 API 同步来源（设备管理配置天擎设备后一键拉取），不支持 Excel 导入",
+        )
+    if rtype_base == "tianqing_software":
+        raise HTTPException(
+            status_code=400,
+            detail="天擎组件为 API 同步来源（按终端拉取已安装软件），不支持 Excel 导入",
+        )
+    if rtype_base in JIAOTU_DEVICE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="椒图云锁主机/资产明细为 API 同步来源（设备管理配置椒图设备后一键拉取），不支持 Excel 导入",
         )
     model = _model(rtype)
     started = time.perf_counter()
@@ -1072,15 +1570,15 @@ def import_govcloud_excel(
     excel_attrs = [excel_attr(f) for f in RESOURCE_EXCEL_FIELDS[rtype]]
     update_cols = [*excel_attrs, "extra_excel", "batch_id", "updated_at"]
 
-    for i in range(0, len(values), UPSERT_CHUNK):
-        chunk = values[i:i + UPSERT_CHUNK]
-        stmt = insert(model).values(chunk)
-        excluded = stmt.excluded
-        stmt = stmt.on_conflict_do_update(
-            index_elements=["source_id"],
-            set_={col: getattr(excluded, col) for col in update_cols},
-        )
-        db.execute(stmt)
+    # 同步导入保持单事务提交，避免中途失败只写入部分数据
+    chunked_bulk_upsert(
+        db,
+        model,
+        values,
+        update_cols=update_cols,
+        chunk_size=UPSERT_CHUNK,
+        commit_per_chunk=False,
+    )
 
     if import_mode == "full":
         db.query(model).filter(model.batch_id != batch.id).delete(synchronize_session=False)
@@ -1121,6 +1619,13 @@ def import_govcloud_excel(
         "政务云导入: mode=%s type=%s excel=%d unique=%d live=%d inserted=%d updated=%d deleted=%d consistent=%s",
         import_mode, rtype, len(rows), len(unique_ids), live, inserted, updated, deleted, consistent,
     )
+    from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+    dispatch_reconcile_after_sync(
+        source_types=[rtype_base],
+        full_snapshot=import_mode == "full",
+        trigger="after_import",
+    )
     return {
         "resource_type": rtype,
         "import_mode": import_mode,
@@ -1138,10 +1643,175 @@ def import_govcloud_excel(
     }
 
 
+@router.post("/import-async")
+def import_govcloud_excel_async(
+    file: UploadFile = File(..., description="爬虫产出的 xlsx / csv"),
+    resource_type: str = Query("", description="cloud_host / bare_metal / e_government_network / elastic_ip"),
+    mode: str = Query("full", description="导入模式：full 全量对齐 / incremental 增量 upsert 不删除"),
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "import")),
+) -> dict:
+    """静默异步导入：上传落盘并创建批次后立即返回，解析/入库由 Worker 执行。"""
+    filename = file.filename or "upload"
+    lower = filename.lower()
+    if not (lower.endswith(".csv") or lower.endswith(".xlsx")):
+        raise HTTPException(status_code=400, detail="仅支持 .xlsx / .csv（爬虫输出格式）")
+    import_mode = mode if mode in ("full", "incremental") else "full"
+    rtype = infer_resource_type(filename, resource_type)
+    rtype_base = rtype.split(":", 1)[0]
+    if rtype_base in QINGTENG_DEVICE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="青藤主机/组件来自 API 同步（设备管理配置青藤设备后一键拉取），不支持 Excel 导入",
+        )
+    if rtype_base == "tianqing_endpoint":
+        raise HTTPException(
+            status_code=400,
+            detail="天擎终端为 API 同步来源（设备管理配置天擎设备后一键拉取），不支持 Excel 导入",
+        )
+    if rtype_base == "tianqing_software":
+        raise HTTPException(
+            status_code=400,
+            detail="天擎组件为 API 同步来源（按终端拉取已安装软件），不支持 Excel 导入",
+        )
+    if rtype_base in JIAOTU_DEVICE_TYPES:
+        raise HTTPException(
+            status_code=400,
+            detail="椒图云锁主机/资产明细为 API 同步来源（设备管理配置椒图设备后一键拉取），不支持 Excel 导入",
+        )
+
+    try:
+        saved = save_upload_to_disk(
+            file.file,
+            filename,
+            GOVCLOUD_IMPORT_DIR,
+            max_bytes=MAX_FILE_SIZE,
+            allowed_suffixes=(".csv", ".xlsx"),
+        )
+    except UploadValidationError as exc:
+        raise HTTPException(status_code=exc.status_code, detail=str(exc)) from exc
+    except OSError as exc:
+        raise HTTPException(status_code=400, detail=f"文件保存失败: {exc}") from exc
+
+    file_path = saved.path
+    total = saved.size
+    file_sha256 = saved.sha256
+    active = (
+        db.query(GovCloudImportBatch)
+        .filter(
+            GovCloudImportBatch.resource_type == rtype,
+            GovCloudImportBatch.status.in_(("pending", "running", "retrying")),
+        )
+        .order_by(GovCloudImportBatch.id.desc())
+        .all()
+    )
+    for batch in active:
+        stats = dict(batch.stats or {})
+        if (
+            stats.get("file_sha256") == file_sha256
+            and (batch.import_mode or "full") == import_mode
+        ):
+            try:
+                os.remove(file_path)
+            except OSError:
+                pass
+            return {
+                "batch_id": batch.id,
+                "status": batch.status,
+                "async": True,
+                "deduplicated": True,
+                "resource_type": rtype,
+                "import_mode": import_mode,
+            }
+
+    batch = GovCloudImportBatch(
+        resource_type=rtype,
+        filename=filename[:300],
+        file_size=total,
+        excel_rows=0,
+        unique_source_ids=0,
+        inserted=0,
+        updated=0,
+        deleted=0,
+        skipped=0,
+        live_count=0,
+        consistent=0,
+        import_mode=import_mode,
+        status="pending",
+        phase="排队中",
+        percent=0,
+        stats={
+            "file_sha256": file_sha256,
+            "file_path": file_path,
+            "processed_rows": 0,
+            "total_rows": 0,
+        },
+        created_by=user.id,
+        created_at=beijing_now(),
+    )
+    db.add(batch)
+    db.commit()
+    db.refresh(batch)
+
+    try:
+        from app.tasks.govcloud_import_tasks import import_govcloud_excel_task
+
+        task = import_govcloud_excel_task.delay(
+            batch.id, rtype, import_mode, file_path, filename, total, user.id,
+        )
+    except Exception as exc:  # noqa: BLE001
+        batch.status = "failed"
+        batch.phase = "失败"
+        batch.note = f"异步任务派发失败（Redis/Celery 未就绪）: {exc}"[:2000]
+        db.commit()
+        try:
+            os.remove(file_path)
+        except OSError:
+            pass
+        raise HTTPException(
+            status_code=503,
+            detail="异步导入任务派发失败，请检查 Celery/Redis",
+        ) from exc
+
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="import",
+            resource_type="asset_discovery",
+            resource_id=str(batch.id),
+            detail=f"{rtype} {import_mode} async upload={total}",
+            ip_address=get_client_ip(request) if request else None,
+            result="pending",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("异步导入审计写入失败（忽略）: %s", exc)
+
+    logger.info(
+        "Excel 异步导入已派发: batch=%s type=%s mode=%s size=%d task=%s",
+        batch.id, rtype, import_mode, total, task.id,
+    )
+    return {
+        "batch_id": batch.id,
+        "task_id": task.id,
+        "status": "pending",
+        "async": True,
+        "deduplicated": False,
+        "resource_type": rtype,
+        "import_mode": import_mode,
+    }
+
+
 class QingtengSyncRequest(BaseModel):
     """青藤主机同步请求：不传 device_ids 同步全部已启用的青藤设备。"""
     device_ids: list[int] = Field(default_factory=list, description="青藤设备 ID 列表（空 = 全部）")
     mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    async_run: bool = Field(
+        False,
+        description="true=后台 Celery 执行并立即返回 task_id；false=保持同步调用",
+    )
 
 
 @router.post("/qingteng/sync")
@@ -1175,6 +1845,40 @@ def sync_qingteng_hosts(
         )
 
     import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    if payload.async_run:
+        lock_key = build_idempotency_key(
+            "govcloud", "sync", "qingteng", import_mode,
+            ",".join(str(d.id) for d in devices),
+        )
+        with idempotency_lock(lock_key) as acquired:
+            if not acquired:
+                return {
+                    "async": True,
+                    "deduplicated": True,
+                    "mode": import_mode,
+                    "device_count": len(devices),
+                    "message": "相同的青藤同步任务正在后台执行",
+                }
+            try:
+                from app.tasks.govcloud_sync_tasks import sync_qingteng_hosts_task
+
+                task = sync_qingteng_hosts_task.delay(
+                    [d.id for d in devices], user.id, import_mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # 派发失败时上下文管理器自动释放锁，允许用户重试
+                raise HTTPException(
+                    status_code=503,
+                    detail="青藤同步任务派发失败，请检查 Celery/Redis",
+                ) from exc
+        return {
+            "async": True,
+            "task_id": task.id,
+            "mode": import_mode,
+            "device_count": len(devices),
+            "message": "青藤主机同步已提交后台执行",
+        }
+
     results = []
     for dev in devices:
         try:
@@ -1207,6 +1911,17 @@ def sync_qingteng_hosts(
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    if ok_count > 0:
+        from app.core.unified_asset.constants import SOURCE_TYPE_QINGTENG_HOST
+        from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+        ok_device_ids = [r["device_id"] for r in results if r.get("success") and r.get("device_id")]
+        dispatch_reconcile_after_sync(
+            source_types=[SOURCE_TYPE_QINGTENG_HOST],
+            device_ids=ok_device_ids or None,
+            full_snapshot=import_mode == "full" and ok_count == len(devices),
+        )
 
     return {
         "success": ok_count == len(results),
@@ -1298,26 +2013,12 @@ def sync_qingteng_components_endpoint(
     now = beijing_now()
     batches: list[tuple[Device, GovCloudImportBatch]] = []
     for dev in devices:
-        batch = GovCloudImportBatch(
+        batch = _new_pending_sync_batch(
             resource_type=f"qingteng_component:{dev.id}",
-            filename=f"API同步组件:{dev.name}"[:300],
-            file_size=0,
-            excel_rows=0,
-            unique_source_ids=0,
-            inserted=0,
-            updated=0,
-            deleted=0,
-            skipped=0,
-            live_count=0,
-            consistent=0,
+            filename=f"API同步组件:{dev.name}",
             import_mode=import_mode,
-            status="pending",
-            phase="等待执行",
-            percent=0,
-            stats={},
-            note="",
-            created_by=user.id,
-            created_at=now,
+            user_id=user.id,
+            now=now,
         )
         db.add(batch)
         db.flush()
@@ -1478,26 +2179,12 @@ def sync_qingteng_modules_endpoint(
     now = beijing_now()
     batches: list[tuple[Device, GovCloudImportBatch]] = []
     for dev in devices:
-        batch = GovCloudImportBatch(
+        batch = _new_pending_sync_batch(
             resource_type=f"qingteng_asset:{dev.id}",
-            filename=f"API同步资产:{dev.name}"[:300],
-            file_size=0,
-            excel_rows=0,
-            unique_source_ids=0,
-            inserted=0,
-            updated=0,
-            deleted=0,
-            skipped=0,
-            live_count=0,
-            consistent=0,
+            filename=f"API同步资产:{dev.name}",
             import_mode=import_mode,
-            status="pending",
-            phase="等待执行",
-            percent=0,
-            stats={},
-            note="",
-            created_by=user.id,
-            created_at=now,
+            user_id=user.id,
+            now=now,
         )
         db.add(batch)
         db.flush()
@@ -1769,3 +2456,498 @@ def qingteng_component_hosts(
             host["biz_group"] = host.get("biz_group") or rec.biz_group or ""
 
     return result
+
+
+# ============================================================================
+# 奇安信天擎终端同步
+# ============================================================================
+
+class TianqingSyncRequest(BaseModel):
+    """天擎终端同步请求：不传 device_ids 同步全部已启用的天擎设备。"""
+
+    device_ids: list[int] = Field(default_factory=list, description="天擎设备 ID 列表（空 = 全部）")
+    mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    async_run: bool = Field(
+        False,
+        description="true=后台 Celery 执行并立即返回 task_id；false=保持同步调用",
+    )
+
+
+@router.post("/tianqing/sync")
+def sync_tianqing_endpoints(
+    payload: TianqingSyncRequest,
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "edit")),
+) -> dict:
+    """手动触发天擎终端同步：逐台登录 ODP，分页拉取全网终端入库。
+
+    - 凭据复用设备管理（auth_type=tianqing 的 api_url/AppKey/AppSecret）；
+    - oid/asset_id 通过 ODP ``/license_component/v1/get/asset`` 自动获取；
+    - 单台失败不阻断其它设备，逐台返回结果。
+    """
+    devices = get_tianqing_devices(db)
+    if payload.device_ids:
+        wanted = set(payload.device_ids)
+        devices = [d for d in devices if d.id in wanted]
+        missing = wanted - {d.id for d in devices}
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail=f"天擎设备不存在或未启用: {sorted(missing)}，请到「设备管理」检查",
+            )
+    if not devices:
+        raise HTTPException(
+            status_code=400,
+            detail="没有已启用的天擎设备：请先在「设备管理」新建设备（认证方式选择「奇安信天擎」），"
+                   "配置 grpc-web 地址与 AppKey/AppSecret 后启用",
+        )
+
+    import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    if payload.async_run:
+        lock_key = build_idempotency_key(
+            "govcloud", "sync", "tianqing", import_mode,
+            ",".join(str(d.id) for d in devices),
+        )
+        with idempotency_lock(lock_key) as acquired:
+            if not acquired:
+                return {
+                    "async": True,
+                    "deduplicated": True,
+                    "mode": import_mode,
+                    "device_count": len(devices),
+                    "message": "相同的天擎同步任务正在后台执行",
+                }
+            try:
+                from app.tasks.govcloud_sync_tasks import sync_tianqing_endpoints_task
+
+                task = sync_tianqing_endpoints_task.delay(
+                    [d.id for d in devices], user.id, import_mode,
+                )
+            except Exception as exc:  # noqa: BLE001
+                # 派发失败时上下文管理器自动释放锁，允许用户重试
+                raise HTTPException(
+                    status_code=503,
+                    detail="天擎同步任务派发失败，请检查 Celery/Redis",
+                ) from exc
+        return {
+            "async": True,
+            "task_id": task.id,
+            "mode": import_mode,
+            "device_count": len(devices),
+            "message": "天擎终端同步已提交后台执行",
+        }
+
+    results = []
+    for dev in devices:
+        try:
+            res = sync_device_endpoints(db, dev, user_id=user.id, mode=import_mode)
+            results.append({"success": True, **res})
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("天擎同步失败: device=%s(%d) err=%s", dev.name, dev.id, exc)
+            results.append({
+                "success": False,
+                "device_id": dev.id,
+                "device_name": dev.name,
+                "import_mode": import_mode,
+                "error": str(exc),
+            })
+
+    ok_count = sum(1 for r in results if r.get("success"))
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="sync",
+            resource_type="asset_discovery",
+            detail=(
+                f"tianqing {import_mode} devices={len(devices)} ok={ok_count} "
+                f"failed={len(results) - ok_count}"
+            ),
+            ip_address=get_client_ip(request) if request else None,
+            result="success" if ok_count == len(results) else "partial",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    if ok_count > 0:
+        from app.core.unified_asset.constants import SOURCE_TYPE_TIANQING_ENDPOINT
+        from app.core.unified_asset.dispatch import dispatch_reconcile_after_sync
+
+        ok_device_ids = [r["device_id"] for r in results if r.get("success") and r.get("device_id")]
+        dispatch_reconcile_after_sync(
+            source_types=[SOURCE_TYPE_TIANQING_ENDPOINT],
+            device_ids=ok_device_ids or None,
+            full_snapshot=import_mode == "full" and ok_count == len(devices),
+        )
+
+    return {
+        "success": ok_count == len(results),
+        "mode": import_mode,
+        "device_count": len(devices),
+        "ok_count": ok_count,
+        "results": results,
+    }
+
+
+# ============================================================================
+# 奇安信天擎组件（终端软件）异步同步
+# ============================================================================
+
+class TianqingSoftwareSyncRequest(BaseModel):
+    """天擎组件同步请求：不传 device_ids 同步全部已启用的天擎设备。"""
+
+    device_ids: list[int] = Field(default_factory=list, description="天擎设备 ID 列表（空 = 全部）")
+    mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    limit: int = Field(
+        0, ge=0, le=100000,
+        description="仅同步前 N 台终端（0 = 全部；大于 0 时不做全量删除，供调试）",
+    )
+
+
+@router.post("/tianqing/software-sync", status_code=202)
+def sync_tianqing_software_endpoint(
+    payload: TianqingSoftwareSyncRequest,
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "edit")),
+) -> dict:
+    """异步触发天擎组件（终端软件）同步（Celery 任务 + 批次进度轮询）。
+
+    - 终端范围取自已同步的 ``tianqing_endpoints``（未同步终端时返回 400）；
+    - 先为每台设备创建 pending 批次，再派发 ``sync_tianqing_software``；
+    - 同一设备已有 pending/running 批次时拒绝重复派发；
+    - 派发失败（Redis/Celery 未就绪）返回 503 并把批次置为 failed。
+    """
+    devices = get_tianqing_devices(db)
+    if payload.device_ids:
+        wanted = set(payload.device_ids)
+        devices = [d for d in devices if d.id in wanted]
+        missing = wanted - {d.id for d in devices}
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail=f"天擎设备不存在或未启用: {sorted(missing)}，请到「设备管理」检查",
+            )
+    if not devices:
+        raise HTTPException(
+            status_code=400,
+            detail="没有已启用的天擎设备：请先在「设备管理」配置并启用天擎设备",
+        )
+
+    import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    device_ids = [d.id for d in devices]
+    active_types = [f"tianqing_software:{did}" for did in device_ids]
+    active_query = db.query(GovCloudImportBatch).filter(
+        GovCloudImportBatch.resource_type.in_(active_types),
+        GovCloudImportBatch.status.in_(("pending", "running")),
+    )
+    # 任务上限 6 小时，超过 7 小时仍未完成的批次视为失效（worker 被硬杀/漏改状态）
+    stale_before = beijing_now() - timedelta(hours=7)
+    stale = active_query.filter(GovCloudImportBatch.created_at < stale_before).all()
+    if stale:
+        for b in stale:
+            b.status = "failed"
+            b.phase = "超时"
+            b.percent = 100
+            b.note = "同步任务超过 7 小时未完成，已标记失败"
+        db.commit()
+    active = active_query.filter(GovCloudImportBatch.created_at >= stale_before).all()
+    if active:
+        busy_ids = {
+            int(b.resource_type.split(":", 1)[-1])
+            for b in active
+            if b.resource_type.split(":", 1)[-1].isdigit()
+        }
+        name_by_id = {d.id: d.name for d in devices}
+        names = "、".join(name_by_id.get(i, str(i)) for i in sorted(busy_ids))
+        raise HTTPException(
+            status_code=409,
+            detail=f"设备 {names} 已有组件同步任务在运行，请等待完成后再试",
+        )
+
+    now = beijing_now()
+    batches: list[tuple[Device, GovCloudImportBatch]] = []
+    for dev in devices:
+        batch = _new_pending_sync_batch(
+            resource_type=f"tianqing_software:{dev.id}",
+            filename=f"API同步组件:{dev.name}",
+            import_mode=import_mode,
+            user_id=user.id,
+            now=now,
+        )
+        db.add(batch)
+        db.flush()
+        batches.append((dev, batch))
+    db.commit()
+
+    task_id = ""
+    try:
+        task = sync_tianqing_software.delay(
+            device_ids, user.id, import_mode, payload.limit,
+        )
+        task_id = str(getattr(task, "id", "") or "")
+        for _dev, batch in batches:
+            batch.stats = {**(batch.stats or {}), "task_id": task_id}
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("天擎组件同步任务派发失败: %s", exc)
+        for _dev, batch in batches:
+            batch.status = "failed"
+            batch.phase = "派发失败"
+            batch.percent = 100
+            batch.note = f"异步任务派发失败（Redis/Celery 未就绪）: {exc}"[:2000]
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="组件同步任务派发失败，请确认后台任务服务（Celery worker）已启动",
+        )
+
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="sync",
+            resource_type="asset_discovery",
+            detail=(
+                f"tianqing software {import_mode} devices={device_ids} "
+                f"limit={payload.limit} task={task_id}"
+            ),
+            ip_address=get_client_ip(request) if request else None,
+            result="success",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    return {
+        "mode": import_mode,
+        "limit": payload.limit,
+        "task_id": task_id,
+        "batches": [
+            {
+                "device_id": dev.id,
+                "device_name": dev.name,
+                "batch_id": batch.id,
+                "status": batch.status,
+            }
+            for dev, batch in batches
+        ],
+    }
+
+
+@router.get("/tianqing/software-sync/status")
+def tianqing_software_sync_status(
+    batch_id: int | None = Query(None, description="批次 ID"),
+    device_id: int | None = Query(None, description="天擎设备 ID（取最近批次）"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "view")),  # noqa: ARG001
+) -> dict:
+    """查询天擎组件同步批次进度（前端轮询）。"""
+    if batch_id is None and device_id is None:
+        raise HTTPException(status_code=400, detail="batch_id 与 device_id 至少传一个")
+    query = db.query(GovCloudImportBatch)
+    if batch_id is not None:
+        batch = query.filter(GovCloudImportBatch.id == batch_id).first()
+    else:
+        batch = (
+            query.filter(GovCloudImportBatch.resource_type == f"tianqing_software:{device_id}")
+            .order_by(GovCloudImportBatch.id.desc())
+            .first()
+        )
+    if batch is None or not (batch.resource_type or "").startswith("tianqing_software:"):
+        raise HTTPException(status_code=404, detail="同步批次不存在")
+    return batch.to_dict()
+
+
+# ============================================================================
+# 奇安信椒图云锁资产异步同步（主机清单 + 资产明细）
+# ============================================================================
+
+class JiaotuSyncRequest(BaseModel):
+    """椒图资产同步请求：不传 device_ids 同步全部已启用的椒图设备。"""
+
+    device_ids: list[int] = Field(default_factory=list, description="椒图设备 ID 列表（空 = 全部）")
+    mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    limit: int = Field(
+        0, ge=0, le=100000,
+        description="仅同步前 N 台主机（0 = 全部；大于 0 时不做全量删除，供调试）",
+    )
+
+
+@router.post("/jiaotu/sync", status_code=202)
+def sync_jiaotu_assets_endpoint(
+    payload: JiaotuSyncRequest,
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "edit")),
+) -> dict:
+    """异步触发椒图主机与资产明细同步（Celery 任务 + 批次进度轮询）。
+
+    - 每台设备创建两个 pending 批次：``jiaotu_host:<ID>`` / ``jiaotu_asset:<ID>``；
+    - 正式同步先拉主机清单，再按批（默认 200 台）续跑详情，批次 ID 保持不变；
+    - 同一设备已有 pending/running 批次时拒绝重复派发；
+    - 派发失败（Redis/Celery 未就绪）返回 503 并把批次置为 failed。
+    """
+    devices = get_jiaotu_devices(db)
+    if payload.device_ids:
+        wanted = set(payload.device_ids)
+        devices = [d for d in devices if d.id in wanted]
+        missing = wanted - {d.id for d in devices}
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail=f"椒图设备不存在或未启用: {sorted(missing)}，请到「设备管理」检查",
+            )
+    if not devices:
+        raise HTTPException(
+            status_code=400,
+            detail="没有已启用的椒图设备：请先在「设备管理」配置并启用椒图云锁设备",
+        )
+
+    import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    device_ids = [d.id for d in devices]
+    active_types = [
+        f"{base}:{did}" for base in JIAOTU_DEVICE_TYPES for did in device_ids
+    ]
+    active_query = db.query(GovCloudImportBatch).filter(
+        GovCloudImportBatch.resource_type.in_(active_types),
+        GovCloudImportBatch.status.in_(("pending", "running")),
+    )
+    # 详情分批续跑可能持续数小时，超过 24 小时仍未完成的批次才视为失效
+    stale_before = beijing_now() - timedelta(hours=24)
+    stale = active_query.filter(GovCloudImportBatch.created_at < stale_before).all()
+    if stale:
+        for b in stale:
+            b.status = "failed"
+            b.phase = "超时"
+            b.percent = 100
+            b.note = "同步任务超过 24 小时未完成，已标记失败"
+        db.commit()
+    active = active_query.filter(GovCloudImportBatch.created_at >= stale_before).all()
+    if active:
+        busy_ids = {
+            int(b.resource_type.split(":", 1)[-1])
+            for b in active
+            if b.resource_type.split(":", 1)[-1].isdigit()
+        }
+        name_by_id = {d.id: d.name for d in devices}
+        names = "、".join(name_by_id.get(i, str(i)) for i in sorted(busy_ids))
+        raise HTTPException(
+            status_code=409,
+            detail=f"设备 {names} 已有椒图资产同步任务在运行，请等待完成后再试",
+        )
+
+    now = beijing_now()
+    batches: list[tuple[Device, GovCloudImportBatch, GovCloudImportBatch]] = []
+    for dev in devices:
+        host_batch = _new_pending_sync_batch(
+            resource_type=f"jiaotu_host:{dev.id}",
+            filename=f"API同步主机:{dev.name}",
+            import_mode=import_mode,
+            user_id=user.id,
+            now=now,
+        )
+        asset_batch = _new_pending_sync_batch(
+            resource_type=f"jiaotu_asset:{dev.id}",
+            filename=f"API同步资产:{dev.name}",
+            import_mode=import_mode,
+            user_id=user.id,
+            now=now,
+        )
+        db.add(host_batch)
+        db.add(asset_batch)
+        db.flush()
+        batches.append((dev, host_batch, asset_batch))
+    db.commit()
+
+    task_id = ""
+    try:
+        if payload.limit > 0:
+            # 调试用：只同步前 N 台，单任务执行
+            task = sync_jiaotu_assets.delay(
+                device_ids, user.id, import_mode, payload.limit,
+            )
+        else:
+            # 正式同步：主机清单 + 详情分批续跑，避免单任务超过 3 小时
+            task = sync_jiaotu_assets_chunked.delay(
+                device_ids, user.id, import_mode,
+            )
+        task_id = str(getattr(task, "id", "") or "")
+        for _dev, host_batch, asset_batch in batches:
+            for batch in (host_batch, asset_batch):
+                batch.stats = {**(batch.stats or {}), "task_id": task_id}
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("椒图资产同步任务派发失败: %s", exc)
+        for _dev, host_batch, asset_batch in batches:
+            for batch in (host_batch, asset_batch):
+                batch.status = "failed"
+                batch.phase = "派发失败"
+                batch.percent = 100
+                batch.note = f"异步任务派发失败（Redis/Celery 未就绪）: {exc}"[:2000]
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="椒图资产同步任务派发失败，请确认后台任务服务（Celery worker）已启动",
+        )
+
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="sync",
+            resource_type="asset_discovery",
+            detail=(
+                f"jiaotu {import_mode} devices={device_ids} "
+                f"limit={payload.limit} task={task_id}"
+            ),
+            ip_address=get_client_ip(request) if request else None,
+            result="success",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    return {
+        "mode": import_mode,
+        "limit": payload.limit,
+        "task_id": task_id,
+        "batches": [
+            {
+                "device_id": dev.id,
+                "device_name": dev.name,
+                "host_batch_id": host_batch.id,
+                "asset_batch_id": asset_batch.id,
+                "status": host_batch.status,
+            }
+            for dev, host_batch, asset_batch in batches
+        ],
+    }
+
+
+@router.get("/jiaotu/sync/status")
+def jiaotu_sync_status(
+    batch_id: int | None = Query(None, description="批次 ID"),
+    device_id: int | None = Query(None, description="椒图设备 ID（取最近批次）"),
+    resource_type: str = Query("jiaotu_host", description="jiaotu_host / jiaotu_asset"),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "view")),  # noqa: ARG001
+) -> dict:
+    """查询椒图同步批次进度（前端轮询）。"""
+    if batch_id is None and device_id is None:
+        raise HTTPException(status_code=400, detail="batch_id 与 device_id 至少传一个")
+    base = resource_type if resource_type in JIAOTU_DEVICE_TYPES else "jiaotu_host"
+    query = db.query(GovCloudImportBatch)
+    if batch_id is not None:
+        batch = query.filter(GovCloudImportBatch.id == batch_id).first()
+    else:
+        batch = (
+            query.filter(GovCloudImportBatch.resource_type == f"{base}:{device_id}")
+            .order_by(GovCloudImportBatch.id.desc())
+            .first()
+        )
+    if batch is None or not (batch.resource_type or "").startswith(tuple(f"{b}:" for b in JIAOTU_DEVICE_TYPES)):
+        raise HTTPException(status_code=404, detail="同步批次不存在")
+    return batch.to_dict()

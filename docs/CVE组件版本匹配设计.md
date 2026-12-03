@@ -436,7 +436,8 @@ POST /api/v1/govcloud/qingteng/cve-match
 
 ## 13. 后续扩展
 
-- 预警通知 docx/文本自动解析为 profile（模型抽取 + 人工确认）；
+- 预警通知 docx/文本自动解析为 profile（规则优先 + 人工确认）；入库与 API 推送口径见 `.trae/documents/资产模块重构-背景方案与目标.md` §13、执行方案 **MV 里程碑**。
 - 对接 Kafka 标准数据 `asset_pkg`、`asset_app`，替代 API 全量拉取；
 - 命中结果落库，形成 CVE 影响面趋势与处置跟踪；
 - 与工单联动：疑似命中主机一键生成排查/修复工单。
+- 影响面结果返回 **`unified_asset_id`**（统一资产重构落地后），智能体工具 `unified_asset_vuln_check`。

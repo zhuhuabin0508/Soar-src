@@ -10,6 +10,12 @@ from app.tasks.dashboard_cache_tasks import refresh_dashboard_cache
 from app.tasks.daily_stats_tasks import rollup_daily_stats
 from app.tasks.report_tasks import execute_report_run, scan_report_schedules
 from app.tasks.file_receive_tasks import cleanup_file_receive, scan_file_receive_alerts
+# 资产发现：Excel 静默导入 / 青藤天擎异步同步（Worker 启动时需注册任务名）
+from app.tasks.govcloud_import_tasks import import_govcloud_excel_task
+from app.tasks.govcloud_sync_tasks import (
+    sync_qingteng_hosts_task,
+    sync_tianqing_endpoints_task,
+)
 
 __all__ = [
     "execute_workflow",
@@ -22,4 +28,7 @@ __all__ = [
     "scan_report_schedules",
     "cleanup_file_receive",
     "scan_file_receive_alerts",
+    "import_govcloud_excel_task",
+    "sync_qingteng_hosts_task",
+    "sync_tianqing_endpoints_task",
 ]
