@@ -18,7 +18,12 @@ from sqlalchemy import or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
-from app.core.data_scope import assert_in_scope, resolve_org_scope, scope_filter
+from app.core.data_scope import (
+    assert_in_scope,
+    expand_descendants,
+    resolve_org_scope,
+    scope_filter,
+)
 from app.core.timezone import to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
@@ -178,7 +183,7 @@ def _get_in_scope(db: Session, user: User, asset_id: int) -> DepartmentAsset:
     return record
 
 
-def _apply_filters(query, keyword: str | None, org_node_id: int | None):
+def _apply_filters(db: Session, query, keyword: str | None, org_node_id: int | None):
     if keyword:
         like = f"%{keyword.strip()}%"
         query = query.filter(
@@ -194,7 +199,9 @@ def _apply_filters(query, keyword: str | None, org_node_id: int | None):
             )
         )
     if org_node_id is not None:
-        query = query.filter(DepartmentAsset.org_node_id == int(org_node_id))
+        # 选中父节点时同时匹配其全部下级（选中根节点即查看整棵树）
+        node_ids = expand_descendants(db, [int(org_node_id)])
+        query = query.filter(DepartmentAsset.org_node_id.in_(node_ids))
     return query
 
 
@@ -211,7 +218,7 @@ def list_department_assets(
     query = db.query(DepartmentAsset).filter(
         scope_filter(DepartmentAsset.org_node_id, scope)
     )
-    query = _apply_filters(query, keyword, org_node_id)
+    query = _apply_filters(db, query, keyword, org_node_id)
     total = query.count()
     records = (
         query.order_by(DepartmentAsset.id.desc())
@@ -476,7 +483,7 @@ def export_department_assets(
     query = db.query(DepartmentAsset).filter(
         scope_filter(DepartmentAsset.org_node_id, scope)
     )
-    query = _apply_filters(query, keyword, org_node_id)
+    query = _apply_filters(db, query, keyword, org_node_id)
     records = query.order_by(DepartmentAsset.id.desc()).all()
     org_names = _org_names(db, records)
 

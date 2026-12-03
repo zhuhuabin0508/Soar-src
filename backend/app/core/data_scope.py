@@ -72,6 +72,14 @@ def _descendant_ids(db: Session, root_ids: Iterable[int]) -> set[int]:
     return result
 
 
+def expand_descendants(db: Session, node_ids: Iterable[int]) -> set[int]:
+    """公开的树展开：返回给定节点及其当前全部下级。
+
+    供列表筛选使用（选中父节点时同时匹配下级资产）。
+    """
+    return _descendant_ids(db, node_ids)
+
+
 def resolve_org_scope(db: Session, user: User | None) -> OrgScope:
     """计算用户可见的数据节点集合。
 

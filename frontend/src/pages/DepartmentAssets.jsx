@@ -229,10 +229,7 @@ export default function DepartmentAssets() {
       .catch(() => {})
   }, [])
 
-  const orgOptions = useMemo(
-    () => orgNodes.map((node) => ({ ...node, label: node.name })),
-    [orgNodes],
-  )
+  const orgOptions = useMemo(() => flattenOrgNodes(orgNodes), [orgNodes])
 
   const rows = useMemo(
     () => items.map((item, index) => ({
@@ -454,7 +451,9 @@ export default function DepartmentAssets() {
           >
             <option value="">全部组织节点</option>
             {orgOptions.map((node) => (
-              <option key={node.id} value={String(node.id)}>{node.label}</option>
+              <option key={node.id} value={String(node.id)}>
+                {'　'.repeat(node.depth || 0)}{node.name}{node.parent_id == null ? '（根）' : ''}
+              </option>
             ))}
           </CompactSelect>
         </div>

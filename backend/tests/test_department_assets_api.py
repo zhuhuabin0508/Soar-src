@@ -280,6 +280,34 @@ def test_import_options_scoped_to_data_scope():
     assert {root.id, node_a.id, child.id, node_b.id} <= admin_ids
 
 
+def test_list_filter_parent_includes_descendants():
+    """按父节点筛选时包含其全部下级；选根节点可看整棵树。"""
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        child = _node(db, "A-1", node_a.id)
+        node_b = _node(db, "B", root.id)
+        role = _role(db, "viewer_role", {"asset_department": ["view"]})
+        admin_role = _role(db, "admin_role", {"asset_department": ["view"]})
+        admin = _user(db, "admin", admin_role, root.id, admin=True)
+        _user(db, "viewer", role, node_a.id)
+        db.add_all([
+            DepartmentAsset(org_node_id=child.id, asset_name="子节点资产", ip="10.0.1.1"),
+            DepartmentAsset(org_node_id=node_b.id, asset_name="B节点资产", ip="10.0.2.1"),
+        ])
+        db.commit()
+    finally:
+        db.close()
+
+    client = _client(admin)
+    a_items = client.get(f"/department-assets?org_node_id={node_a.id}").json()["items"]
+    assert {item["asset_name"] for item in a_items} == {"子节点资产"}
+
+    root_items = client.get(f"/department-assets?org_node_id={root.id}").json()["items"]
+    assert {item["asset_name"] for item in root_items} == {"子节点资产", "B节点资产"}
+
+
 def test_import_permission_denied_without_import():
     db = _db()
     try:
