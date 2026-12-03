@@ -1,7 +1,7 @@
 """组织数据范围函数单元测试。
 
-覆盖：所属节点、额外授权、含下级实时展开、空范围、全量、停用用户、
-过期授权，以及组织树维护范围（全局/子树）。
+覆盖：所属节点（含下级开关）、节点授权（查看/维护）、含下级实时展开、
+空范围、全量、停用用户、过期授权，以及组织树维护范围。
 """
 import os
 import sys
@@ -57,6 +57,7 @@ def _user(
     role: str = "analyst",
     role_id: int | None = None,
     data_scope_all: bool = False,
+    org_include_descendants: bool = False,
     is_active: bool = True,
 ) -> User:
     user = User(
@@ -66,6 +67,7 @@ def _user(
         role_id=role_id,
         org_node_id=org_node_id,
         data_scope_all=data_scope_all,
+        org_include_descendants=org_include_descendants,
         is_active=is_active,
     )
     db.add(user)
@@ -194,25 +196,75 @@ def test_maintain_scope_admin_all():
         db.close()
 
 
-def test_maintain_scope_subtree():
+def test_own_node_include_descendants():
+    db = _SessionLocal()
+    try:
+        node_a = _node(db, "A")
+        child = _node(db, "A-1", parent_id=node_a.id)
+        node_b = _node(db, "B")
+        user = _user(
+            db, "u1", node_a.id, role="analyst", org_include_descendants=True
+        )
+
+        scope = resolve_org_scope(db, user)
+        assert scope.node_ids == frozenset({node_a.id, child.id})
+        assert node_b.id not in scope.node_ids
+    finally:
+        db.close()
+
+
+def test_view_disabled_grant_ignored():
+    db = _SessionLocal()
+    try:
+        node_a = _node(db, "A")
+        node_b = _node(db, "B")
+        user = _user(db, "u1", node_a.id)
+        db.add(UserOrgGrant(
+            user_id=user.id,
+            org_node_id=node_b.id,
+            can_view=False,
+            can_maintain=True,
+        ))
+        db.commit()
+
+        scope = resolve_org_scope(db, user)
+        assert scope.node_ids == frozenset({node_a.id})
+    finally:
+        db.close()
+
+
+def test_maintain_scope_by_node_grants():
     db = _SessionLocal()
     try:
         node_a = _node(db, "A")
         child = _node(db, "A-1", parent_id=node_a.id)
         node_b = _node(db, "B")
         role = Role(
-            name="dept_admin",
-            permissions={"org": ["view", "edit_subtree"]},
+            name="org_viewer",
+            permissions={"org": ["view"]},
             is_system=False,
         )
         db.add(role)
         db.commit()
         db.refresh(role)
-        user = _user(db, "u1", node_a.id, role_id=role.id)
+        user = _user(db, "u1", None, role_id=role.id)
+        db.add(UserOrgGrant(
+            user_id=user.id,
+            org_node_id=node_a.id,
+            include_descendants=True,
+            can_view=True,
+            can_maintain=True,
+        ))
+        db.add(UserOrgGrant(
+            user_id=user.id,
+            org_node_id=node_b.id,
+            can_view=True,
+            can_maintain=False,
+        ))
+        db.commit()
 
         scope = resolve_org_maintain_scope(db, user)
         assert scope.all is False
-        assert scope.root_node_id == node_a.id
         assert scope.node_ids == frozenset({node_a.id, child.id})
         assert node_b.id not in scope.node_ids
     finally:

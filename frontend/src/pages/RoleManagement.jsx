@@ -18,15 +18,17 @@ import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
 // 后端 /roles/modules 未及时热更新时，仍保证矩阵能画出这些行
 const LOCAL_MODULE_FALLBACK = {
   asset_discovery: ['view', 'edit', 'delete'],
+  asset_department: ['view', 'edit', 'delete', 'import', 'export'],
   bigscreen: ['view'],
   bigscreen2: ['view'],
   ticket_monitor: ['view'],
   open_api: ['view', 'edit'],
   file_receive: ['view', 'download', 'delete', 'manage'],
-  org: ['view', 'edit', 'edit_subtree'],
+  org: ['view', 'edit'],
 }
 const LOCAL_MODULE_LABELS = {
   asset_discovery: '资产发现',
+  asset_department: '部门资产',
   bigscreen: '盾立方W',
   bigscreen2: '盾立方指挥大屏',
   ticket_monitor: '工单监控大屏',
@@ -34,9 +36,7 @@ const LOCAL_MODULE_LABELS = {
   file_receive: '文件接收',
   org: '组织架构',
 }
-const LOCAL_ACTION_LABELS = {
-  edit_subtree: '本节点及下级维护',
-}
+const LOCAL_ACTION_LABELS = {}
 
 function mergeModuleDef(modData) {
   const modules = { ...LOCAL_MODULE_FALLBACK, ...(modData?.modules || {}) }
@@ -111,7 +111,7 @@ const MODULE_GROUPS = [
 ]
 
 // 所有动作列表（用于表头）
-const ALL_ACTIONS = ['view', 'edit', 'edit_subtree', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'download', 'manage']
+const ALL_ACTIONS = ['view', 'edit', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'download', 'manage']
 
 // 检查是否拥有全部权限
 function hasAllPermissions(permissions, moduleDef) {

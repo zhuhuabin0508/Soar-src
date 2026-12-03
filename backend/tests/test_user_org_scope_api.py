@@ -179,17 +179,56 @@ def test_admin_can_replace_org_grants():
     client = _client(admin)
     response = client.put(f"/users/{target.id}/org-grants", json={
         "grants": [
-            {"org_node_id": node_a.id, "include_descendants": True, "reason": "项目协作"},
-            {"org_node_id": node_b.id, "include_descendants": False},
+            {
+                "org_node_id": node_a.id,
+                "include_descendants": True,
+                "can_view": True,
+                "can_maintain": True,
+                "reason": "项目协作",
+            },
+            {"org_node_id": node_b.id, "include_descendants": False, "can_view": True},
         ]
     })
     assert response.status_code == 200, response.text
     items = response.json()["items"]
     assert {item["org_node_id"] for item in items} == {node_a.id, node_b.id}
+    by_node = {item["org_node_id"]: item for item in items}
+    assert by_node[node_a.id]["can_view"] is True
+    assert by_node[node_a.id]["can_maintain"] is True
+    assert by_node[node_b.id]["can_view"] is True
+    assert by_node[node_b.id]["can_maintain"] is False
 
     response = client.get(f"/users/{target.id}/org-grants")
     assert response.status_code == 200
     assert len(response.json()["items"]) == 2
+
+
+def test_org_grant_requires_at_least_one_capability():
+    admin, _, target, _, node_a, _ = _setup_users()
+    client = _client(admin)
+    response = client.put(f"/users/{target.id}/org-grants", json={
+        "grants": [{"org_node_id": node_a.id, "can_view": False, "can_maintain": False}]
+    })
+    assert response.status_code == 400
+
+
+def test_admin_can_toggle_org_include_descendants():
+    admin, _, target, _, _, _ = _setup_users()
+    client = _client(admin)
+    response = client.put(f"/users/{target.id}", json={"org_include_descendants": True})
+    assert response.status_code == 200, response.text
+    assert response.json()["org_include_descendants"] is True
+
+    response = client.put(f"/users/{target.id}", json={"org_include_descendants": False})
+    assert response.status_code == 200
+    assert response.json()["org_include_descendants"] is False
+
+
+def test_non_admin_cannot_change_org_include_descendants():
+    _, manager, target, _, _, _ = _setup_users()
+    client = _client(manager)
+    response = client.put(f"/users/{target.id}", json={"org_include_descendants": True})
+    assert response.status_code == 403
 
 
 def test_non_admin_cannot_replace_org_grants():

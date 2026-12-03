@@ -440,6 +440,7 @@ function UserManagement() {
     force_change_password: false,
     allowed_login_methods: ['password', 'otp', 'sso'], // 默认允许全部方式
     org_node_id: null,
+    org_include_descendants: false,
     data_scope_all: false,
   })
   const [orgNodes, setOrgNodes] = useState([])
@@ -611,6 +612,7 @@ function UserManagement() {
       force_change_password: false,
       allowed_login_methods: ['password', 'otp', 'sso'],
       org_node_id: orgNodes[0]?.id ?? null,
+      org_include_descendants: false,
       data_scope_all: false,
     })
     setOrgGrants([])
@@ -632,6 +634,7 @@ function UserManagement() {
       force_change_password: false,
       allowed_login_methods: row.allowed_login_methods || ['password', 'otp', 'sso'],
       org_node_id: row.org_node_id ?? null,
+      org_include_descendants: !!row.org_include_descendants,
       data_scope_all: !!row.data_scope_all,
     })
     setOrgGrants([])
@@ -658,7 +661,7 @@ function UserManagement() {
   const addOrgGrant = () => {
     setOrgGrants((prev) => [
       ...prev,
-      { org_node_id: orgNodes[0]?.id ?? null, include_descendants: false, expires_at: '' },
+      { org_node_id: orgNodes[0]?.id ?? null, include_descendants: false, can_view: true, can_maintain: false, expires_at: '' },
     ])
   }
 
@@ -670,6 +673,8 @@ function UserManagement() {
       .map((grant) => ({
         org_node_id: grant.org_node_id,
         include_descendants: !!grant.include_descendants,
+        can_view: !!grant.can_view,
+        can_maintain: !!grant.can_maintain,
         reason: grant.reason || null,
         expires_at: grant.expires_at
           ? `${String(grant.expires_at).slice(0, 10)}T23:59:59`
@@ -717,6 +722,7 @@ function UserManagement() {
               role_id: form.role_id,
               is_active: form.is_active,
               org_node_id: form.org_node_id,
+              org_include_descendants: !!form.org_include_descendants,
             }
           : {}),
       }
@@ -738,6 +744,7 @@ function UserManagement() {
           ...baseBody,
           password: form.password,
           org_node_id: form.org_node_id,
+          org_include_descendants: !!form.org_include_descendants,
         })
         if (canManageSensitive && orgGrantsLoaded && orgGrants.length > 0) {
           await usersApi.updateOrgGrants(created.id, serializeOrgGrants(orgGrants))
@@ -1329,6 +1336,17 @@ function UserManagement() {
             disabled={Boolean(editing) && !canManageSensitive}
           />
           {formErrors.org_node_id && <p className="mt-1 text-xs text-destructive">{formErrors.org_node_id}</p>}
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm text-foreground">包含下级节点数据</div>
+              <p className="text-xs text-muted-foreground">勾选后可见所属节点及全部下级；不勾选仅看本节点</p>
+            </div>
+            <Switch
+              checked={form.org_include_descendants}
+              onChange={setField('org_include_descendants')}
+              disabled={!canManageSensitive}
+            />
+          </div>
           {canManageSensitive && editing && (editing.role === 'admin' || editing.role_name === 'admin') && (
             <div className="flex items-center justify-between gap-4">
               <div>
@@ -1341,9 +1359,9 @@ function UserManagement() {
         </Section>
 
         {canManageSensitive && (
-          <Section title="额外组织授权">
+          <Section title="节点授权">
             <p className="mb-2 text-xs text-muted-foreground">
-              仅超级管理员可配置；勾选「含下级」会按当前组织树实时展开。有效期为选填，留空表示永久有效。
+              仅超级管理员可配置。每条授权可独立勾选「查看数据」「维护节点」，「含下级」按当前组织树实时展开；有效期为选填，留空表示永久有效。
             </p>
             <div className="space-y-2">
               {orgGrants.map((grant, index) => (
@@ -1369,6 +1387,24 @@ function UserManagement() {
                     <input
                       type="checkbox"
                       className="h-4 w-4 rounded border-border"
+                      checked={!!grant.can_view}
+                      onChange={(e) => updateOrgGrant(index, { can_view: e.target.checked })}
+                    />
+                    查看数据
+                  </label>
+                  <label className="flex items-center gap-1 pb-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-border"
+                      checked={!!grant.can_maintain}
+                      onChange={(e) => updateOrgGrant(index, { can_maintain: e.target.checked })}
+                    />
+                    维护节点
+                  </label>
+                  <label className="flex items-center gap-1 pb-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-border"
                       checked={!!grant.include_descendants}
                       onChange={(e) => updateOrgGrant(index, { include_descendants: e.target.checked })}
                     />
@@ -1386,7 +1422,7 @@ function UserManagement() {
                   className="btn-secondary btn-sm"
                   disabled={orgSelectOptions.length <= 1}
                 >
-                  + 添加额外节点
+                  + 添加节点授权
                 </button>
                 {!orgGrantsLoaded && <span className="text-xs text-muted-foreground">授权加载中…</span>}
               </div>

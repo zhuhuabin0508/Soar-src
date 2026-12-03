@@ -38,10 +38,15 @@ class OrgNode(Base):
 
 
 class UserOrgGrant(Base):
-    """用户额外组织节点授权。
+    """用户节点授权。
 
-    ``include_descendants`` 为真时，查询按当前组织树实时展开全部下级；
-    不把当时的子节点抄成多行。``expires_at`` 为空表示长期有效。
+    每条授权显式声明两种能力，二者可独立勾选：
+    - ``can_view``：查看该节点上的数据；
+    - ``can_maintain``：维护该节点（新增子节点、改名、排序、启停）。
+
+    ``include_descendants`` 为真时，查询按当前组织树实时展开全部下级，
+    两种能力同时作用于下级；不把当时的子节点抄成多行。
+    ``expires_at`` 为空表示长期有效。
     """
 
     __tablename__ = "user_org_grants"
@@ -50,6 +55,10 @@ class UserOrgGrant(Base):
     user_id = Column(Integer, nullable=False, index=True)
     org_node_id = Column(Integer, nullable=False, index=True)
     include_descendants = Column(Boolean, nullable=False, default=False, server_default="false")
+    # 是否允许查看该节点数据（默认允许，兼容旧授权）
+    can_view = Column(Boolean, nullable=False, default=True, server_default="true")
+    # 是否允许维护该节点（默认不允许，按需勾选）
+    can_maintain = Column(Boolean, nullable=False, default=False, server_default="false")
     granted_by = Column(Integer, nullable=True)
     reason = Column(String(255), nullable=True)
     expires_at = Column(DateTime, nullable=True, index=True)
@@ -62,5 +71,6 @@ class UserOrgGrant(Base):
     def __repr__(self) -> str:
         return (
             f"<UserOrgGrant user_id={self.user_id} org_node_id={self.org_node_id} "
+            f"can_view={self.can_view} can_maintain={self.can_maintain} "
             f"include_descendants={self.include_descendants}>"
         )

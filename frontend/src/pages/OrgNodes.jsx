@@ -14,7 +14,6 @@ import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
 import { confirm } from '../components/ConfirmDialog'
 import { toast } from '../store/toastStore'
-import { hasPermission } from '../utils/permissions'
 
 const inputCls =
   'w-full rounded-md border border-border bg-background px-3 py-2 text-sm text-foreground outline-none transition-colors focus:border-primary'
@@ -163,7 +162,7 @@ function OrgNodeModal({
 }
 
 export default function OrgNodes() {
-  const [tree, setTree] = useState({ items: [], total: 0, scope: { all: false, root_node_id: null } })
+  const [tree, setTree] = useState({ items: [], total: 0, scope: { all: false, node_ids: [] } })
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [expanded, setExpanded] = useState(() => new Set())
@@ -174,13 +173,18 @@ export default function OrgNodes() {
   const [formError, setFormError] = useState('')
 
   const scopeAll = !!tree.scope?.all
-  const canCreate = hasPermission('org', 'edit') || hasPermission('org', 'edit_subtree')
+  const maintainNodeCount = tree.scope?.node_ids?.length ?? 0
+  const canCreate = scopeAll || maintainNodeCount > 0
   const flatNodes = useMemo(() => flattenTree(tree.items), [tree.items])
   const parentOptions = useMemo(
     () => flatNodes.filter((node) => (editing ? node.id !== editing.id : node.can_create_child)),
     [flatNodes, editing],
   )
-  const scopeLabel = scopeAll ? '全局维护' : tree.scope?.root_node_id ? '本节点及下级维护' : '只读'
+  const scopeLabel = scopeAll
+    ? '全局维护'
+    : maintainNodeCount > 0
+      ? `按授权维护（${maintainNodeCount} 个节点）`
+      : '只读'
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -371,7 +375,7 @@ export default function OrgNodes() {
             共 <span className="font-medium tabular-nums text-foreground">{tree.total}</span> 个节点
           </span>
           <span className={`rounded-full px-2 py-0.5 text-[11px] font-medium ${
-            scopeAll ? 'bg-primary/10 text-primary' : tree.scope?.root_node_id ? 'bg-warning/10 text-warning' : 'bg-muted text-muted-foreground'
+            scopeAll ? 'bg-primary/10 text-primary' : maintainNodeCount > 0 ? 'bg-warning/10 text-warning' : 'bg-muted text-muted-foreground'
           }`}>
             {scopeLabel}
           </span>

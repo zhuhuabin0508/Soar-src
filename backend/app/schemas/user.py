@@ -24,6 +24,8 @@ class UserCreate(BaseModel):
     is_active: bool = True
     # 所属组织节点；非 admin 新建用户必填，admin 不传时默认根节点
     org_node_id: Optional[int] = None
+    # 所属节点数据是否包含全部下级（仅 admin 可设置）
+    org_include_descendants: bool = False
     # 允许的登录方式（为空则允许所有方式）
     allowed_login_methods: Optional[list[str]] = Field(None, description="允许的登录方式：password / otp / sso")
 
@@ -45,6 +47,8 @@ class UserUpdate(BaseModel):
     is_active: Optional[bool] = None
     # 所属组织节点；非 admin 不能改自己，且只能放到自己有权限的节点
     org_node_id: Optional[int] = None
+    # 所属节点数据是否包含全部下级（仅 admin 可修改）
+    org_include_descendants: Optional[bool] = None
     # 允许的登录方式
     allowed_login_methods: Optional[list[str]] = None
 
@@ -62,6 +66,7 @@ class UserOut(BaseModel):
     # 组织数据范围
     org_node_id: Optional[int] = None
     org_node_name: Optional[str] = None
+    org_include_descendants: bool = False
     data_scope_all: bool = False
     is_active: bool
     created_at: Optional[BeijingDatetime] = None
@@ -94,16 +99,18 @@ class ResetPasswordRequest(BaseModel):
 
 
 class OrgGrantItem(BaseModel):
-    """一条额外组织节点授权。"""
+    """一条节点授权：查看数据 / 维护节点可独立勾选。"""
 
     org_node_id: int
     include_descendants: bool = False
+    can_view: bool = True
+    can_maintain: bool = False
     reason: Optional[str] = Field(None, max_length=255)
     expires_at: Optional[datetime] = None
 
 
 class OrgGrantUpdate(BaseModel):
-    """替换用户的额外组织节点授权。"""
+    """替换用户的节点授权。"""
 
     grants: list[OrgGrantItem] = Field(default_factory=list)
 

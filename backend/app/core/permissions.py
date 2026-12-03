@@ -33,6 +33,8 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     "asset_list": ["view", "edit", "delete", "import", "export"],
     "asset_templates": ["view", "edit", "delete", "import", "export"],
     "asset_discovery": ["view", "edit", "import", "export"],
+    # 部门资产：部门自维护台账（系统/运维/安全责任字段），演示版字段后续调整
+    "asset_department": ["view", "edit", "delete", "import", "export"],
     "deliverable": ["view", "edit", "delete", "export"],
     # 报告中心（模板库 / 配置 / 运行 / 审核发布）
     # view=查看模板与报告、edit=编辑模板与配置、execute=触发运行、
@@ -57,7 +59,8 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     # 系统管理
     "user": ["view", "edit", "delete", "import", "export"],
     "role": ["view", "edit", "delete"],
-    "org": ["view", "edit", "edit_subtree"],
+    # 组织架构：view=查看整棵树，edit=全局维护；节点级维护权走用户授权（user_org_grants）
+    "org": ["view", "edit"],
     "feedback": ["view", "edit", "delete"],
     "system_config": ["view", "edit"],
     "system_monitor": ["view"],
@@ -100,6 +103,7 @@ MODULE_LABELS: dict[str, str] = {
     "asset_list": "资产清单",
     "asset_templates": "类型模板",
     "asset_discovery": "资产发现",
+    "asset_department": "部门资产",
     "deliverable": "材料管理",
     "report": "报告中心",
     "ip_library": "IP地址库",
@@ -151,7 +155,6 @@ ACTION_LABELS: dict[str, str] = {
     "score": "评分",
     "download": "下载",
     "manage": "管理",
-    "edit_subtree": "本节点及下级维护",
 }
 
 # 权限模块迁移映射（旧模块 → 新模块子项）
@@ -317,6 +320,7 @@ DEFAULT_ROLES: list[dict[str, Any]] = [
             "asset_list": ["view", "edit", "delete", "import", "export"],
             "asset_templates": ["view", "edit", "delete", "import", "export"],
             "asset_discovery": ["view", "edit", "import", "export"],
+            "asset_department": ["view", "edit", "delete", "import", "export"],
             "deliverable": ["view", "edit", "export"],
             "report": ["view", "edit", "execute", "export"],
             "ip_library": ["view", "import", "export"],
@@ -361,6 +365,7 @@ DEFAULT_ROLES: list[dict[str, Any]] = [
             "asset_list": ["view", "export"],
             "asset_templates": ["view", "export"],
             "asset_discovery": ["view", "export"],
+            "asset_department": ["view", "export"],
             "deliverable": ["view", "export"],
             "report": ["view", "export"],
             "ip_library": ["view", "export"],

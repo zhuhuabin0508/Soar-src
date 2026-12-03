@@ -6,6 +6,7 @@
 - ``scope_filter`` / ``assert_in_scope``：查询和详情校验的通用写法。
 
 权限判断顺序始终是：先角色功能权限，再组织数据范围。
+节点级的查看/维护能力来自 ``user_org_grants`` 的 ``can_view`` / ``can_maintain``。
 """
 from dataclasses import dataclass, field
 from typing import Iterable
@@ -23,12 +24,10 @@ class OrgScope:
     """组织范围。
 
     ``all`` 为真时不做节点条件；否则只允许 ``node_ids`` 内的节点。
-    ``root_node_id`` 仅用于组织树维护范围，标识子树维护者的锚点节点。
     """
 
     all: bool = False
     node_ids: frozenset[int] = field(default_factory=frozenset)
-    root_node_id: int | None = None
 
     @property
     def is_empty(self) -> bool:
@@ -78,8 +77,8 @@ def resolve_org_scope(db: Session, user: User | None) -> OrgScope:
 
     - 用户不存在或已停用：空范围。
     - ``data_scope_all`` 为真且用户是 admin：全量。
-    - 否则：所属节点 + 未过期额外授权；含下级的授权按当前树实时展开。
-    - 所属节点本身不自动包含下级。
+    - 否则：所属节点（``org_include_descendants`` 为真时含全部下级）
+      加 ``can_view`` 的未过期授权；含下级的授权按当前树实时展开。
     """
     if user is None or not getattr(user, "is_active", False):
         return OrgScope()
@@ -91,6 +90,8 @@ def resolve_org_scope(db: Session, user: User | None) -> OrgScope:
     own_node_id = getattr(user, "org_node_id", None)
     if own_node_id is not None:
         node_ids.add(int(own_node_id))
+        if bool(getattr(user, "org_include_descendants", False)):
+            node_ids.update(_descendant_ids(db, [own_node_id]))
 
     now = beijing_now()
     grants = (
@@ -100,6 +101,8 @@ def resolve_org_scope(db: Session, user: User | None) -> OrgScope:
     )
     for grant in grants:
         if grant.expires_at is not None and grant.expires_at <= now:
+            continue
+        if not grant.can_view:
             continue
         node_ids.add(int(grant.org_node_id))
         if grant.include_descendants:
@@ -112,7 +115,7 @@ def resolve_org_maintain_scope(db: Session, user: User | None) -> OrgScope:
     """计算用户可维护的组织节点集合。
 
     - admin 或 ``org:edit``：整棵树。
-    - ``org:edit_subtree``：用户所属节点及其全部下级；锚点由 ``root_node_id`` 标识。
+    - 否则：``can_maintain`` 的未过期授权节点；含下级的授权按当前树展开。
     - 其余：空范围。
     """
     if user is None or not getattr(user, "is_active", False):
@@ -121,14 +124,23 @@ def resolve_org_maintain_scope(db: Session, user: User | None) -> OrgScope:
     if _is_admin(db, user) or _has_permission(db, user, "org", "edit"):
         return OrgScope(all=True)
 
-    if _has_permission(db, user, "org", "edit_subtree") and getattr(user, "org_node_id", None):
-        root_node_id = int(user.org_node_id)
-        return OrgScope(
-            node_ids=frozenset(_descendant_ids(db, [root_node_id])),
-            root_node_id=root_node_id,
-        )
+    node_ids: set[int] = set()
+    now = beijing_now()
+    grants = (
+        db.query(UserOrgGrant)
+        .filter(UserOrgGrant.user_id == user.id)
+        .all()
+    )
+    for grant in grants:
+        if grant.expires_at is not None and grant.expires_at <= now:
+            continue
+        if not grant.can_maintain:
+            continue
+        node_ids.add(int(grant.org_node_id))
+        if grant.include_descendants:
+            node_ids.update(_descendant_ids(db, [grant.org_node_id]))
 
-    return OrgScope()
+    return OrgScope(node_ids=frozenset(node_ids))
 
 
 def scope_filter(column, scope: OrgScope):

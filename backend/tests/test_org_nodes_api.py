@@ -113,22 +113,34 @@ def test_org_view_only_cannot_edit():
     assert response.status_code == 403
 
 
-def test_subtree_editor_scope_and_anchor():
+def test_node_grant_maintainer_scope():
     db = _db()
     try:
         root = _node(db, "ROOT")
         node_a = _node(db, "A", root.id)
         node_b = _node(db, "B", root.id)
-        role = _role(db, "dept_admin", {"org": ["view", "edit_subtree"]})
-        user = _user(db, "dept1", role, node_a.id)
+        role = _role(db, "org_viewer", {"org": ["view"]})
+        user = _user(db, "dept1", role, None)
+        db.add(UserOrgGrant(
+            user_id=user.id,
+            org_node_id=node_a.id,
+            include_descendants=True,
+            can_view=True,
+            can_maintain=True,
+        ))
+        db.commit()
     finally:
         db.close()
 
     client = _client(user)
     tree = client.get("/org-nodes").json()
     a_payload = _find_node(tree["items"], node_a.id)
-    assert a_payload["editable"] is False
+    # 授权节点本身可维护，含下级后子节点也可维护
+    assert a_payload["editable"] is True
     assert a_payload["can_create_child"] is True
+    b_payload = _find_node(tree["items"], node_b.id)
+    assert b_payload["editable"] is False
+    assert b_payload["can_create_child"] is False
 
     response = client.post("/org-nodes", json={"name": "A-1", "parent_id": node_a.id})
     assert response.status_code == 200
@@ -138,7 +150,7 @@ def test_subtree_editor_scope_and_anchor():
     assert response.status_code == 403
 
     response = client.patch(f"/org-nodes/{node_a.id}", json={"name": "A2"})
-    assert response.status_code == 403
+    assert response.status_code == 200
 
     response = client.patch(f"/org-nodes/{child_id}", json={"name": "A-1-1"})
     assert response.status_code == 200

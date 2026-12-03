@@ -264,6 +264,8 @@ def create_user(
         role=body.role,
         role_id=role_id,
         org_node_id=org_node.id if org_node else None,
+        # 数据范围开关属于敏感配置，非 admin 创建用户时强制关闭
+        org_include_descendants=bool(body.org_include_descendants) if is_admin(current, db) else False,
         data_scope_all=target_is_admin,
         is_active=body.is_active,
         allowed_login_methods=body.allowed_login_methods,
@@ -699,8 +701,13 @@ def update_user(
             db, current, body.org_node_id, required=True
         )
 
+    org_include_provided = "org_include_descendants" in body.model_fields_set
+    if org_include_provided and not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可修改组织数据范围")
+
     update_data = body.model_dump(exclude_unset=True)
     update_data.pop("org_node_id", None)
+    update_data.pop("org_include_descendants", None)
 
     # 用户名可改：统一去空格、校验长度与唯一性（避免数据库唯一约束抛 500）
     if "username" in update_data:
@@ -716,6 +723,8 @@ def update_user(
 
     if org_node is not None:
         user.org_node_id = org_node.id
+    if org_include_provided:
+        user.org_include_descendants = bool(body.org_include_descendants)
 
     # 角色在 admin 与普通角色之间变化时，同步全量范围默认值：
     # 新 admin 默认看全部；降级后关闭全量，避免旧标记继续生效。
@@ -786,7 +795,9 @@ def update_user_org_grants(
 
     node_ids = [item.org_node_id for item in body.grants]
     if len(node_ids) != len(set(node_ids)):
-        raise HTTPException(status_code=400, detail="额外组织节点不能重复")
+        raise HTTPException(status_code=400, detail="节点授权不能重复")
+    if any(not (item.can_view or item.can_maintain) for item in body.grants):
+        raise HTTPException(status_code=400, detail="每条授权至少选择「查看数据」或「维护节点」")
     if node_ids:
         nodes = db.query(OrgNode).filter(OrgNode.id.in_(node_ids)).all()
         nodes_map = {node.id: node for node in nodes}
@@ -803,6 +814,8 @@ def update_user_org_grants(
             user_id=user_id,
             org_node_id=item.org_node_id,
             include_descendants=item.include_descendants,
+            can_view=item.can_view,
+            can_maintain=item.can_maintain,
             granted_by=current.id,
             reason=item.reason,
             expires_at=_to_beijing_naive(item.expires_at),
@@ -822,6 +835,8 @@ def update_user_org_grants(
             {
                 "org_node_id": item.org_node_id,
                 "include_descendants": item.include_descendants,
+                "can_view": item.can_view,
+                "can_maintain": item.can_maintain,
                 "reason": item.reason,
                 "expires_at": to_beijing_iso(_to_beijing_naive(item.expires_at)),
             }
@@ -887,6 +902,8 @@ def _org_grant_items(db: Session, user_id: int) -> list[dict]:
             "org_node_id": grant.org_node_id,
             "org_node_name": nodes_map.get(grant.org_node_id).name if nodes_map.get(grant.org_node_id) else None,
             "include_descendants": grant.include_descendants,
+            "can_view": grant.can_view,
+            "can_maintain": grant.can_maintain,
             "reason": grant.reason,
             "expires_at": to_beijing_iso(grant.expires_at),
             "granted_by": grant.granted_by,

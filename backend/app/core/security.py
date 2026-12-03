@@ -805,7 +805,17 @@ def run_lightweight_migrations(engine) -> None:
             "users",
             {
                 "org_node_id": "INTEGER",
+                "org_include_descendants": "BOOLEAN NOT NULL DEFAULT FALSE",
                 "data_scope_all": "BOOLEAN NOT NULL DEFAULT FALSE",
+            },
+        )
+        # user_org_grants 增加节点级能力开关：查看数据 / 维护节点
+        ensure_columns(
+            engine,
+            "user_org_grants",
+            {
+                "can_view": "BOOLEAN NOT NULL DEFAULT TRUE",
+                "can_maintain": "BOOLEAN NOT NULL DEFAULT FALSE",
             },
         )
         # resource_shares 表新增权限级别字段（view/edit）

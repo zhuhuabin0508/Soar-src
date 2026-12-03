@@ -1,9 +1,12 @@
 """组织架构 API。
 
-维护全平台唯一的组织树。权限分三档：
+维护全平台唯一的组织树。角色权限只分两档：
 - ``org:view``：查看整棵树；
-- ``org:edit``：全局维护（新增、改名、排序、停用、调整上级）；
-- ``org:edit_subtree``：只维护自己所属节点及其下级，不能改锚点、不能移动节点。
+- ``org:edit``：全局维护（新增、改名、排序、停用、调整上级）。
+
+节点级维护权在用户管理里按授权配置（``user_org_grants.can_maintain``，
+可选含下级），接口按维护范围实时计算每个节点的 ``editable`` /
+``can_create_child``。
 """
 import logging
 from typing import Literal
@@ -117,30 +120,15 @@ def _would_create_cycle(db: Session, node_id: int, new_parent_id: int | None) ->
     return False
 
 
-def _anchor_active(db: Session, scope: OrgScope) -> bool:
-    if scope.all or scope.root_node_id is None:
-        return False
-    anchor = db.query(OrgNode).filter(OrgNode.id == scope.root_node_id).first()
-    return bool(anchor and anchor.status == "active")
+def _can_edit_node(node: OrgNode, scope: OrgScope) -> bool:
+    return scope.all or node.id in scope.node_ids
 
 
-def _can_edit_node(node: OrgNode, scope: OrgScope, anchor_active: bool) -> bool:
-    if scope.all:
-        return True
-    if scope.root_node_id is None or not anchor_active:
-        return False
-    return node.id in scope.node_ids and node.id != scope.root_node_id
+def _can_create_child(node: OrgNode, scope: OrgScope) -> bool:
+    return scope.all or node.id in scope.node_ids
 
 
-def _can_create_child(node: OrgNode, scope: OrgScope, anchor_active: bool) -> bool:
-    if scope.all:
-        return True
-    if scope.root_node_id is None or not anchor_active:
-        return False
-    return node.id in scope.node_ids
-
-
-def _node_payload(node: OrgNode, scope: OrgScope, anchor_active: bool) -> dict:
+def _node_payload(node: OrgNode, scope: OrgScope) -> dict:
     return {
         "id": node.id,
         "parent_id": node.parent_id,
@@ -150,15 +138,14 @@ def _node_payload(node: OrgNode, scope: OrgScope, anchor_active: bool) -> dict:
         "sort_order": node.sort_order,
         "created_at": to_beijing_iso(node.created_at),
         "updated_at": to_beijing_iso(node.updated_at),
-        "editable": _can_edit_node(node, scope, anchor_active),
-        "can_create_child": _can_create_child(node, scope, anchor_active),
+        "editable": _can_edit_node(node, scope),
+        "can_create_child": _can_create_child(node, scope),
     }
 
 
 def _scope_payload(scope: OrgScope) -> dict:
     return {
         "all": scope.all,
-        "root_node_id": scope.root_node_id,
         "node_ids": sorted(scope.node_ids),
     }
 
@@ -190,7 +177,6 @@ def list_org_nodes(
 ) -> dict:
     """返回整棵树（含停用节点），每个节点带 editable / can_create_child。"""
     scope = resolve_org_maintain_scope(db, current)
-    anchor_active = _anchor_active(db, scope)
     nodes = db.query(OrgNode).order_by(OrgNode.sort_order, OrgNode.id).all()
     node_ids = {node.id for node in nodes}
     children: dict[int | None, list[OrgNode]] = {}
@@ -204,7 +190,7 @@ def list_org_nodes(
             if node.id in seen:
                 continue
             seen.add(node.id)
-            payload = _node_payload(node, scope, anchor_active)
+            payload = _node_payload(node, scope)
             payload["children"] = build(node.id, seen)
             result.append(payload)
         return result
@@ -225,6 +211,7 @@ def org_node_options(
             ("org", "view"),
             ("user", "edit"),
             ("asset_list", "view"),
+            ("asset_department", "view"),
         )
     ),
 ) -> dict:
@@ -258,12 +245,10 @@ def create_org_node(
     body: OrgNodeCreate,
     request: Request,
     db: Session = Depends(get_db),
-    current: User = Depends(
-        require_any_permission(("org", "edit"), ("org", "edit_subtree"))
-    ),
+    current: User = Depends(require_permission("org", "view")),
 ) -> dict:
     scope = resolve_org_maintain_scope(db, current)
-    if not scope.all and scope.root_node_id is None:
+    if not scope.all and not scope.node_ids:
         raise HTTPException(status_code=403, detail="没有组织架构维护权限")
 
     parent: OrgNode | None = None
@@ -307,7 +292,7 @@ def create_org_node(
         {"name": node.name, "code": node.code, "parent_id": node.parent_id},
     )
     db.commit()
-    return _node_payload(node, scope, _anchor_active(db, scope))
+    return _node_payload(node, scope)
 
 
 @router.patch("/{node_id}")
@@ -316,25 +301,17 @@ def update_org_node(
     body: OrgNodeUpdate,
     request: Request,
     db: Session = Depends(get_db),
-    current: User = Depends(
-        require_any_permission(("org", "edit"), ("org", "edit_subtree"))
-    ),
+    current: User = Depends(require_permission("org", "view")),
 ) -> dict:
     node = db.query(OrgNode).filter(OrgNode.id == node_id).first()
     if node is None:
         raise HTTPException(status_code=404, detail="组织节点不存在")
 
     scope = resolve_org_maintain_scope(db, current)
-    anchor_active = _anchor_active(db, scope)
-    if not scope.all:
-        if scope.root_node_id is None or node.id not in scope.node_ids:
-            raise HTTPException(status_code=403, detail="组织节点不在维护范围内")
-        if node.id == scope.root_node_id:
-            raise HTTPException(status_code=403, detail="不能修改维护范围的锚点节点")
-        if not anchor_active:
-            raise HTTPException(status_code=403, detail="锚点节点已停用，当前为只读")
-        if "parent_id" in body.model_fields_set:
-            raise HTTPException(status_code=403, detail="子树维护者不能调整上级节点")
+    if not scope.all and node.id not in scope.node_ids:
+        raise HTTPException(status_code=403, detail="组织节点不在维护范围内")
+    if not scope.all and "parent_id" in body.model_fields_set:
+        raise HTTPException(status_code=403, detail="只有全局维护者可以调整上级节点")
 
     fields_set = body.model_fields_set
     old_data = {
@@ -404,4 +381,4 @@ def update_org_node(
         }},
     )
     db.commit()
-    return _node_payload(node, scope, anchor_active)
+    return _node_payload(node, scope)
