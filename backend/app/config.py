@@ -44,6 +44,8 @@ class Settings(BaseSettings):
     DASHBOARD_BACKEND_REFRESH: bool = True
     # 资产清单匹配索引：Redis 版本号 + 快照，减少多 worker 各自全表 SELECT
     ASSET_INDEX_REDIS_ENABLED: bool = True
+    # 统一资产：多来源归集暂缓，默认关闭（隐藏入口并停止自动/定时归集）
+    UNIFIED_ASSET_ENABLED: bool = False
     # 日汇总表：Beat 滚动重算，大屏聚合优先读表
     DAILY_STATS_ENABLED: bool = True
     DAILY_STATS_ROLLUP_DAYS: int = 8

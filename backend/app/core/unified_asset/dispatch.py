@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import logging
 
+from app.config import settings
+
 logger = logging.getLogger(__name__)
 
 
@@ -14,6 +16,9 @@ def dispatch_reconcile_after_sync(
     trigger: str = "after_sync",
 ) -> None:
     """失败仅记日志，不阻断上游同步响应。"""
+    if not settings.UNIFIED_ASSET_ENABLED:
+        logger.debug("统一资产归集未启用，跳过派发 source_types=%s", source_types)
+        return
     from app.tasks.unified_asset_tasks import reconcile_unified_assets_task
 
     try:
