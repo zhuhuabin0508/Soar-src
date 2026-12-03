@@ -267,24 +267,18 @@ def download_import_template(
     )
 
 
-@router.get("/import-options")
-def department_asset_import_options(
-    db: Session = Depends(get_db),
-    current: User = Depends(require_permission("asset_department", "import")),
-) -> dict:
-    """导入目标节点选项：只返回当前操作人数据范围内的活跃节点。
-
-    - 超管/全量范围：整棵树；
-    - 普通用户：所属节点（勾选含下级时含全部下级）+ 被授权的节点，
-      可以选自己的下级节点导入，但不能选其他部门。
-    """
+def _visible_org_nodes(db: Session, current: User) -> list[OrgNode]:
+    """当前操作人数据范围内的活跃节点（超管/全量为整棵树）。"""
     scope = resolve_org_scope(db, current)
     query = db.query(OrgNode).filter(OrgNode.status == "active")
     if not scope.all:
         if not scope.node_ids:
-            return {"items": []}
+            return []
         query = query.filter(OrgNode.id.in_(scope.node_ids))
-    nodes = query.order_by(OrgNode.sort_order, OrgNode.id).all()
+    return query.order_by(OrgNode.sort_order, OrgNode.id).all()
+
+
+def _org_options_payload(nodes: list[OrgNode]) -> dict:
     return {
         "items": [
             {
@@ -296,6 +290,29 @@ def department_asset_import_options(
             for node in nodes
         ]
     }
+
+
+@router.get("/org-options")
+def department_asset_org_options(
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_department", "view")),
+) -> dict:
+    """部门资产页面使用的节点选项：只返回数据范围内可见的活跃节点。
+
+    - 归宿多个节点（含授权节点）的用户：返回所有可见节点；
+    - 只有本节点、没有「含下级」的用户：只返回本节点，不返回下级；
+    - 超管/全量范围：整棵树。
+    """
+    return _org_options_payload(_visible_org_nodes(db, current))
+
+
+@router.get("/import-options")
+def department_asset_import_options(
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_department", "import")),
+) -> dict:
+    """导入目标节点选项：与页面节点选项同口径，只返回数据范围内活跃节点。"""
+    return _org_options_payload(_visible_org_nodes(db, current))
 
 
 def _decode_import_text(raw: bytes) -> str:

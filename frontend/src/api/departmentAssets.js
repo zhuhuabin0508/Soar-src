@@ -45,6 +45,8 @@ export const departmentAssetsApi = {
   remove: (id) => request(`/department-assets/${id}`, { method: 'DELETE' }),
   // 导入模板（CSV）
   downloadTemplate: () => downloadBlob('/department-assets/import-template', 'department_assets_template.csv'),
+  // 页面节点选项（仅返回当前操作人数据权限内的活跃节点）
+  orgOptions: () => request('/department-assets/org-options'),
   // 导入目标节点（仅返回当前操作人有数据权限的活跃节点）
   importOptions: () => request('/department-assets/import-options'),
   // 导入（CSV/XLSX/XLS）；orgNodeId 为统一落库的组织节点，行内「组织节点」列优先

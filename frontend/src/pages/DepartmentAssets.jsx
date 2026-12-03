@@ -3,7 +3,6 @@ import {
   Building2, Download, FileSpreadsheet, Pencil, Plus, RefreshCw, Trash2, Upload, X,
 } from 'lucide-react'
 import { departmentAssetsApi } from '../api/departmentAssets'
-import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
 import { confirm } from '../components/ConfirmDialog'
 import { toast } from '../store/toastStore'
@@ -224,7 +223,8 @@ export default function DepartmentAssets() {
   useEffect(() => { load() }, [load])
 
   useEffect(() => {
-    orgNodesApi.options()
+    // 节点选项按当前用户数据范围返回（多节点授权返回多个，仅本节点则只有本节点）
+    departmentAssetsApi.orgOptions()
       .then((res) => setOrgNodes(Array.isArray(res?.items) ? res.items : []))
       .catch(() => {})
   }, [])

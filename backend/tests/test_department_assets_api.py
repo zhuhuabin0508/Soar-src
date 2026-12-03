@@ -308,6 +308,44 @@ def test_list_filter_parent_includes_descendants():
     assert {item["asset_name"] for item in root_items} == {"子节点资产", "B节点资产"}
 
 
+def test_org_options_respects_data_scope():
+    """页面节点下拉：仅本节点 / 含下级 / 多节点授权分别返回正确集合。"""
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        node_a = _node(db, "A", root.id)
+        child = _node(db, "A-1", node_a.id)
+        node_b = _node(db, "B", root.id)
+        node_c = _node(db, "C", root.id)
+        role = _role(db, "viewer_role", {"asset_department": ["view"]})
+        own_only = _user(db, "own_only", role, node_a.id)
+        with_sub = _user(
+            db, "with_sub", role, node_a.id, include_descendants=True,
+        )
+        multi = _user(db, "multi", role, node_a.id)
+        db.add(UserOrgGrant(
+            user_id=multi.id,
+            org_node_id=node_c.id,
+            can_view=True,
+            can_maintain=False,
+        ))
+        admin_role = _role(db, "admin_role", {"asset_department": ["view"]})
+        admin = _user(db, "admin", admin_role, root.id, admin=True)
+        db.commit()
+    finally:
+        db.close()
+
+    def ids(user):
+        client = _client(user)
+        items = client.get("/department-assets/org-options").json()["items"]
+        return {item["id"] for item in items}
+
+    assert ids(own_only) == {node_a.id}
+    assert ids(with_sub) == {node_a.id, child.id}
+    assert ids(multi) == {node_a.id, node_c.id}
+    assert {root.id, node_a.id, child.id, node_b.id, node_c.id} <= ids(admin)
+
+
 def test_import_permission_denied_without_import():
     db = _db()
     try:
