@@ -64,7 +64,7 @@ function getFieldValue(rec, fdef) {
 // 动态表单字段渲染
 // text / ip / cidr / textarea 均使用 AutoGrowTextarea：内容一长普通 input 只能
 // 横向滚动看不全，自适应框体 + 自动换行后长内容（多 IP 列表、长描述）完整可见。
-function FieldInput({ fdef, value, onChange, fieldOptions, invalid, onBlur }) {
+function FieldInput({ fdef, value, onChange, invalid, onBlur }) {
   const ftype = fdef.type || 'text'
   const placeholder = fdef.placeholder || ''
   if (ftype === 'select') {
@@ -109,7 +109,7 @@ function FieldInput({ fdef, value, onChange, fieldOptions, invalid, onBlur }) {
 }
 
 // ===== 动态表单弹窗 =====
-function AssetFormModal({ open, template, templates, initial, onClose, onSubmit, fieldOptions, orgNodes }) {
+function AssetFormModal({ open, template, templates, initial, onClose, onSubmit, orgNodes }) {
   const [fields, setFields] = useState({})
   const [tagIds, setTagIds] = useState([])
   const [tags, setTags] = useState([])
@@ -235,7 +235,6 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
                 const msg = validateIPExpression(fields[f.key], f.label || f.key)
                 setFieldErrors((p) => ({ ...p, [f.key]: msg || '' }))
               }}
-              fieldOptions={fieldOptions}
             />
             {fieldErrors[f.key] && (
               <div className="mt-1 text-xs text-destructive">{fieldErrors[f.key]}</div>
@@ -1974,7 +1973,6 @@ export default function AssetList() {
         initial={editing}
         onClose={() => { setFormOpen(false); setEditing(null) }}
         onSubmit={handleSubmit}
-        fieldOptions={fieldOptions}
         orgNodes={orgNodes}
       />
 

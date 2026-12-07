@@ -387,7 +387,7 @@ class HermesToolEngine:
             return
         from app.agent.tool_builders import _build_asset_tool
 
-        asset_tool = _build_asset_tool()
+        asset_tool = _build_asset_tool(user_id=self.user_id)
         if asset_tool is not None:
             self._registry["search_assets"] = ToolEntry(
                 name="search_assets",

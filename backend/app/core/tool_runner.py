@@ -2115,15 +2115,23 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 仍引用 enabled_asset_types 传参；该参数现已被 execute_search_assets 忽略）
     namespace["enabled_asset_types"] = []
     try:
+        from functools import partial as _scope_partial
+
         from app.agent.decision import execute_search_assets
 
-        namespace["run_search_assets"] = execute_search_assets
+        # 绑定调用人：资产清单按调用人组织范围过滤（无调用人时清单为空并说明原因）
+        namespace["run_search_assets"] = _scope_partial(execute_search_assets, user_id=user_id)
     except ImportError:  # pragma: no cover
         logger.debug("decision 未安装，工具命名空间不注入 run_search_assets")
     try:
+        from functools import partial as _scope_partial
+
         from app.agent.discovery_search import execute_search_discovered_assets
 
-        namespace["run_search_discovered_assets"] = execute_search_discovered_assets
+        # 绑定调用人：工具内只校验 asset_discovery:view，不按组织树过滤
+        namespace["run_search_discovered_assets"] = _scope_partial(
+            execute_search_discovered_assets, user_id=user_id
+        )
     except ImportError:  # pragma: no cover
         logger.debug("discovery_search 未安装，工具命名空间不注入 run_search_discovered_assets")
 
@@ -2179,6 +2187,90 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 当前对话用户 ID：供工具生成文件归属 created_by（双层隔离）
     namespace["current_user_id"] = user_id
 
+    # 资产类沙箱工具统一门禁：注入按调用人实时计算的资产数据范围与写入节点解析。
+    # 沙箱禁止 import，工具代码只能调用这里注入的辅助函数。
+    if (getattr(tool, "category", "") or "") == "asset":
+        from app.core.data_scope import resolve_org_scope
+        from app.database import SessionLocal as _AssetSession
+        from app.dependencies import has_permission_for_user, resolve_role_names
+        from app.models.org_node import OrgNode as _OrgNode
+        from app.models.user import User as _User
+
+        def get_asset_scope() -> dict:
+            """当前调用人的资产清单范围（实时计算，含组织节点名称）。"""
+            if not user_id:
+                return {
+                    "user_id": None, "all": False, "node_ids": [], "roles": [],
+                    "can_view": False, "org_names": {},
+                    "error": "缺少调用人（current_user_id），无法访问资产清单",
+                }
+            db = _AssetSession()
+            try:
+                u = db.query(_User).filter(_User.id == int(user_id)).first()
+                if u is None or not getattr(u, "is_active", False):
+                    return {
+                        "user_id": user_id, "all": False, "node_ids": [], "roles": [],
+                        "can_view": False, "org_names": {},
+                        "error": "调用人不存在或已停用，无法访问资产清单",
+                    }
+                roles = sorted(resolve_role_names(u, db))
+                can_view = has_permission_for_user(db, u, "asset_list", "view")
+                scope = resolve_org_scope(db, u)
+                node_ids = set(scope.node_ids)
+                if u.org_node_id:
+                    node_ids.add(int(u.org_node_id))
+                org_names: dict[int, str] = {}
+                if node_ids:
+                    org_names = {
+                        int(nid): name
+                        for nid, name in db.query(_OrgNode.id, _OrgNode.name)
+                        .filter(_OrgNode.id.in_(node_ids))
+                    }
+                return {
+                    "user_id": u.id,
+                    "all": bool(scope.all),
+                    "node_ids": sorted(scope.node_ids),
+                    "roles": roles,
+                    "can_view": bool(can_view),
+                    "org_names": org_names,
+                    "error": None if can_view else "当前账号没有资产清单查看权限",
+                }
+            finally:
+                db.close()
+
+        def resolve_asset_write_node_id() -> dict:
+            """资产写入的默认组织节点：所属节点；admin 无节点时用根节点。"""
+            scope_info = get_asset_scope()
+            if scope_info.get("error"):
+                return {"error": scope_info["error"]}
+            if not user_id:
+                return {"error": "缺少调用人（current_user_id），不能写入资产"}
+            db = _AssetSession()
+            try:
+                u = db.query(_User).filter(_User.id == int(user_id)).first()
+                if u is None:
+                    return {"error": "调用人不存在，不能写入资产"}
+                if u.org_node_id is not None:
+                    node = db.query(_OrgNode).filter(_OrgNode.id == int(u.org_node_id)).first()
+                    if node is None or node.status != "active":
+                        return {"error": "所属组织节点不存在或已停用"}
+                    return {"node_id": node.id, "org_name": node.name}
+                if scope_info.get("all"):
+                    root = (
+                        db.query(_OrgNode)
+                        .filter(_OrgNode.parent_id.is_(None))
+                        .order_by(_OrgNode.id)
+                        .first()
+                    )
+                    if root is not None:
+                        return {"node_id": root.id, "org_name": root.name}
+                return {"error": "当前账号没有所属组织节点，不能写入资产"}
+            finally:
+                db.close()
+
+        namespace["get_asset_scope"] = get_asset_scope
+        namespace["resolve_asset_write_node_id"] = resolve_asset_write_node_id
+
     try:
         exec(compile(code, f"<tool:{name}>", "exec"), namespace)  # noqa: S102
     except Exception as exc:
@@ -2195,7 +2287,10 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
 
 
 async def run_tool(
-    tool, parameters: dict, log_handler: LogHandler | None = None
+    tool,
+    parameters: dict,
+    log_handler: LogHandler | None = None,
+    user_id: int | None = None,
 ) -> dict:
     """执行工具的 ``run(**parameters)`` 并返回结果。
 
@@ -2221,7 +2316,7 @@ async def run_tool(
         params[_LOG_HANDLER_KWARG] = log_handler
     logger.info("执行工具: name=%s, params=%s", name, parameters)
     try:
-        run_fn = load_tool_function(tool)
+        run_fn = load_tool_function(tool, user_id=user_id)
         result = await run_fn(**params)
         logger.info("工具执行成功: name=%s, result=%s", name, result)
         return {"result": result}

@@ -381,7 +381,33 @@ async def execute_search_discovered_assets(
     keyword: str = "",
     resource_type: str = "",
     limit: int = _DEFAULT_LIMIT,
+    user_id: int | None = None,
 ) -> dict:
+    """检索资产发现原始数据（接口同步数据，不按组织树过滤）。
+
+    只校验调用人的 ``asset_discovery:view`` 功能权限；无调用人时返回空结果
+    并说明原因，避免智能体绕过登录身份读取数据。
+    """
+    if not user_id:
+        return {
+            "error": "缺少调用人（current_user_id），无法检索资产发现",
+            "count": 0,
+            "assets": [],
+        }
+    from app.database import SessionLocal
+    from app.dependencies import has_permission_for_user
+    from app.models.user import User
+
+    db = SessionLocal()
+    try:
+        user = db.query(User).filter(User.id == int(user_id)).first()
+        if user is None or not getattr(user, "is_active", False):
+            return {"error": "调用人不存在或已停用，无法检索资产发现", "count": 0, "assets": []}
+        if not has_permission_for_user(db, user, "asset_discovery", "view"):
+            return {"error": "当前账号没有资产发现查看权限", "count": 0, "assets": []}
+    finally:
+        db.close()
+
     text_keyword = (keyword or "").strip()
     if not text_keyword:
         return {"error": "请提供 IP、CMDB ID、实例名或部门", "count": 0, "assets": []}
