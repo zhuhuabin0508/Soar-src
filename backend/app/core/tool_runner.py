@@ -2134,6 +2134,17 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         )
     except ImportError:  # pragma: no cover
         logger.debug("discovery_search 未安装，工具命名空间不注入 run_search_discovered_assets")
+    try:
+        from functools import partial as _scope_partial
+
+        from app.agent.department_asset_search import execute_search_department_assets
+
+        # 绑定调用人：部门资产台账按 asset_department:view + 组织范围过滤
+        namespace["run_search_department_assets"] = _scope_partial(
+            execute_search_department_assets, user_id=user_id
+        )
+    except ImportError:  # pragma: no cover
+        logger.debug("department_asset_search 未安装，工具命名空间不注入 run_search_department_assets")
 
     # 数据库访问注入：允许工具查询已封禁 IP 表（query_banned_ip 等只读场景）
     # 注意：智能体只做研判与建议，不提供任何写入封禁记录的能力（record_ban 已禁用，
