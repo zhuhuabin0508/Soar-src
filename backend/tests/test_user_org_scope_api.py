@@ -105,7 +105,7 @@ def _setup_users():
         root = _node(db, "ROOT")
         node_a = _node(db, "A", root.id)
         node_b = _node(db, "B", root.id)
-        admin_role = _role(db, "admin", {"user": ["view", "edit"], "role": ["view"]})
+        admin_role = _role(db, "admin", {"user": ["view", "edit", "delete"], "role": ["view"]})
         manager_role = _role(db, "user_manager", {"user": ["view", "edit"]})
         admin = _user(db, "admin", admin_role, root.id, is_admin_role=True)
         manager = _user(db, "manager", manager_role, node_a.id)
@@ -250,3 +250,34 @@ def test_admin_can_toggle_data_scope_all():
 
     response = client.patch(f"/users/{target.id}/data-scope-all", json={"data_scope_all": True})
     assert response.status_code == 400
+
+
+def test_delete_user_purges_org_grants():
+    """删除用户时同步清理其节点授权，避免孤儿授权阻塞组织节点删除。"""
+    admin, _, target, _, node_a, _ = _setup_users()
+    db = _db()
+    try:
+        db.add(UserOrgGrant(
+            user_id=target.id,
+            org_node_id=node_a.id,
+            can_view=True,
+            can_maintain=False,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    client = _client(admin)
+    response = client.delete(f"/users/{target.id}")
+    assert response.status_code == 204, response.text
+
+    db = _db()
+    try:
+        left = (
+            db.query(UserOrgGrant)
+            .filter(UserOrgGrant.user_id == target.id)
+            .count()
+        )
+    finally:
+        db.close()
+    assert left == 0

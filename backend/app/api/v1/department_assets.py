@@ -14,7 +14,7 @@ import io
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import or_
+from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
@@ -83,6 +83,10 @@ _MAX_LENGTHS = {
     "remark": 4000,
 }
 
+# 单次导入上限：避免超大文件/超长事务拖垮服务
+_MAX_IMPORT_BYTES = 20 * 1024 * 1024
+_MAX_IMPORT_ROWS = 5000
+
 
 class DepartmentAssetIn(BaseModel):
     """新建/更新部门资产请求体。"""
@@ -142,7 +146,7 @@ def _resolve_org_node(db: Session, user: User, requested_node_id: int | None) ->
     if scope.all:
         root = (
             db.query(OrgNode)
-            .filter(OrgNode.parent_id.is_(None))
+            .filter(OrgNode.parent_id.is_(None), OrgNode.status == "active")
             .order_by(OrgNode.id)
             .first()
         )
@@ -245,12 +249,9 @@ def download_import_template(
     output.write("\ufeff")  # BOM for Excel
     writer = csv.writer(output)
     writer.writerow(["组织节点", "序号"] + list(FIELD_LABELS.values()))
-    first_node = (
-        db.query(OrgNode)
-        .filter(OrgNode.status == "active")
-        .order_by(OrgNode.sort_order, OrgNode.id)
-        .first()
-    )
+    # 示例节点只用调用人数据范围内可见的活跃节点，避免泄露范围外组织名称
+    visible_nodes = _visible_org_nodes(db, current)
+    first_node = visible_nodes[0] if visible_nodes else None
     org_example = (first_node.code or first_node.name) if first_node else ""
     writer.writerow(
         [org_example, "1", "示例系统", "示例子系统", "生产", "示例资产", "192.0.2.10",
@@ -334,34 +335,40 @@ def _parse_import_file(filename: str, raw: bytes) -> list[dict]:
         from openpyxl import load_workbook
 
         wb = load_workbook(io.BytesIO(raw), read_only=True, data_only=True)
-        ws = wb.active
-        rows_iter = ws.iter_rows(values_only=True)
         try:
-            headers = [str(h).strip() if h is not None else "" for h in next(rows_iter)]
-        except StopIteration:
-            return []
-        result = []
-        for row in rows_iter:
-            result.append({
-                headers[i]: (row[i] if i < len(row) and row[i] is not None else "")
-                for i in range(len(headers)) if headers[i]
-            })
-        return result
+            ws = wb.active
+            rows_iter = ws.iter_rows(values_only=True)
+            try:
+                headers = [str(h).strip() if h is not None else "" for h in next(rows_iter)]
+            except StopIteration:
+                return []
+            result = []
+            for row in rows_iter:
+                result.append({
+                    headers[i]: (row[i] if i < len(row) and row[i] is not None else "")
+                    for i in range(len(headers)) if headers[i]
+                })
+            return result
+        finally:
+            wb.close()
     if name.endswith(".xls"):
         import xlrd
 
         book = xlrd.open_workbook(file_contents=raw)
-        sheet = book.sheet_by_index(0)
-        if sheet.nrows == 0:
-            return []
-        headers = [str(sheet.cell_value(0, c)).strip() for c in range(sheet.ncols)]
-        result = []
-        for r in range(1, sheet.nrows):
-            result.append({
-                headers[c]: sheet.cell_value(r, c) if c < sheet.ncols else ""
-                for c in range(len(headers)) if headers[c]
-            })
-        return result
+        try:
+            sheet = book.sheet_by_index(0)
+            if sheet.nrows == 0:
+                return []
+            headers = [str(sheet.cell_value(0, c)).strip() for c in range(sheet.ncols)]
+            result = []
+            for r in range(1, sheet.nrows):
+                result.append({
+                    headers[c]: sheet.cell_value(r, c) if c < sheet.ncols else ""
+                    for c in range(len(headers)) if headers[c]
+                })
+            return result
+        finally:
+            book.release_resources()
     raise ValueError(f"不支持的文件类型: {filename}（仅支持 .csv/.xlsx/.xls）")
 
 
@@ -369,10 +376,16 @@ def _match_org_node(db: Session, raw_value: str) -> OrgNode:
     value = (raw_value or "").strip()
     if not value:
         raise ValueError("组织节点为空")
+    lowered = value.lower()
     node = (
         db.query(OrgNode)
         .filter(OrgNode.status == "active")
-        .filter((OrgNode.code == value) | (OrgNode.name == value))
+        .filter(
+            or_(
+                func.lower(OrgNode.code) == lowered,
+                func.lower(OrgNode.name) == lowered,
+            )
+        )
         .first()
     )
     if node is None:
@@ -398,11 +411,27 @@ async def import_department_assets(
     调用人所属节点。超管可在导入时指定任意部门，普通用户只能选自己的范围。
     单行失败不影响其他行，返回成功数与失败明细。
     """
+    # 先按 UploadFile 已统计的大小拦截，避免把超大文件整体读入内存
+    if getattr(file, "size", None) is not None and file.size > _MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件超过 {_MAX_IMPORT_BYTES // (1024 * 1024)}MB 上限，请拆分后导入",
+        )
     raw = await file.read()
+    if len(raw) > _MAX_IMPORT_BYTES:
+        raise HTTPException(
+            status_code=413,
+            detail=f"文件超过 {_MAX_IMPORT_BYTES // (1024 * 1024)}MB 上限，请拆分后导入",
+        )
     try:
         rows = _parse_import_file(file.filename or "", raw)
     except ValueError as exc:
         raise HTTPException(status_code=400, detail=str(exc)) from exc
+    if len(rows) > _MAX_IMPORT_ROWS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"单次最多导入 {_MAX_IMPORT_ROWS} 行（当前 {len(rows)} 行），请拆分后导入",
+        )
 
     scope = resolve_org_scope(db, current)
     default_node_id: int | None
@@ -438,6 +467,14 @@ async def import_department_assets(
         values = {key: _clean(mapped.get(key)) for key in FIELD_LABELS}
         if not any(values.values()):
             continue  # 空行
+        overlong = [
+            f"{FIELD_LABELS[key]}超长（最多 {_MAX_LENGTHS[key]} 字符）"
+            for key, value in values.items()
+            if value is not None and key in _MAX_LENGTHS and len(value) > _MAX_LENGTHS[key]
+        ]
+        if overlong:
+            errors.append({"row": index, "message": "；".join(overlong)})
+            continue
         if not values.get("asset_name") and not values.get("ip"):
             errors.append({"row": index, "message": "资产名称和 IP 至少填写一项"})
             continue

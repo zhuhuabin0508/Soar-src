@@ -974,6 +974,10 @@ def delete_user(
         db, inspector, TicketCc,
         TicketCc.target_type == "user", TicketCc.target_id == user_id,
     )
+    # 节点授权随用户删除清理：避免孤儿授权让组织节点无法删除
+    purged += _purge_if_table_exists(
+        db, inspector, UserOrgGrant, UserOrgGrant.user_id == user_id
+    )
 
     # 反馈记录属于业务数据需保留：清空该用户的处理人，避免继续指向已删除账号
     if inspector.has_table(Feedback.__tablename__):

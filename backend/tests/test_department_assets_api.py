@@ -360,3 +360,55 @@ def test_import_permission_denied_without_import():
         files={"file": ("dept.csv", io.BytesIO(b"asset_name\nx\n"), "text/csv")},
     )
     assert response.status_code == 403
+
+
+def test_import_overlong_field_row_fails_without_aborting_others():
+    """字段超长只让该行失败，其他行继续导入，不整批 500。"""
+    _, _, _, user_a, _, _, _ = _setup()
+    client = _client(user_a)
+    long_remark = "x" * 4001
+    csv_content = (
+        "系统名称,资产名称,IP,备注\n"
+        "系统1,正常资产,10.0.0.31,ok\n"
+        f"系统2,超长资产,10.0.0.32,{long_remark}\n"
+    )
+    response = client.post(
+        "/department-assets/import",
+        files={"file": ("dept.csv", io.BytesIO(csv_content.encode("utf-8")), "text/csv")},
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["success"] == 1
+    assert body["failed"] == 1
+    assert "备注超长" in body["errors"][0]["message"]
+
+
+def test_import_rejects_oversized_file(monkeypatch):
+    """超过大小上限直接 413，不进入逐行解析。"""
+    from app.api.v1 import department_assets as module
+
+    _, _, _, user_a, _, _, _ = _setup()
+    monkeypatch.setattr(module, "_MAX_IMPORT_BYTES", 50)
+    client = _client(user_a)
+    csv_content = "资产名称,IP\n" + ("x" * 100) + ",10.0.0.41\n"
+    response = client.post(
+        "/department-assets/import",
+        files={"file": ("dept.csv", io.BytesIO(csv_content.encode("utf-8")), "text/csv")},
+    )
+    assert response.status_code == 413
+
+
+def test_import_rejects_too_many_rows(monkeypatch):
+    """超过行数上限直接 400，避免长事务。"""
+    from app.api.v1 import department_assets as module
+
+    _, _, _, user_a, _, _, _ = _setup()
+    monkeypatch.setattr(module, "_MAX_IMPORT_ROWS", 1)
+    client = _client(user_a)
+    csv_content = "资产名称,IP\n资产1,10.0.0.51\n资产2,10.0.0.52\n"
+    response = client.post(
+        "/department-assets/import",
+        files={"file": ("dept.csv", io.BytesIO(csv_content.encode("utf-8")), "text/csv")},
+    )
+    assert response.status_code == 400
+    assert "最多导入" in response.json()["detail"]
