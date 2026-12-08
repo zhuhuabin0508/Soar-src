@@ -1259,14 +1259,16 @@ def create_ticket(
 
     end = is_end_node(target)
     # 自动研判：对 src_ip/dst_ip 全部有效 IP 做资产匹配 + 威胁情报 + 智能体
-    # 研判（按字段开关，失败不阻塞发起）；IP 数 > 同步阈值时返回 pending
-    # 占位（bg_plan 非空），工单落库后由后台线程补全
+    # 研判（按字段开关，失败不阻塞发起）。发起链路强制后台：这里只生成
+    # pending 占位与后台计划，工单先落库返回，外部接口查询由后台线程补全，
+    # 避免知道创宇/360 等情报接口不可达时把提交卡在串行 HTTP 超时上
     enrichment = None
     enrich_bg_plan = None
     enrich_agent_ips: list[str] = []
     try:
         enrichment, enrich_bg_plan, enrich_agent_ips = build_ticket_enrichment(
-            db, start_node.get("fields") or [], values, title=body.title
+            db, start_node.get("fields") or [], values, title=body.title,
+            force_background=True,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("工单自动研判失败（忽略，不阻塞发起）: %s", exc)
@@ -1363,10 +1365,10 @@ def create_ticket(
     db.commit()
     db.refresh(ticket)
     # 自动研判后台异步执行（不阻塞发起，完成后回写 enrichment_data）：
-    # - IP 数超同步阈值：enrichment 后台线程先补全资产/情报（bg_plan 内
-    #   含 agent 标记，worker 完成后同线程链式执行智能体研判，避免双线
-    #   程并发回写相互覆盖）；
-    # - 同步路径：仅智能体研判（LLM 耗时）转后台线程。
+    # - 发起链路固定后台：enrichment 后台线程补全资产/情报（bg_plan 内含
+    #   agent 标记，worker 完成后同线程链式执行智能体研判，避免双线程
+    #   并发回写相互覆盖）；
+    # - 兜底：同步构建路径（其它调用方）仅智能体研判（LLM 耗时）转后台。
     if enrich_bg_plan is not None:
         start_enrichment_bg(ticket.id, enrich_bg_plan, body.title)
     elif enrich_agent_ips:

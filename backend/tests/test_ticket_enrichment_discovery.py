@@ -419,6 +419,32 @@ def test_build_bg_shell_when_over_sync_limit():
     assert all("threat" not in e and "asset" not in e for e in data["ips"])
 
 
+def test_build_force_background_skips_queries(monkeypatch):
+    """发起链路强制后台：少量 IP 也只返回 pending 占位，请求内不触发查询。"""
+    called = []
+    monkeypatch.setattr(te, "_query_assets", lambda *a, **k: called.append("asset") or {})
+    monkeypatch.setattr(
+        te, "_query_threat_intel_batch", lambda *a, **k: called.append("intel") or []
+    )
+    monkeypatch.setattr(te, "_query_360_batch", lambda *a, **k: called.append("360") or [])
+    monkeypatch.setattr(
+        te, "_query_360_ip_batch_geo", lambda *a, **k: called.append("geo") or {}
+    )
+    data, bg_plan, agent_ips = te.build_ticket_enrichment(
+        _FakeDB(), _field_defs(),
+        {"src_ip": "1.1.1.1", "dst_ip": "2.2.2.2"}, "发起工单",
+        force_background=True,
+    )
+    assert called == []
+    assert agent_ips == []
+    assert bg_plan is not None
+    assert [p["ip"] for p in bg_plan["ips"]] == ["1.1.1.1", "2.2.2.2"]
+    assert data["stats"]["pending"] is True
+    assert [e["ip"] for e in data["ips"]] == ["1.1.1.1", "2.2.2.2"]
+    assert all(e.get("pending") for e in data["ips"])
+    assert all(e.get("pending_flags") for e in data["ips"])
+
+
 class _FakeTicket:
     def __init__(self, enrichment):
         self.id = 1
