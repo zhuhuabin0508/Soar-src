@@ -32,26 +32,27 @@ class ExposeBody(BaseModel):
     "/tools",
     dependencies=[Depends(require_permission("tool", "view"))],
 )
-def list_mcp_tools() -> dict:
+def list_mcp_tools(db: Session = Depends(get_db)) -> dict:
     """返回 MCP 暴露的工具清单与鉴权状态（只读）。
 
-    复用 app.mcp.server 的全量引擎（与 MCP 端点同一实例），
-    展示的就是 MCP 实际对外暴露的工具。
+    统计来自数据库 mcp_exposed 标记（与工具列表一致），
+    不依赖主服务 MCP 引擎（MCP_STANDALONE=1 时主服务引擎为空）。
     """
-    from app.mcp.server import _get_engine
-
-    engine = _get_engine()
-    tools = engine.list_tools()
+    tools = (
+        db.query(Tool)
+        .filter(Tool.mcp_exposed.is_(True))
+        .all()
+    )
     return {
         "auth_enabled": bool(os.getenv("MCP_API_KEY", "")),
         "endpoint": "/mcp",
         "total": len(tools),
         "tools": [
             {
-                "name": t["name"],
-                "description": (t.get("description") or "")[:200],
-                "source": t.get("source", ""),
-                "parallel_safe": t.get("parallel_safe", False),
+                "name": t.name,
+                "description": (t.description or "")[:200],
+                "source": getattr(t, "tool_source", "") or "",
+                "parallel_safe": False,
             }
             for t in tools
         ],
@@ -104,7 +105,9 @@ def get_mcp_stats(days: int = 90, db: Session = Depends(get_db)) -> dict:
                 continue
             total_calls += 1
             status = tc.get("status", "")
-            if status in ("failed", "error"):
+            _tc_result = tc.get("result")
+            _tc_err = _tc_result.get("error") if isinstance(_tc_result, dict) else None
+            if status in ("failed", "error") or _tc_err:
                 failed_calls += 1
             dur = tc.get("duration_ms")
             if isinstance(dur, (int, float)) and dur > 0:
@@ -126,6 +129,101 @@ def get_mcp_stats(days: int = 90, db: Session = Depends(get_db)) -> dict:
         "p95_duration_ms": p95,
         "dangerous_ops": dangerous,
     }
+
+
+@router.get(
+    "/stats/failures",
+    dependencies=[Depends(require_permission("tool", "view"))],
+)
+def get_mcp_failures(days: int = 90, db: Session = Depends(get_db)) -> dict:
+    """返回最近 N 天失败的工具调用明细（工具名/时间/错误信息），供前端点开查看。"""
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import text
+
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    rows = db.execute(
+        text(
+            "SELECT id, created_at, result FROM executions "
+            "WHERE result IS NOT NULL AND created_at >= :since"
+        ),
+        {"since": since},
+    ).fetchall()
+
+    failures: list[dict] = []
+    for exec_id, created_at, result in rows:
+        if not result:
+            continue
+        try:
+            tool_calls = result.get("tool_calls") or []
+        except AttributeError:
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            status = tc.get("status", "")
+            _tc_result = tc.get("result")
+            err = _tc_result.get("error") if isinstance(_tc_result, dict) else None
+            if status not in ("failed", "error") and not err:
+                continue
+            failures.append({
+                "tool": tc.get("name", ""),
+                "exec_id": exec_id,
+                "time": tc.get("started_at") or (created_at.isoformat() if created_at else ""),
+                "status": status,
+                "error": err or (str(_tc_result)[:500] if _tc_result else "未知错误"),
+            })
+
+    failures.sort(key=lambda x: str(x["time"]), reverse=True)
+    return {"total": len(failures), "failures": failures[:200]}
+
+
+@router.get(
+    "/stats/dangerous",
+    dependencies=[Depends(require_permission("tool", "view"))],
+)
+def get_mcp_dangerous(days: int = 90, db: Session = Depends(get_db)) -> dict:
+    """返回最近 N 天危险操作调用明细（工具名/时间/参数/状态），供前端点开查看。"""
+    from datetime import datetime, timedelta
+
+    from sqlalchemy import text
+
+    since = (datetime.now() - timedelta(days=days)).isoformat()
+    rows = db.execute(
+        text(
+            "SELECT id, created_at, result FROM executions "
+            "WHERE result IS NOT NULL AND created_at >= :since"
+        ),
+        {"since": since},
+    ).fetchall()
+
+    DANGEROUS_PREFIXES = ("block_ip", "unblock_ip", "quarantine", "isolate",
+                          "delete_ioc", "delete_", "ban_", "reboot", "shutdown")
+    DANGEROUS_EXACT = {"block", "ban", "delete", "stop", "shutdown"}
+
+    ops: list[dict] = []
+    for exec_id, created_at, result in rows:
+        if not result:
+            continue
+        try:
+            tool_calls = result.get("tool_calls") or []
+        except AttributeError:
+            continue
+        for tc in tool_calls:
+            if not isinstance(tc, dict):
+                continue
+            name = (tc.get("name") or "").lower()
+            if name in DANGEROUS_EXACT or name.startswith(DANGEROUS_PREFIXES):
+                ops.append({
+                    "tool": tc.get("name", ""),
+                    "exec_id": exec_id,
+                    "time": tc.get("started_at") or (created_at.isoformat() if created_at else ""),
+                    "args": tc.get("args") or {},
+                    "status": tc.get("status", ""),
+                })
+
+    ops.sort(key=lambda x: str(x["time"]), reverse=True)
+    return {"total": len(ops), "ops": ops[:200]}
 
 
 def _p95(durations: list[int]) -> int:

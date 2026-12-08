@@ -101,6 +101,11 @@ celery_app.conf.beat_schedule = {
         "task": "cleanup_file_receive",
         "schedule": 600.0,
     },
+    # 工具评测：每天凌晨 2 点跑全部有评测用例的工具，发现行为退化
+    "run-tool-evals": {
+        "task": "run_tool_evals",
+        "schedule": crontab(hour=2, minute=0),
+    },
 }
 
 # 自动发现 app 包下的 tasks 模块（即 app.tasks）

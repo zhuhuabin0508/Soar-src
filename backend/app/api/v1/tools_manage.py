@@ -376,6 +376,15 @@ def list_tools(
     )
     calls_map = {name: {"total": total, "last_called_at": last} for name, total, last in call_rows}
     fails_map = {name: cnt for name, cnt in fail_rows}
+    # 批量查每个工具最新版本号（版本管理用，一次 GROUP BY 完成）
+    from app.models.tool_version import ToolVersion
+
+    version_rows = (
+        db.query(ToolVersion.tool_id, func.max(ToolVersion.version))
+        .group_by(ToolVersion.tool_id)
+        .all()
+    )
+    latest_version_map = {tid: ver for tid, ver in version_rows}
     # 资源级 owner 控制：批量查共享授权集合，admin 在调用处直接判 True
     shared_ids = compute_can_edit_ids(db, current_user, "tool", [t.id for t in tools])
     for item, tool in zip(result, tools):
@@ -384,6 +393,7 @@ def list_tools(
         item["reference_count"] = len(refs)
         item["referenced_by"] = refs
         item["can_edit"] = resource_can_edit(current_user, db, tool, shared_ids)
+        item["latest_version"] = latest_version_map.get(tool.id, 0)
         stats = calls_map.get(name, {})
         last = stats.get("last_called_at")
         item["stats"] = {

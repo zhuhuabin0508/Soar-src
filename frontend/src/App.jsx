@@ -17,7 +17,6 @@ import Studio from './pages/Studio'
 import AgentWorkspace from './pages/AgentWorkspace'
 import AgentEditor from './pages/AgentEditor'
 import ToolList from './pages/ToolList'
-import MCPTools from './pages/MCPTools'
 import ToolEditor from './pages/ToolEditor'
 import KnowledgeBase from './pages/KnowledgeBase'
 import SkillList from './pages/SkillList'
@@ -157,10 +156,9 @@ const router = createBrowserRouter([
           { path: '/agents/:id/advanced', element: <RequirePermission perm={['agent', 'view']} label="智能体"><AgentEditor /></RequirePermission> },
           { path: '/agents/:id/monitor', element: <RequirePermission perm={['agent', 'view']} label="智能体"><AgentMonitor /></RequirePermission> },
           { path: '/agent-tutorial', element: <AgentTutorial /> },
-          { path: '/tools', element: <RequirePermission perm={['tool', 'view']} label="工具"><ToolList /></RequirePermission> },
-          { path: '/mcp-tools', element: <RequirePermission perm={['tool', 'view']} label="MCP工具"><MCPTools /></RequirePermission> },
-          { path: '/tools/new', element: <RequirePermission perm={['tool', 'view']} label="工具"><ToolEditor /></RequirePermission> },
-          { path: '/tools/:id/edit', element: <RequirePermission perm={['tool', 'view']} label="工具"><ToolEditor /></RequirePermission> },
+          { path: '/tools', element: <RequirePermission perm={['tool', 'view']} label="MCP工具"><ToolList /></RequirePermission> },
+          { path: '/tools/new', element: <RequirePermission perm={['tool', 'view']} label="MCP工具"><ToolEditor /></RequirePermission> },
+          { path: '/tools/:id/edit', element: <RequirePermission perm={['tool', 'view']} label="MCP工具"><ToolEditor /></RequirePermission> },
           { path: '/knowledge-base', element: <RequirePermission perm={['knowledge_base', 'view']} label="知识库"><KnowledgeBase /></RequirePermission> },
           { path: '/skills', element: <RequirePermission perm={['skill', 'view']} label="技能库"><SkillList /></RequirePermission> },
           { path: '/llm-configs', element: <RequirePermission perm={['llm_config', 'view']} label="模型设置"><LLMConfig /></RequirePermission> },

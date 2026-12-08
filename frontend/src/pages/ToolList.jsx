@@ -6,8 +6,9 @@ import {
   Code as CodeIcon, Globe, Puzzle,
   Power, Play, Pencil, Eye, Copy, Check, Share2, Loader2,
   Radar, Bug, Zap, Network, Plus, RefreshCw, Download, Upload,
+  KeyRound, ShieldCheck, ShieldOff, Activity,
 } from 'lucide-react'
-import { tools as toolsApi } from '../api/client'
+import { tools as toolsApi, request as apiRequest } from '../api/client'
 import { Modal } from '../components/Dialog'
 import { HoverTip } from '../components/InfoTip'
 import { inputCls } from '../components/property/FormControls'
@@ -19,12 +20,16 @@ import { confirm } from '../components/ConfirmDialog'
 import {DataTable, Pagination, CompactSelect, AutoGrowTextarea, PillTabs } from '../components/ui'
 import FilterBar from '../components/FilterBar'
 import BatchActions from '../components/BatchActions'
+import ToolVersions from './ToolVersions'
+import ToolEval from './ToolEval'
 import { usePagination } from '../hooks/usePagination'
 import { useSelection } from '../hooks/useSelection'
 import { usePersistedFilters } from '../hooks/usePersistedFilters'
 import { hasPermission, canEditResource, canManageShare } from '../utils/permissions'
 import ShareDialog from '../components/ShareDialog'
 import BatchShareDialog from '../components/BatchShareDialog'
+import ToolRequests from './ToolRequests'
+import IntentScope from './IntentScope'
 
 // 工具分类 lucide 图标映射
 const CATEGORY_ICON_MAP = {
@@ -283,6 +288,9 @@ function ToolList() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [tutorialOpen, setTutorialOpen] = useState(false)
+  // MCP 状态与指标（合并 MCP 页）：/mcp/tools 状态+暴露清单，/mcp/stats 90 天调用指标
+  const [mcpStatus, setMcpStatus] = useState(null)
+  const [stats, setStats] = useState(null)
 
   // 测试相关
   const [testOpen, setTestOpen] = useState(false)
@@ -312,10 +320,18 @@ function ToolList() {
   const [agentFilter, setAgentFilter] = useState('') // 按关联智能体筛选（显示该智能体在用的工具）
   const [tabFilter, setTabFilter] = useState('all') // all | custom | framework
   const [statusFilter, setStatusFilter] = useState('') // '' | enabled | disabled
+  const [healthFilter, setHealthFilter] = useState('') // '' | healthy | half_open | auto_disabled | unhealthy
+  const [failOpen, setFailOpen] = useState(false)
+  const [failures, setFailures] = useState([])
+  const [failLoading, setFailLoading] = useState(false)
+  const [dangerOpen, setDangerOpen] = useState(false)
+  const [dangerOps, setDangerOps] = useState([])
+  const [dangerLoading, setDangerLoading] = useState(false)
   const { selectedKeys, setSelectedKeys, clear } = useSelection()
   const [deleting, setDeleting] = useState(false)
   const [toggling, setToggling] = useState(false)
   const [togglingId, setTogglingId] = useState(null)
+  const [pageTab, setPageTab] = useState('tools') // tools | requests | intent
   // 关联智能体筛选选项：从所有工具的 referenced_by 聚合去重
   const agentOptions = useMemo(() => {
     const names = new Set()
@@ -335,6 +351,10 @@ function ToolList() {
     if (agentFilter && !(r.referenced_by || []).includes(agentFilter)) return false
     if (statusFilter === 'enabled' && !r.enabled) return false
     if (statusFilter === 'disabled' && r.enabled) return false
+    if (healthFilter === 'healthy' && (r.auto_disabled || r.health_status !== 'healthy')) return false
+    if (healthFilter === 'half_open' && r.health_status !== 'half_open') return false
+    if (healthFilter === 'auto_disabled' && !r.auto_disabled) return false
+    if (healthFilter === 'unhealthy' && r.health_status !== 'unhealthy') return false
     if (search) {
       const q = search.toLowerCase()
       const name = (r.name || '').toLowerCase()
@@ -359,6 +379,21 @@ function ToolList() {
     return { ...s, categories: cats.size }
   }, [rows])
 
+  // 健康状态统计（后端 tool_health 自动下线/半开/异常，rows 为全量列表）
+  const healthStats = useMemo(() => {
+    const s = { healthy: 0, unhealthy: 0, auto_disabled: 0, half_open: 0, unknown: 0, lastCheckAt: null }
+    rows.forEach((r) => {
+      const hs = r.health_status || 'unknown'
+      if (r.auto_disabled) s.auto_disabled += 1
+      else if (hs === 'half_open') s.half_open += 1
+      else if (hs === 'unhealthy') s.unhealthy += 1
+      else if (hs === 'healthy') s.healthy += 1
+      else s.unknown += 1
+      if (r.last_check_at && (!s.lastCheckAt || r.last_check_at > s.lastCheckAt)) s.lastCheckAt = r.last_check_at
+    })
+    return s
+  }, [rows])
+
   // 清除全部筛选（空态 CTA 用）
   const clearAllFilters = () => {
     setSearch('')
@@ -367,14 +402,51 @@ function ToolList() {
     setSourceFilter('')
     setAgentFilter('')
     setStatusFilter('')
+    setHealthFilter('')
     setTabFilter('all')
     setPage(1)
   }
 
+  // 失败调用明细：点成功率卡查看
+  const loadFailures = useCallback(async () => {
+    setFailLoading(true)
+    setFailOpen(true)
+    try {
+      const r = await apiRequest('/mcp/stats/failures?days=90')
+      setFailures(Array.isArray(r?.failures) ? r.failures : [])
+    } catch (e) {
+      toast.error('加载失败明细失败: ' + (e.message || e))
+      setFailures([])
+    } finally {
+      setFailLoading(false)
+    }
+  }, [])
+
+  // 危险操作明细：点危险操作卡查看
+  const loadDangerous = useCallback(async () => {
+    setDangerLoading(true)
+    setDangerOpen(true)
+    try {
+      const r = await apiRequest('/mcp/stats/dangerous?days=90')
+      setDangerOps(Array.isArray(r?.ops) ? r.ops : [])
+    } catch (e) {
+      toast.error('加载危险操作明细失败: ' + (e.message || e))
+      setDangerOps([])
+    } finally {
+      setDangerLoading(false)
+    }
+  }, [])
+
   const load = useCallback(async () => {
     try {
-      const data = await toolsApi.list()
+      const [data, mcp, st] = await Promise.all([
+        toolsApi.list(),
+        apiRequest('/mcp/tools').catch(() => null),
+        apiRequest('/mcp/stats').catch(() => null),
+      ])
       setRows(Array.isArray(data) ? data : [])
+      setMcpStatus(mcp)
+      setStats(st)
       setError('')
     } catch (err) {
       setError(err.message || '加载失败')
@@ -550,6 +622,27 @@ function ToolList() {
     navigate('/tools/new')
   }
 
+  // 切换 MCP 暴露（合并 MCP 页：POST 持久化到 mcp_exposed）
+  async function toggleMcpExposed(tool) {
+    if (tool.tool_type === 'framework') {
+      toast.info('系统内置工具不对外暴露，无法切换')
+      return
+    }
+    setTogglingId(tool.id)
+    try {
+      const r = await apiRequest(`/mcp/tools/${tool.id}/expose`, {
+        method: 'POST',
+        body: JSON.stringify({ exposed: !tool.mcp_exposed }),
+      })
+      toast.success(`「${tool.name}」MCP 暴露已${r.exposed ? '开启' : '关闭'}`)
+      await load()
+    } catch (e) {
+      toast.error('切换失败: ' + (e.message || e))
+    } finally {
+      setTogglingId(null)
+    }
+  }
+
   // 表格列定义
   const columns = [
     {
@@ -651,10 +744,22 @@ function ToolList() {
         const s = r.stats || {}
         const total = s.total_calls || 0
         const failed = s.failed_calls || 0
+        // 健康状态徽章（后端 tool_health 自动下线/半开/异常）
+        const hs = r.health_status || 'unknown'
+        const autoDisabled = !!r.auto_disabled
+        let badge = null
+        if (autoDisabled) {
+          badge = <span className="mr-1 inline-flex items-center rounded bg-red-500/15 px-1.5 py-0.5 text-[11px] font-medium text-red-600">已下线</span>
+        } else if (hs === 'half_open') {
+          badge = <span className="mr-1 inline-flex items-center rounded bg-amber-500/15 px-1.5 py-0.5 text-[11px] font-medium text-amber-600">半开</span>
+        } else if (hs === 'unhealthy') {
+          badge = <span className="mr-1 inline-flex items-center rounded bg-gray-500/15 px-1.5 py-0.5 text-[11px] font-medium text-gray-500">异常</span>
+        }
         if (total === 0) {
           return (
             <HoverTip text="暂无调用记录（僵尸工具）：从未被任何智能体调用过，可评估是否下线">
               <span className="inline-flex cursor-help items-center gap-1 text-xs text-muted-foreground">
+                {badge}
                 <Zap className="h-3 w-3" />
                 无调用
               </span>
@@ -675,9 +780,30 @@ function ToolList() {
             placement="right"
           >
             <span className={`inline-flex cursor-help items-center gap-1 text-xs font-medium tabular-nums ${ok ? 'text-success' : 'text-warning'}`}>
+              {badge}
               {rate}% 成功
             </span>
           </HoverTip>
+        )
+      },
+    },
+    {
+      key: 'mcp_exposed', header: 'MCP 暴露', width: '90px',
+      render: (r) => {
+        if (r.tool_type === 'framework') {
+          return <span className="rounded-full border border-border bg-secondary px-2 py-0.5 text-[10px] text-muted-foreground">不对外</span>
+        }
+        const on = !!r.mcp_exposed
+        return (
+          <button
+            type="button"
+            disabled={togglingId === r.id}
+            onClick={(e) => { e.stopPropagation(); toggleMcpExposed(r) }}
+            className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors disabled:opacity-50 ${on ? 'bg-success' : 'bg-input'}`}
+            title={on ? '点击关闭 MCP 暴露' : '点击开启 MCP 暴露'}
+          >
+            <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${on ? 'translate-x-4' : 'translate-x-1'}`} />
+          </button>
         )
       },
     },
@@ -754,7 +880,7 @@ function ToolList() {
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
         <div className="flex min-w-0 items-baseline gap-3">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">工具</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">MCP 工具</h1>
           {!loading && (
             <span className="text-xs text-muted-foreground">
               共 <span className="font-medium tabular-nums text-foreground">{filteredRows.length}</span> 个工具
@@ -796,6 +922,9 @@ function ToolList() {
           <button type="button" onClick={openTemplates} className="btn-secondary btn-sm" title="从模板快速创建工具">
             <Package className="mr-1 h-3.5 w-3.5" /> 从模板新建
           </button>
+          <button type="button" className="btn-primary btn-sm" title="MCP 接入 API Key 管理（X-API-Key 鉴权）">
+            <KeyRound className="mr-1 h-3.5 w-3.5" /> 管理 API Key
+          </button>
           {canCreate && (
             <button type="button" onClick={() => navigate('/tools/new')} className="btn-primary btn-sm">
               <Plus className="mr-1 h-3.5 w-3.5" /> 新建工具
@@ -804,7 +933,33 @@ function ToolList() {
         </div>
       </header>
 
+      {/* 页面 Tab：工具列表 / 工具申请单 / 意图解析 */}
+      <div className="flex items-center gap-1 border-b border-border bg-card px-6">
+        {[
+          { key: 'tools', label: '工具列表' },
+          { key: 'requests', label: '工具申请单' },
+          { key: 'intent', label: '意图解析' },
+          { key: 'versions', label: '版本管理' },
+          { key: 'eval', label: '评测' },
+        ].map((t) => (
+          <button
+            key={t.key}
+            type="button"
+            onClick={() => setPageTab(t.key)}
+            className={`relative -mb-px border-b-2 px-3 py-2.5 text-sm font-medium transition-colors ${
+              pageTab === t.key
+                ? 'border-primary text-foreground'
+                : 'border-transparent text-muted-foreground hover:text-foreground'
+            }`}
+          >
+            {t.label}
+          </button>
+        ))}
+      </div>
+
       <div className="flex-1 overflow-y-auto p-6">
+        {pageTab === 'tools' ? (
+        <>
         {error && (
           <div className="mb-4 w-full rounded-md border border-destructive/40 bg-destructive/10 px-4 py-2 text-sm text-destructive">
             {error}
@@ -838,6 +993,93 @@ function ToolList() {
             ] },
           ]}
         />
+
+        {/* MCP 状态与指标（合并自 MCP 页）：状态卡 + 90 天调用指标 */}
+        <div className="mb-4 grid grid-cols-4 gap-3">
+          <div className="rounded-lg border border-border bg-card p-3.5">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground"><Network size={13} /> MCP 连接状态</div>
+            <div className="mt-1 flex items-center gap-2 text-lg font-semibold">
+              <span className="h-2 w-2 rounded-full bg-success shadow-[0_0_8px_rgba(16,185,129,0.5)]" /> UP
+            </div>
+            <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">/mcp · 同一服务</div>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-3.5">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              {mcpStatus?.auth_enabled ? <ShieldCheck size={13} className="text-success" /> : <ShieldOff size={13} className="text-destructive" />}
+              X-API-Key 鉴权
+            </div>
+            <div className={`mt-1 text-lg font-semibold ${mcpStatus?.auth_enabled ? 'text-success' : 'text-destructive'}`}>
+              {mcpStatus?.auth_enabled ? '已启用' : '未启用'}
+            </div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">接入方需携带密钥</div>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-3.5">
+            <div className="text-xs text-muted-foreground">MCP 暴露</div>
+            <div className="mt-1 text-lg font-semibold">
+              {(mcpStatus?.total ?? 0)} <span className="text-sm font-normal text-muted-foreground">/ {rows.length}</span>
+            </div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">{listStats.framework} 个内置工具不对外</div>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-3.5">
+            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
+              <Activity size={13} /> 健康状态
+              <span className="ml-auto text-[10px]">上次检查 {healthStats.lastCheckAt ? fmtTime(healthStats.lastCheckAt) : '--'}</span>
+            </div>
+            <div className="mt-1 grid grid-cols-4 gap-1 text-center">
+              <button type="button" onClick={() => { setHealthFilter(healthFilter === 'healthy' ? '' : 'healthy'); setPage(1) }}
+                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'healthy' ? 'bg-success/15 ring-1 ring-success' : 'hover:bg-muted'}`}>
+                <div className="text-lg font-semibold tabular-nums text-success">{healthStats.healthy}</div>
+                <div className="text-[10px] text-muted-foreground">正常</div>
+              </button>
+              <button type="button" onClick={() => { setHealthFilter(healthFilter === 'half_open' ? '' : 'half_open'); setPage(1) }}
+                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'half_open' ? 'bg-amber-500/15 ring-1 ring-amber-500' : 'hover:bg-muted'}`}>
+                <div className="text-lg font-semibold tabular-nums text-amber-500">{healthStats.half_open}</div>
+                <div className="text-[10px] text-muted-foreground">半开</div>
+              </button>
+              <button type="button" onClick={() => { setHealthFilter(healthFilter === 'auto_disabled' ? '' : 'auto_disabled'); setPage(1) }}
+                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'auto_disabled' ? 'bg-red-500/15 ring-1 ring-red-500' : 'hover:bg-muted'}`}>
+                <div className="text-lg font-semibold tabular-nums text-destructive">{healthStats.auto_disabled}</div>
+                <div className="text-[10px] text-muted-foreground">已下线</div>
+              </button>
+              <button type="button" onClick={() => { setHealthFilter(healthFilter === 'unhealthy' ? '' : 'unhealthy'); setPage(1) }}
+                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'unhealthy' ? 'bg-muted ring-1 ring-foreground' : 'hover:bg-muted'}`}>
+                <div className="text-lg font-semibold tabular-nums text-muted-foreground">{healthStats.unhealthy}</div>
+                <div className="text-[10px] text-muted-foreground">异常</div>
+              </button>
+            </div>
+          </div>
+        </div>
+
+        {/* 90 天调用指标 */}
+        <div className="mb-4 grid grid-cols-5 gap-3">
+          <div className="rounded-lg border border-border bg-card p-3">
+            <div className="text-[11px] text-muted-foreground">工具调用（90 天）</div>
+            <div className="mt-1 text-lg font-semibold">{(stats?.total_calls ?? 0).toLocaleString()}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">失败 {(stats?.failed_calls ?? 0).toLocaleString()} 次</div>
+          </div>
+          <button type="button" onClick={loadFailures} className={`rounded-lg border border-border bg-card p-3 text-left transition-colors ${stats?.failed_calls ? 'border-amber-500/40 hover:border-amber-500' : 'hover:border-primary'}`}
+            title={stats?.failed_calls ? `查看 ${stats.failed_calls} 次失败调用明细` : '点击查看失败调用明细'}>
+            <div className="text-[11px] text-muted-foreground">成功率</div>
+            <div className={`mt-1 text-lg font-semibold ${stats?.failed_calls ? 'text-amber-500' : 'text-success'}`}>{stats?.total_calls ? `${stats.success_rate}%` : '--'}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">{stats?.failed_calls ? `失败 ${stats.failed_calls} 次 · 点击查看` : '成功 / 总调用 · 点击查看'}</div>
+          </button>
+          <div className="rounded-lg border border-border bg-card p-3">
+            <div className="text-[11px] text-muted-foreground">平均延迟</div>
+            <div className="mt-1 text-lg font-semibold">{stats?.avg_duration_ms ? `${stats.avg_duration_ms}ms` : '--'}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">单次工具调用</div>
+          </div>
+          <div className="rounded-lg border border-border bg-card p-3">
+            <div className="text-[11px] text-muted-foreground">P95 延迟</div>
+            <div className="mt-1 text-lg font-semibold">{stats?.p95_duration_ms ? `${stats.p95_duration_ms}ms` : '--'}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">95% 调用在此内</div>
+          </div>
+          <button type="button" onClick={loadDangerous} className={`rounded-lg border border-border bg-card p-3 text-left transition-colors ${stats?.dangerous_ops ? 'border-destructive/40 hover:border-destructive' : 'hover:border-primary'}`}
+            title={stats?.dangerous_ops ? `查看 ${stats.dangerous_ops} 次危险操作明细` : '点击查看危险操作明细'}>
+            <div className="text-[11px] text-muted-foreground">危险操作</div>
+            <div className={`mt-1 text-lg font-semibold ${stats?.dangerous_ops ? 'text-destructive' : 'text-muted-foreground'}`}>{stats?.dangerous_ops ?? '--'}</div>
+            <div className="mt-0.5 text-[11px] text-muted-foreground">封禁/解封/隔离等 · 点击查看</div>
+          </button>
+        </div>
 
         {/* 状态指标条：启用分布 + 类型分布（点击快速筛选）+ 汇总指标 */}
         {!loading && rows.length > 0 && (
@@ -977,6 +1219,16 @@ function ToolList() {
             ...(canDelete ? [{ key: 'delete', label: '批量删除', icon: Trash2, variant: 'danger', onClick: handleBatchDelete, loading: deleting }] : []),
           ]}
         />
+        </>
+        ) : pageTab === 'requests' ? (
+          <ToolRequests />
+        ) : pageTab === 'versions' ? (
+          <ToolVersions />
+        ) : pageTab === 'eval' ? (
+          <ToolEval />
+        ) : (
+          <IntentScope />
+        )}
       </div>
 
       {/* 测试参数弹窗 */}
@@ -1039,6 +1291,82 @@ function ToolList() {
                 )}
               </div>
             </div>
+          </div>
+        )}
+      </Modal>
+
+      {/* 失败调用明细弹窗 */}
+      <Modal
+        open={failOpen}
+        title="失败调用明细（90 天）"
+        onClose={() => setFailOpen(false)}
+        maxWidth="max-w-3xl"
+        footer={<button type="button" onClick={() => setFailOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {failLoading ? (
+          <div className="text-sm text-muted-foreground">加载中...</div>
+        ) : failures.length === 0 ? (
+          <div className="text-sm text-muted-foreground">暂无失败调用记录</div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto">
+            <div className="mb-2 text-xs text-muted-foreground">共 {failures.length} 次失败调用</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                  <th className="py-2 pr-3 font-medium">工具</th>
+                  <th className="py-2 pr-3 font-medium">时间</th>
+                  <th className="py-2 font-medium">错误原因</th>
+                </tr>
+              </thead>
+              <tbody>
+                {failures.map((f, idx) => (
+                  <tr key={idx} className="border-b border-border/50 align-top">
+                    <td className="py-2 pr-3 font-mono text-xs">{f.tool}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap text-xs text-muted-foreground">{f.time ? String(f.time).slice(0, 19).replace('T', ' ') : '--'}</td>
+                    <td className="py-2 text-xs break-all text-destructive">{f.error}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Modal>
+
+      {/* 危险操作明细弹窗 */}
+      <Modal
+        open={dangerOpen}
+        title="危险操作明细（90 天）"
+        onClose={() => setDangerOpen(false)}
+        maxWidth="max-w-3xl"
+        footer={<button type="button" onClick={() => setDangerOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {dangerLoading ? (
+          <div className="text-sm text-muted-foreground">加载中...</div>
+        ) : dangerOps.length === 0 ? (
+          <div className="text-sm text-muted-foreground">暂无危险操作记录</div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto">
+            <div className="mb-2 text-xs text-muted-foreground">共 {dangerOps.length} 次危险操作</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                  <th className="py-2 pr-3 font-medium">工具</th>
+                  <th className="py-2 pr-3 font-medium">时间</th>
+                  <th className="py-2 pr-3 font-medium">参数</th>
+                  <th className="py-2 font-medium">状态</th>
+                </tr>
+              </thead>
+              <tbody>
+                {dangerOps.map((o, idx) => (
+                  <tr key={idx} className="border-b border-border/50 align-top">
+                    <td className="py-2 pr-3 font-mono text-xs">{o.tool}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap text-xs text-muted-foreground">{o.time ? String(o.time).slice(0, 19).replace('T', ' ') : '--'}</td>
+                    <td className="py-2 pr-3 text-xs break-all">{JSON.stringify(o.args || {})}</td>
+                    <td className="py-2 text-xs">{o.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
           </div>
         )}
       </Modal>

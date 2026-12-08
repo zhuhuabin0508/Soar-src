@@ -21,8 +21,13 @@ import {
   History,
   RotateCcw,
   Loader2,
+  Fingerprint,
+  Gauge,
+  FlaskConical,
+  ShieldCheck,
+  Radio,
 } from 'lucide-react'
-import { tools as toolsApi } from '../api/client'
+import { tools as toolsApi, request as apiRequest } from '../api/client'
 import {
   Section,
   TextInput,
@@ -816,6 +821,10 @@ function ToolEditor() {
     http_config: { ...DEFAULT_HTTP_CONFIG },
     category: null, // 工具集分类
     tags: [], // 自定义标签
+    // 治理配置：限流 + 沙箱出站白名单
+    rate_limit_per_minute: 0,
+    rate_limit_burst: 0,
+    egress_allow: '', // 每行一个域名/URL，保存时转数组
   })
   const [loading, setLoading] = useState(false)
   const [saving, setSaving] = useState(false)
@@ -823,6 +832,17 @@ function ToolEditor() {
   const [dirty, setDirty] = useState(false)
   // 资源级 owner 控制：已加载详情的 can_edit / created_by（新建时默认可编辑）
   const [toolMeta, setToolMeta] = useState({ can_edit: true, created_by: null })
+
+  // 治理配置：灰度发布 / 指纹 / 评测
+  const [grayOn, setGrayOn] = useState(false)
+  const [grayPercent, setGrayPercent] = useState(10)
+  const [grayOpen, setGrayOpen] = useState(false)
+  const [grayInfo, setGrayInfo] = useState(null)
+  const [fpOpen, setFpOpen] = useState(false)
+  const [fpInfo, setFpInfo] = useState(null)
+  const [evalOpen, setEvalOpen] = useState(false)
+  const [evalInfo, setEvalInfo] = useState(null)
+  const [evalRunning, setEvalRunning] = useState(false)
 
   // OpenAPI 导入弹窗
   const [importOpen, setImportOpen] = useState(false)
@@ -878,6 +898,9 @@ function ToolEditor() {
             http_config: tool.http_config || { ...DEFAULT_HTTP_CONFIG },
             category: tool.category || null,
             tags: tool.tags || [],
+            rate_limit_per_minute: tool.rate_limit_per_minute || 0,
+            rate_limit_burst: tool.rate_limit_burst || 0,
+            egress_allow: Array.isArray(tool.egress_allow) ? tool.egress_allow.join('\n') : '',
           })
           // 记录资源级权限标志（用于禁用保存按钮）
           setToolMeta({
@@ -918,6 +941,69 @@ function ToolEditor() {
     setDirty(true)
   }
 
+  // ============ 治理配置：灰度发布 / 指纹 / 评测 ============
+  // 灰度发布：PUT /tools/{id}/gray {enabled, percent}
+  async function saveGray() {
+    if (!isEdit) return
+    try {
+      const r = await apiRequest(`/tools/${id}/gray`, {
+        method: 'PUT',
+        body: JSON.stringify({ enabled: grayOn, percent: grayPercent }),
+      })
+      setGrayInfo(r.gray_config)
+      toast.success('灰度设置已保存')
+    } catch (e) {
+      toast.error('灰度设置失败: ' + (e.message || e))
+    }
+  }
+
+  // 指纹：GET /tools/{id}/fingerprint + POST /tools/{id}/fingerprint/approve
+  async function loadFingerprint() {
+    if (!isEdit) return
+    try {
+      const r = await apiRequest(`/tools/${id}/fingerprint`)
+      setFpInfo(r)
+      setFpOpen(true)
+    } catch (e) {
+      toast.error('指纹加载失败: ' + (e.message || e))
+    }
+  }
+  async function approveFingerprint() {
+    try {
+      await apiRequest(`/tools/${id}/fingerprint/approve`, { method: 'POST' })
+      toast.success('指纹已审批固化')
+      loadFingerprint()
+    } catch (e) {
+      toast.error('审批失败: ' + (e.message || e))
+    }
+  }
+
+  // 评测：POST /tools/{id}/eval + GET /tools/{id}/eval/report
+  async function runEval() {
+    if (!isEdit) return
+    setEvalRunning(true)
+    try {
+      await apiRequest(`/tools/${id}/eval`, { method: 'POST' })
+      const r = await apiRequest(`/tools/${id}/eval/report`)
+      setEvalInfo(r)
+      setEvalOpen(true)
+    } catch (e) {
+      toast.error('评测失败: ' + (e.message || e))
+    } finally {
+      setEvalRunning(false)
+    }
+  }
+  async function loadEvalReport() {
+    if (!isEdit) return
+    try {
+      const r = await apiRequest(`/tools/${id}/eval/report`)
+      setEvalInfo(r)
+      setEvalOpen(true)
+    } catch (e) {
+      toast.error('加载评测报告失败: ' + (e.message || e))
+    }
+  }
+
   const handleSave = async (silent = false) => {
     if (!form.name.trim()) {
       if (!silent) toast.warning('请填写工具名称')
@@ -936,6 +1022,12 @@ function ToolEditor() {
         http_config: form.tool_type === 'http' ? form.http_config : null,
         category: form.category === '_custom' ? null : form.category,
         tags: form.tags,
+        // 治理配置：限流 + 沙箱出站白名单
+        rate_limit_per_minute: Number(form.rate_limit_per_minute) || 0,
+        rate_limit_burst: Number(form.rate_limit_burst) || 0,
+        egress_allow: form.egress_allow
+          ? form.egress_allow.split('\n').map((s) => s.trim()).filter(Boolean)
+          : [],
       }
       let result
       if (isEdit) {
@@ -1625,6 +1717,61 @@ function ToolEditor() {
         </div>
         )}
 
+        {/* 治理与安全配置（灰度/指纹/评测/限流/沙箱） */}
+        <Card title="治理与安全配置" icon={<Gauge className="h-4 w-4" />} hint="限流、沙箱白名单随保存生效；灰度/指纹/评测独立操作" defaultOpen={false}>
+          <div className="grid grid-cols-2 gap-4">
+            <NumberInput
+              label="限流（次/分钟）"
+              value={form.rate_limit_per_minute}
+              onChange={(v) => setField('rate_limit_per_minute')(v)}
+              min={0}
+              hint="0 = 不限流"
+            />
+            <NumberInput
+              label="突发上限（burst）"
+              value={form.rate_limit_burst}
+              onChange={(v) => setField('rate_limit_burst')(v)}
+              min={0}
+              hint="0 = 不限"
+            />
+          </div>
+          <div>
+            <label className={labelCls}>沙箱出站白名单</label>
+            <AutoGrowTextarea
+              className={`${inputCls} resize-y font-mono`}
+              rows={2}
+              value={form.egress_allow}
+              onChange={(e) => setField('egress_allow')(e.target.value)}
+              placeholder={'每行一个域名或 URL，如：\napi.threatintel.com\nhttps://10.223.32.1:443'}
+            />
+            <p className={hintCls}>代码工具沙箱只允许访问这些地址；空 = 不限制（保存时生效）</p>
+          </div>
+          <div className="mt-2 flex flex-wrap gap-2 border-t border-border pt-3">
+            {isEdit && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => { setGrayOn(!!grayInfo?.enabled); setGrayPercent(grayInfo?.percent ?? 10); setGrayOpen(true) }}
+                  className="btn-secondary btn-sm"
+                  title="灰度发布：新版本先对部分智能体生效，观察后放量"
+                >
+                  <Radio className="h-3.5 w-3.5" /> 灰度发布{isEdit && grayInfo?.enabled ? `（${grayInfo.percent}%）` : ''}
+                </button>
+                <button type="button" onClick={loadFingerprint} className="btn-secondary btn-sm" title="查看工具指纹与校验状态（防投毒）">
+                  <Fingerprint className="h-3.5 w-3.5" /> 指纹
+                </button>
+                <button type="button" onClick={runEval} disabled={evalRunning} className="btn-secondary btn-sm" title="跑评测集回归 + 幻觉检测">
+                  <FlaskConical className="h-3.5 w-3.5" /> {evalRunning ? '评测中…' : '评测'}
+                </button>
+                <button type="button" onClick={loadEvalReport} className="btn-secondary btn-sm" title="查看最近一次评测报告">
+                  <ShieldCheck className="h-3.5 w-3.5" /> 评测报告
+                </button>
+              </>
+            )}
+            {!isEdit && <p className="text-xs text-muted-foreground">保存工具后可配置灰度/指纹/评测</p>}
+          </div>
+        </Card>
+
         <div className="h-2" />
       </div>
 
@@ -1642,6 +1789,104 @@ function ToolEditor() {
         onClose={() => setVersionOpen(false)}
         onRolledBack={handleRolledBack}
       />
+
+      {/* 灰度发布弹窗 */}
+      <Modal
+        open={grayOpen}
+        title="灰度发布"
+        onClose={() => setGrayOpen(false)}
+        maxWidth="max-w-md"
+        footer={
+          <>
+            <button type="button" onClick={() => setGrayOpen(false)} className="btn-secondary btn-sm">取消</button>
+            <button type="button" onClick={async () => { await saveGray(); setGrayOpen(false) }} className="btn-primary btn-sm">保存</button>
+          </>
+        }
+      >
+        <div className="flex flex-col gap-3">
+          <div className="flex items-center justify-between">
+            <span className="text-sm text-foreground">开启灰度</span>
+            <button
+              type="button"
+              onClick={() => setGrayOn(!grayOn)}
+              className={`relative inline-flex h-5 w-9 items-center rounded-full transition-colors ${grayOn ? 'bg-primary' : 'bg-input'}`}
+              title={grayOn ? '点击关闭' : '点击开启'}
+            >
+              <span className={`inline-block h-3.5 w-3.5 transform rounded-full bg-white shadow transition-transform ${grayOn ? 'translate-x-4' : 'translate-x-1'}`} />
+            </button>
+          </div>
+          {grayOn && (
+            <div>
+              <label className="mb-1 block text-xs text-muted-foreground">灰度比例：{grayPercent}%</label>
+              <input type="range" min={1} max={100} value={grayPercent} onChange={(e) => setGrayPercent(Number(e.target.value))} className="w-full" />
+              <p className="mt-1 text-xs text-muted-foreground">按智能体确定性分流，灰度外的智能体用旧版代码执行。需先保存工具产生版本快照。</p>
+            </div>
+          )}
+        </div>
+      </Modal>
+
+      {/* 指纹弹窗 */}
+      <Modal
+        open={fpOpen}
+        title={`工具指纹：${fpInfo?.name || ''}`}
+        onClose={() => setFpOpen(false)}
+        maxWidth="max-w-lg"
+        footer={
+          <>
+            <button type="button" onClick={() => setFpOpen(false)} className="btn-secondary btn-sm">关闭</button>
+            {fpInfo && !fpInfo.approved && (
+              <button type="button" onClick={approveFingerprint} className="btn-primary btn-sm">审批固化</button>
+            )}
+          </>
+        }
+      >
+        {fpInfo && (
+          <div className="flex flex-col gap-2 text-sm">
+            <div className="flex items-center gap-2">
+              状态：
+              {fpInfo.poisoned
+                ? <span className="font-medium text-destructive">疑似投毒</span>
+                : fpInfo.approved
+                  ? <span className="font-medium text-success">已审批</span>
+                  : <span className="font-medium text-warning">待审批</span>}
+            </div>
+            <div><span className="text-muted-foreground">存储指纹：</span><code className="break-all font-mono text-xs">{fpInfo.stored_fingerprint || '(无)'}</code></div>
+            <div><span className="text-muted-foreground">当前指纹：</span><code className="break-all font-mono text-xs">{fpInfo.current_fingerprint || '(无)'}</code></div>
+            <div><span className="text-muted-foreground">建议动作：</span>{fpInfo.action || '-'}</div>
+            <p className="text-xs text-muted-foreground">内容变更后指纹会变化，需重新审批固化，防止描述投毒。</p>
+          </div>
+        )}
+      </Modal>
+
+      {/* 评测报告弹窗 */}
+      <Modal
+        open={evalOpen}
+        title={`评测报告：${evalInfo?.tool || ''}`}
+        onClose={() => setEvalOpen(false)}
+        maxWidth="max-w-2xl"
+        footer={<button type="button" onClick={() => setEvalOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {evalInfo && !evalInfo.has_run ? (
+          <p className="text-sm text-muted-foreground">该工具还没有评测记录，点击「评测」跑一次回归集。</p>
+        ) : evalInfo ? (
+          <div className="flex flex-col gap-3 text-sm">
+            <div className="flex flex-wrap gap-4">
+              <span>通过率：<span className="font-semibold text-success">{evalInfo.pass_rate}%</span></span>
+              <span>通过 {evalInfo.passed} / 失败 {evalInfo.failed} / 共 {evalInfo.total}</span>
+              <span>耗时 {evalInfo.duration_ms}ms</span>
+            </div>
+            <div className="max-h-72 overflow-auto rounded border border-border p-2">
+              {Array.isArray(evalInfo.results) && evalInfo.results.map((r, i) => (
+                <div key={i} className="border-b border-border py-1.5 text-xs">
+                  <span className={r.passed ? 'text-success' : 'text-destructive'}>{r.passed ? '✓' : '✗'}</span>
+                  <span className="ml-2 text-muted-foreground">{r.name || r.case || `用例 ${i + 1}`}</span>
+                  {r.error && <span className="ml-2 text-destructive">{r.error}</span>}
+                </div>
+              ))}
+            </div>
+          </div>
+        ) : null}
+      </Modal>
 
       {/* 代码全屏编辑弹窗 */}
       {codeFullscreen && (

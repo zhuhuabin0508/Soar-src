@@ -63,7 +63,7 @@ class Tool(Base):
     # framework 工具恒为 False（内部机制，不暴露）。供 MCP 工具页开关。
     mcp_exposed = Column(Boolean, nullable=False, default=True, server_default="true")
     # ===== 健康检查（治理层：连通性探测/自动下线/恢复）=====
-    # healthy | unhealthy | auto_disabled（连续失败被自动下线）| unknown
+    # healthy | unhealthy | auto_disabled（连续失败被自动下线）| half_open（半开，恢复前试探）| unknown
     health_status = Column(String(16), nullable=False, default="unknown", server_default="unknown")
     last_check_at = Column(DateTime, nullable=True)
     consecutive_failures = Column(Integer, nullable=False, default=0, server_default="0")

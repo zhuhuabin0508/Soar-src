@@ -1801,6 +1801,36 @@ function AgentEditor() {
                                                   <span>此工具标记为"需用户确认"，Agent 调用前会暂停等待确认</span>
                                                 </div>
                                               )}
+                                              {/* 脱敏开关：返回内容脱敏（PII / IP），存 tool_configs[tool].redact */}
+                                              <div className="col-span-3 flex items-center gap-3 rounded bg-muted/60 px-2 py-1.5">
+                                                <span className="text-[10px] font-medium text-muted-foreground">脱敏</span>
+                                                <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-muted-foreground">
+                                                  <input
+                                                    type="checkbox"
+                                                    className="h-3.5 w-3.5 accent-primary"
+                                                    checked={!!cfg.redact?.redact_pii}
+                                                    onChange={(e) => {
+                                                      const next = { ...form.tool_configs }
+                                                      next[tool.value] = { ...next[tool.value], redact: { ...(next[tool.value]?.redact || {}), redact_pii: e.target.checked } }
+                                                      setField('tool_configs')(next)
+                                                    }}
+                                                  />
+                                                  脱敏 PII（邮箱/手机/身份证）
+                                                </label>
+                                                <label className="flex cursor-pointer items-center gap-1.5 text-[10px] text-muted-foreground">
+                                                  <input
+                                                    type="checkbox"
+                                                    className="h-3.5 w-3.5 accent-primary"
+                                                    checked={!!cfg.redact?.redact_ip}
+                                                    onChange={(e) => {
+                                                      const next = { ...form.tool_configs }
+                                                      next[tool.value] = { ...next[tool.value], redact: { ...(next[tool.value]?.redact || {}), redact_ip: e.target.checked } }
+                                                      setField('tool_configs')(next)
+                                                    }}
+                                                  />
+                                                  脱敏 IP
+                                                </label>
+                                              </div>
                                             </div>
                                           )}
                                         </div>

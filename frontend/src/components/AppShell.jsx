@@ -48,8 +48,7 @@ export const NAV_GROUPS = [
         permAny: [['agent', 'view'], ['workflow_list', 'view'], ['workflow_editor', 'view']],
       },
       { to: '/skills', icon: Library, label: '技能库', perm: ['skill', 'view'] },
-      { to: '/tools', icon: Wrench, label: '工具', perm: ['tool', 'view'] },
-      { to: '/mcp-tools', icon: Radio, label: 'MCP工具', perm: ['tool', 'view'] },
+      { to: '/tools', icon: Wrench, label: 'MCP工具', perm: ['tool', 'view'] },
       { to: '/knowledge-base', icon: BookOpen, label: '知识库', perm: ['knowledge_base', 'view'] },
     ],
   },
@@ -212,7 +211,7 @@ const BREADCRUMB_MAP = {
   '/workflows/:id/monitor': ['工作室', '工作流监控'],
   '/editor': ['工作室', '工作流编排'],
   '/skills': ['工作室', '技能库'],
-  '/tools': ['工作室', '工具'],
+  '/tools': ['工作室', 'MCP工具'],
   '/knowledge-base': ['工作室', '知识库'],
   '/llm-configs': ['连接配置', '模型设置'],
   '/devices': ['连接配置', '设备对接', '设备列表'],
@@ -414,8 +413,8 @@ function getBreadcrumbs(pathname) {
   if (pathname.startsWith('/agents/') && pathname.endsWith('/edit')) return ['工作室', '编辑智能体']
   if (pathname.startsWith('/agents/') && pathname.endsWith('/monitor')) return ['工作室', '智能体监控']
   if (pathname.startsWith('/workflows/') && pathname.endsWith('/monitor')) return ['工作室', '工作流监控']
-  if (pathname.startsWith('/tools/') && pathname.endsWith('/edit')) return ['工作室', '编辑工具']
-  if (pathname.startsWith('/tools/new')) return ['工作室', '新建工具']
+  if (pathname.startsWith('/tools/') && pathname.endsWith('/edit')) return ['工作室', '编辑MCP工具']
+  if (pathname.startsWith('/tools/new')) return ['工作室', '新建MCP工具']
   if (pathname.startsWith('/agents/new') || pathname.startsWith('/agents/quick')) return ['工作室', '新建智能体']
   if (pathname.startsWith('/agents/') && pathname.endsWith('/advanced')) return ['工作室', '高级编辑']
   if (pathname.startsWith('/source-entries/')) return ['连接配置', '设备对接', '数据源条目', '详情']

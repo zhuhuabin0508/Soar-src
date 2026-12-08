@@ -16,9 +16,9 @@ import {
   MessageSquare, Sparkles, Settings, Pin, MapPin, Brain, ScrollText, Paperclip, Check,
   X, Loader2, AlertTriangle, Sheet, FileText, File, Flag, Wrench, Download,
   ChevronDown, ChevronRight, HelpCircle, ArrowUp, Trash2, MoreHorizontal, Pencil, PinOff,
-  Presentation, Globe,
+  Presentation, Globe, ShieldAlert,
 } from 'lucide-react'
-import { agents as agentsApi, agentFiles as agentFilesApi, llmConfigs as llmConfigsApi, skills as skillsApi } from '../api/client'
+import { agents as agentsApi, agentFiles as agentFilesApi, llmConfigs as llmConfigsApi, skills as skillsApi, request as apiRequest } from '../api/client'
 import MarkdownRenderer from '../components/MarkdownRenderer'
 import { EmptyState, Skeleton } from '../components/ui'
 import { toast } from '../store/toastStore'
@@ -1194,6 +1194,33 @@ export default function ChatPage() {
       toast.info('该对话正在生成回复，请稍候')
     }
   }, [selectedAgentId, streaming, agentList, updateMessages, uploadedFiles, ensureReadDocumentEnabled, overridePayload, activeSid, userScope])
+
+  // ----- 高危工具审批：确认/拒绝 → 调审批接口 → 重新发送让智能体继续 -----
+  const handleApprove = useCallback(async (approval) => {
+    try {
+      await apiRequest(`/ban-workflow/approvals/${approval.ticket_id}/approve`, {
+        method: 'POST',
+        body: JSON.stringify({ comment: '已在对话中确认执行' }),
+      })
+      toast.success('已确认，正在执行该操作…')
+      sendText('已确认执行该高危操作，请继续。')
+    } catch (e) {
+      toast.error('确认失败: ' + (e.message || e))
+    }
+  }, [sendText])
+
+  const handleReject = useCallback(async (approval) => {
+    try {
+      await apiRequest(`/ban-workflow/approvals/${approval.ticket_id}/reject`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: '用户在对话中拒绝' }),
+      })
+      toast.success('已拒绝，智能体将换用安全方案')
+      sendText('已拒绝该高危操作，请不要执行，请换一个安全的方案。')
+    } catch (e) {
+      toast.error('拒绝失败: ' + (e.message || e))
+    }
+  }, [sendText])
 
   // ----- 发送消息（输入框入口，读取 inputText）-----
   const sendMessage = useCallback((skillIds = []) => {
@@ -2384,6 +2411,8 @@ function ChatMain({
                     onAnswerClarify={(clarifyIndex, choice) =>
                       onAnswerClarify(msg.id, clarifyIndex, choice)
                     }
+                    onApprove={handleApprove}
+                    onReject={handleReject}
                     isLast={msg.id === messages[messages.length - 1]?.id}
                   />
                 )
@@ -2403,7 +2432,7 @@ function ChatMain({
 // ============================================================================
 // 消息气泡
 // ============================================================================
-function MessageBubble({ msg, onRegenerate, onDelete, onEdit, onToggleDelegate, onAnswerClarify, isLast, sendState = '' }) {
+function MessageBubble({ msg, onRegenerate, onDelete, onEdit, onToggleDelegate, onAnswerClarify, isLast, sendState = '', onApprove, onReject }) {
   const isUser = msg.role === 'user'
   // 用户消息可能带有「文件注入前缀」（历史缓存/服务端），展示时还原为原始输入
   const visibleContent = isUser ? stripFileWrapper(msg.content) : msg.content
@@ -2411,6 +2440,18 @@ function MessageBubble({ msg, onRegenerate, onDelete, onEdit, onToggleDelegate, 
   const [processOpen, setProcessOpen] = useState(false)
   // 用户消息编辑态
   const [editing, setEditing] = useState(false)
+
+  // ===== 高危工具审批：从工具调用结果里找 pending_approval =====
+  const pendingApproval = useMemo(() => {
+    for (const tc of msg.toolCalls || []) {
+      if (!tc || tc.result == null) continue
+      try {
+        const o = typeof tc.result === 'string' ? JSON.parse(tc.result) : tc.result
+        if (o && o.status === 'pending_approval') return o
+      } catch { /* 非 JSON 结果跳过 */ }
+    }
+    return null
+  }, [msg.toolCalls])
 
   // ===== 正文文件名点击下载（generate_document 产物 + file 事件文件） =====
   // msg 引用在两次更新之间保持稳定 → fileLinks 引用稳定，避免输入重渲染时
@@ -2528,6 +2569,46 @@ function MessageBubble({ msg, onRegenerate, onDelete, onEdit, onToggleDelegate, 
                   onPick={(choice) => onAnswerClarify?.(i, choice)}
                 />
               ))}
+            </div>
+          )}
+
+          {/* 高危工具审批卡片（需要用户在对话中确认/拒绝） */}
+          {!isUser && pendingApproval && (
+            <div className="mt-1.5 w-full rounded-lg border border-warning/40 bg-warning/5 p-3">
+              <div className="flex items-center gap-2 text-sm font-medium text-foreground">
+                <ShieldAlert className="h-4 w-4 text-warning" />
+                高危操作待审批
+              </div>
+              <div className="mt-1.5 text-xs text-muted-foreground">
+                工具：<span className="font-mono text-foreground">{pendingApproval.tool || '-'}</span>
+                {pendingApproval.danger_level ? (
+                  <span className="ml-2">危险等级：<span className="font-medium text-warning">{pendingApproval.danger_level}</span></span>
+                ) : null}
+              </div>
+              {pendingApproval.arguments && Object.keys(pendingApproval.arguments).length > 0 && (
+                <pre className="mt-1.5 max-h-32 overflow-auto rounded bg-muted p-2 text-[11px] leading-relaxed text-foreground">
+                  {JSON.stringify(pendingApproval.arguments, null, 2)}
+                </pre>
+              )}
+              <p className="mt-1.5 text-xs text-muted-foreground">{pendingApproval.message || '该操作需要您确认后才会执行'}</p>
+              <div className="mt-2 flex gap-2">
+                <button
+                  type="button"
+                  onClick={() => onApprove?.(pendingApproval)}
+                  disabled={msg.status === 'streaming'}
+                  className="btn-primary btn-sm"
+                >
+                  <Check className="h-3.5 w-3.5" /> 确认执行
+                </button>
+                <button
+                  type="button"
+                  onClick={() => onReject?.(pendingApproval)}
+                  disabled={msg.status === 'streaming'}
+                  className="btn-secondary btn-sm"
+                >
+                  <X className="h-3.5 w-3.5" /> 拒绝
+                </button>
+              </div>
             </div>
           )}
 
