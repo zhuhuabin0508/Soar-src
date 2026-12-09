@@ -420,7 +420,6 @@ async def execute_search_assets(
     department: str = "",
     type_code: str | None = None,
     limit: int = 20,
-    type_codes: list[str] | None = None,
     user_id: int | None = None,
 ):
     """供工具沙箱 / 测试页调用的资产检索入口。
@@ -428,10 +427,8 @@ async def execute_search_assets(
     行为与运行时 ``search_assets`` 一致：keyword 含 IPv4/CIDR 时，
     除资产清单外同时检索资产发现数据并合并返回（见 ``_build_asset_tool``）。
     ``user_id`` 为调用人，用于资产清单组织范围过滤；为空时清单为空并返回原因。
+    ``type_code`` 为历史参数，当前检索覆盖全部资产类型，传值不生效。
     """
-    # type_codes 参数已废弃：search_assets 始终检索全部资产类型 + 资产发现，
-    # 不再按智能体勾选的资产类型过滤（工具注册与否见 tool_engine._register_asset_tools）
-    _ = type_codes  # 兼容旧调用方签名
     tool = _build_asset_tool(user_id=user_id)
     if tool is None:
         return {"error": "资产检索工具不可用", "count": 0}
@@ -444,12 +441,8 @@ async def execute_search_assets(
     return result if isinstance(result, dict) else {"count": len(result or []), "assets": result or []}
 
 
-def _build_asset_tool(enabled_asset_types: list[str] | None = None, *, user_id: int | None = None):
+def _build_asset_tool(*, user_id: int | None = None):
     """构造资产检索工具（检索全部资产类型 + 资产发现，不按类型勾选过滤）。
-
-    ``enabled_asset_types`` 参数已废弃（保留仅为兼容旧调用方/测试）：
-    工具注册后始终检索**全部**资产清单类型（含未分类记录），
-    同一 IP 在主机/网段/出口/自定义类型等多类下的命中都会返回。
 
     IP 匹配策略（ip 列可能存储单 IP / IP 范围 / CIDR 三种格式）：
     - keyword 为单个 IPv4 时：做 **IP 包含判断**（查询 IP 是否落在存储值的

@@ -2026,7 +2026,6 @@ def import_assets(
                 continue
 
             # 冲突检测：同一组织节点下同标识才算冲突
-            dept = std_fields.get("department", "")
             existing = _check_identifier_conflict(
                 db, type_code, identifier, org_node_id, template=template,
             )
@@ -2416,8 +2415,6 @@ def detect_duplicates(
 
     此端点必须定义在 ``GET /{asset_id}`` 之前。
     """
-    from sqlalchemy import func
-
     # 预取所有模板的 allow_aggregate 配置：{code: bool}
     tpl_agg_map: dict[str, bool] = {
         t.code: bool(t.allow_aggregate)
@@ -2758,7 +2755,6 @@ def create_asset(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         # 查重：同一组织节点下同标识才算冲突（A/B 部门可各存一条）
-        department = std_fields.get("department", "")
         org_node_id = _resolve_asset_org_node(db, user, body.org_node_id)
         existing = _check_identifier_conflict(
             db, body.type_code, identifier, org_node_id, template=template,

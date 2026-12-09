@@ -120,11 +120,8 @@ def _would_create_cycle(db: Session, node_id: int, new_parent_id: int | None) ->
     return False
 
 
-def _can_edit_node(node: OrgNode, scope: OrgScope) -> bool:
-    return scope.all or node.id in scope.node_ids
-
-
-def _can_create_child(node: OrgNode, scope: OrgScope) -> bool:
+def _can_manage_node(node: OrgNode, scope: OrgScope) -> bool:
+    """全局维护者可维护整棵树，否则仅能维护授权节点。"""
     return scope.all or node.id in scope.node_ids
 
 
@@ -138,8 +135,8 @@ def _node_payload(node: OrgNode, scope: OrgScope) -> dict:
         "sort_order": node.sort_order,
         "created_at": to_beijing_iso(node.created_at),
         "updated_at": to_beijing_iso(node.updated_at),
-        "editable": _can_edit_node(node, scope),
-        "can_create_child": _can_create_child(node, scope),
+        "editable": _can_manage_node(node, scope),
+        "can_create_child": _can_manage_node(node, scope),
         # 仅全局维护者可删除，且根节点不允许删除
         "deletable": scope.all and node.parent_id is not None,
     }
