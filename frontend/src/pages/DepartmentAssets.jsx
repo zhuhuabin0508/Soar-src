@@ -5,12 +5,15 @@ import {
 import { departmentAssetsApi } from '../api/departmentAssets'
 import { Modal } from '../components/Dialog'
 import { confirm } from '../components/ConfirmDialog'
+import DataScopeHint, { useDataScopeSummary } from '../components/DataScopeHint'
 import { toast } from '../store/toastStore'
 import {
   PageContainer, PageHeader, Card, DataTable, Pagination, SearchInput, CompactSelect,
 } from '../components/ui'
 import { inputCls, labelCls } from '../components/property/FormControls'
 import { hasPermission } from '../utils/permissions'
+import { flattenOrgNodes } from '../utils/orgNodes'
+import { dataErrorText } from '../utils/apiError'
 
 // 字段定义：顺序与需求表格一致（序号由前端生成，不入库）
 const FIELDS = [
@@ -35,31 +38,6 @@ const EMPTY_FORM = {
   ...Object.fromEntries(FIELDS.map((field) => [field.key, ''])),
 }
 
-// 组织节点按 parent_id 展开成带层级的扁平列表，便于在导入弹窗里选择下级节点。
-// 父节点不在范围内的节点（如仅授权了某个下级）兜底按根层级追加。
-function flattenOrgNodes(items) {
-  const byParent = new Map()
-  for (const item of items || []) {
-    const key = item.parent_id ?? null
-    if (!byParent.has(key)) byParent.set(key, [])
-    byParent.get(key).push(item)
-  }
-  const result = []
-  const seen = new Set()
-  const walk = (parentId, depth) => {
-    for (const node of byParent.get(parentId) || []) {
-      if (seen.has(node.id)) continue
-      seen.add(node.id)
-      result.push({ ...node, depth })
-      walk(node.id, depth + 1)
-    }
-  }
-  walk(null, 0)
-  for (const item of items || []) {
-    if (!seen.has(item.id)) result.push({ ...item, depth: 0 })
-  }
-  return result
-}
 
 function DepartmentAssetModal({ open, editing, form, setForm, orgNodes, saving, onClose, onSave }) {
   return (
@@ -176,6 +154,7 @@ function DepartmentAssetImportModal({
 }
 
 export default function DepartmentAssets() {
+  const scopeSummary = useDataScopeSummary()
   const [items, setItems] = useState([])
   const [total, setTotal] = useState(0)
   const [loading, setLoading] = useState(true)
@@ -230,6 +209,8 @@ export default function DepartmentAssets() {
   }, [])
 
   const orgOptions = useMemo(() => flattenOrgNodes(orgNodes), [orgNodes])
+  // 完全没有任何可见节点：空列表要提示联系管理员，而不是显示「暂无数据」
+  const noScope = Boolean(scopeSummary && !scopeSummary.all && scopeSummary.node_count === 0)
 
   const rows = useMemo(
     () => items.map((item, index) => ({
@@ -327,7 +308,7 @@ export default function DepartmentAssets() {
       setModalOpen(false)
       await load()
     } catch (e) {
-      toast.error(`保存失败：${e.message || e}`)
+      toast.error(`保存失败：${dataErrorText(e, '保存失败')}`)
     } finally {
       setSaving(false)
     }
@@ -345,7 +326,7 @@ export default function DepartmentAssets() {
       toast.success('部门资产已删除')
       await load()
     } catch (e) {
-      toast.error(`删除失败：${e.message || e}`)
+      toast.error(`删除失败：${dataErrorText(e, '删除失败')}`)
     }
   }
 
@@ -435,6 +416,8 @@ export default function DepartmentAssets() {
         }
       />
 
+      <DataScopeHint summary={scopeSummary} className="mb-3" />
+
       <Card>
         <div className="flex flex-wrap items-center gap-2">
           <SearchInput
@@ -493,8 +476,12 @@ export default function DepartmentAssets() {
               columns={columns}
               data={rows}
               loading={loading}
-              emptyText="暂无部门资产"
-              emptyDescription="可手工新增，或下载模板后批量导入"
+              emptyText={noScope ? '当前账号暂无数据范围' : '暂无部门资产'}
+              emptyDescription={
+                noScope
+                  ? '请联系管理员分配组织节点或数据授权后查看'
+                  : '可手工新增，或下载模板后批量导入'
+              }
             />
           </div>
           <Pagination

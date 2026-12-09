@@ -20,6 +20,7 @@ from app.api.v1 import (
     backup,
     bigscreen,
     dashboard,
+    data_scope,
     deliverables,
     department_assets,
     device_templates,
@@ -101,6 +102,8 @@ api_router.include_router(users.router)
 api_router.include_router(roles.router)
 # 组织架构（数据权限的组织树主数据）
 api_router.include_router(org_nodes.router)
+# 数据范围摘要（页面范围提示）
+api_router.include_router(data_scope.router)
 # 系统配置
 api_router.include_router(system_config.router)
 # 系统监控（健康检查/性能指标/审计日志）

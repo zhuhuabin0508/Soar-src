@@ -8,6 +8,7 @@ function buildQuery(params = {}) {
   if (params.kb_id) qs.set('kb_id', params.kb_id)
   if (params.asset_type) qs.set('asset_type', params.asset_type)
   if (params.department) qs.set('department', params.department)
+  if (params.org_node_id) qs.set('org_node_id', params.org_node_id)
   if (params.criticality) qs.set('criticality', params.criticality)
   if (params.status) qs.set('status', params.status)
   if (params.source) qs.set('source', params.source)

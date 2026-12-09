@@ -21,6 +21,7 @@ from sqlalchemy.orm import Session
 from app.core.audit import get_client_ip
 from app.core.data_access import (
     DataScopeContext,
+    apply_org_node,
     apply_scope,
     get_scope_context,
     resolve_write_org_node,
@@ -661,6 +662,8 @@ def _apply_asset_filters(
     query, kb_id, asset_type, department, criticality, source, keyword,
     status=None, tag_id=None, type_code=None, template=None, field_filters=None,
     ctx: DataScopeContext | None = None,
+    org_node_id: int | None = None,
+    db: Session | None = None,
 ):
     """应用资产筛选条件（list_assets 与 /ids 共用，DRY）。
 
@@ -691,6 +694,9 @@ def _apply_asset_filters(
         query = query.filter(_keyword_condition(keyword, _template_keyword_columns(template)))
     for cond in _template_field_conditions(template, field_filters):
         query = query.filter(cond)
+    if org_node_id is not None and db is not None:
+        # 页面按组织节点筛选：选中父节点时同时包含其全部下级
+        query = apply_org_node(query, Asset.org_node_id, org_node_id, db)
     if ctx is not None:
         query = apply_scope(query, Asset, ctx)
     return query
@@ -783,6 +789,7 @@ def _filter_ids_by_ip_search(
     kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
     template, parsed_field_filters,
     order_by=None, limit=None, ctx: DataScopeContext | None = None,
+    org_node_id: int | None = None,
 ):
     """IP/CIDR 智能搜索两阶段过滤（``GET /assets`` 与 ``GET /assets/ids`` 共用）。
 
@@ -807,6 +814,7 @@ def _filter_ids_by_ip_search(
         db.query(Asset.id, Asset.ip, Asset.identifier, Asset.name, Asset.type_code),
         kb_id, asset_type, department, criticality, source, "", status, tag_id, type_code,
         template=template, field_filters=parsed_field_filters, ctx=ctx,
+        org_node_id=org_node_id, db=db,
     )
     if order_by is not None:
         light_query = light_query.order_by(order_by)
@@ -826,6 +834,7 @@ def _filter_ids_by_ip_search(
         db.query(Asset.id, Asset.extra_fields),
         kb_id, asset_type, department, criticality, source, "", status, tag_id, type_code,
         template=template, field_filters=parsed_field_filters, ctx=ctx,
+        org_node_id=org_node_id, db=db,
     )
     key_cond = _stage2_extra_ip_key_condition(db, ip_extra_keys)
     if key_cond is not None:
@@ -882,6 +891,7 @@ def list_assets(
     status: str = Query("", description="按生命周期状态筛选：in_use/idle/repair/retired/lost"),
     source: str = Query("", description="按来源筛选：kb_ingest/agent_add/manual"),
     tag_id: int | None = Query(None, description="按标签 ID 筛选"),
+    org_node_id: int | None = Query(None, description="按组织节点筛选（含全部下级）"),
     keyword: str = Query("", description="模糊搜索 identifier/name/ip/owner/department 及模板扩展字段"),
     field_filters: str = Query("", description="模板字段筛选（JSON 字符串 {field_key: value}），配合 type_code 使用"),
     sort_by: str = Query("id", description="排序字段：id/identifier/name/asset_type/criticality/status/created_at/updated_at"),
@@ -924,7 +934,7 @@ def list_assets(
             db, search_ip, search_net,
             kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
             template, parsed_field_filters,
-            order_by=order_dir, ctx=ctx,
+            order_by=order_dir, ctx=ctx, org_node_id=org_node_id,
         )
         total = len(filtered_ids)
         start = (page - 1) * page_size
@@ -949,6 +959,7 @@ def list_assets(
             db.query(Asset), kb_id, asset_type,
             department, criticality, source, keyword, status, tag_id, type_code,
             template=template, field_filters=parsed_field_filters, ctx=ctx,
+            org_node_id=org_node_id, db=db,
         )
 
         # 排序（白名单校验，非法值回退 id）
@@ -1059,6 +1070,7 @@ def list_asset_ids(
     status: str = Query("", description="按生命周期状态筛选"),
     source: str = Query("", description="按来源筛选"),
     tag_id: int | None = Query(None, description="按标签 ID 筛选"),
+    org_node_id: int | None = Query(None, description="按组织节点筛选（含全部下级）"),
     keyword: str = Query("", description="模糊搜索"),
     field_filters: str = Query("", description="模板字段筛选（JSON 字符串 {field_key: value}），配合 type_code 使用"),
     db: Session = Depends(get_db),
@@ -1087,13 +1099,14 @@ def list_asset_ids(
             db, search_ip, search_net,
             kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
             template, parsed_field_filters,
-            limit=10000, ctx=ctx,
+            limit=10000, ctx=ctx, org_node_id=org_node_id,
         )
         return {"ids": ids, "total": len(ids)}
     query = _apply_asset_filters(
         db.query(Asset.id), kb_id, asset_type,
         department, criticality, source, keyword, status, tag_id, type_code,
         template=template, field_filters=parsed_field_filters, ctx=ctx,
+        org_node_id=org_node_id, db=db,
     )
     rows = query.limit(10000).all()
     ids = [r[0] for r in rows]
