@@ -171,3 +171,31 @@ def assert_in_scope(org_node_id: int | None, scope: OrgScope) -> bool:
     if org_node_id is None:
         return False
     return int(org_node_id) in scope.node_ids
+
+
+def build_scope_payload(
+    scope: OrgScope | None,
+    user_id: int | None = None,
+    roles: Iterable[str] | None = None,
+) -> dict:
+    """统一的 scope 返回体（页面与智能体工具共用）。
+
+    ``scope`` 为空表示调用人/权限解析失败，此时返回空范围。
+    """
+    return {
+        "user_id": user_id,
+        "roles": sorted({str(role) for role in (roles or ()) if role}),
+        "all": bool(scope and scope.all),
+        "node_ids": sorted(scope.node_ids) if scope is not None else [],
+    }
+
+
+def org_name_map(db: Session, node_ids: Iterable[int | None]) -> dict[int, str]:
+    """批量取组织节点名称，避免列表序列化时的 N+1 查询。"""
+    ids = {int(node_id) for node_id in node_ids if node_id is not None}
+    if not ids:
+        return {}
+    return {
+        int(node_id): name
+        for node_id, name in db.query(OrgNode.id, OrgNode.name).filter(OrgNode.id.in_(ids))
+    }

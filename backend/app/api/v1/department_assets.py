@@ -18,12 +18,14 @@ from sqlalchemy import func, or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
-from app.core.data_scope import (
-    assert_in_scope,
-    expand_descendants,
-    resolve_org_scope,
-    scope_filter,
+from app.core.data_access import (
+    apply_org_node,
+    apply_scope,
+    get_scope_context,
+    resolve_write_org_node,
 )
+from app.core.data_filters import department_asset_keyword_filter
+from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
 from app.core.timezone import to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
@@ -131,37 +133,8 @@ def _active_node(db: Session, node_id: int) -> OrgNode:
     return node
 
 
-def _resolve_org_node(db: Session, user: User, requested_node_id: int | None) -> int:
-    """确定写入的组织节点：显式传节点需在范围内；否则落到调用人所属节点。"""
-    scope = resolve_org_scope(db, user)
-    if requested_node_id is not None:
-        node = _active_node(db, int(requested_node_id))
-        if not assert_in_scope(node.id, scope):
-            raise HTTPException(status_code=403, detail="不能在权限范围外写入部门资产")
-        return node.id
-
-    if user.org_node_id is not None:
-        return _active_node(db, int(user.org_node_id)).id
-
-    if scope.all:
-        root = (
-            db.query(OrgNode)
-            .filter(OrgNode.parent_id.is_(None), OrgNode.status == "active")
-            .order_by(OrgNode.id)
-            .first()
-        )
-        if root is not None:
-            return root.id
-
-    raise HTTPException(status_code=403, detail="当前账号没有所属组织节点，不能写入部门资产")
-
-
 def _org_names(db: Session, records: list[DepartmentAsset]) -> dict[int, str]:
-    node_ids = {int(r.org_node_id) for r in records if r.org_node_id is not None}
-    if not node_ids:
-        return {}
-    rows = db.query(OrgNode.id, OrgNode.name).filter(OrgNode.id.in_(node_ids)).all()
-    return {int(node_id): name for node_id, name in rows}
+    return org_name_map(db, [r.org_node_id for r in records])
 
 
 def _to_dict(record: DepartmentAsset, org_names: dict[int, str]) -> dict:
@@ -188,25 +161,9 @@ def _get_in_scope(db: Session, user: User, asset_id: int) -> DepartmentAsset:
 
 
 def _apply_filters(db: Session, query, keyword: str | None, org_node_id: int | None):
-    if keyword:
-        like = f"%{keyword.strip()}%"
-        query = query.filter(
-            or_(
-                DepartmentAsset.system_name.ilike(like),
-                DepartmentAsset.subsystem_name.ilike(like),
-                DepartmentAsset.asset_name.ilike(like),
-                DepartmentAsset.ip.ilike(like),
-                DepartmentAsset.app_ops_owner.ilike(like),
-                DepartmentAsset.security_owner.ilike(like),
-                DepartmentAsset.app_ops_dept.ilike(like),
-                DepartmentAsset.network_security_dept.ilike(like),
-            )
-        )
-    if org_node_id is not None:
-        # 选中父节点时同时匹配其全部下级（选中根节点即查看整棵树）
-        node_ids = expand_descendants(db, [int(org_node_id)])
-        query = query.filter(DepartmentAsset.org_node_id.in_(node_ids))
-    return query
+    query = department_asset_keyword_filter().apply(query, keyword)
+    # 选中父节点时同时匹配其全部下级（选中根节点即查看整棵树）
+    return apply_org_node(query, DepartmentAsset.org_node_id, org_node_id, db)
 
 
 @router.get("")
@@ -218,10 +175,8 @@ def list_department_assets(
     db: Session = Depends(get_db),
     current: User = Depends(require_permission("asset_department", "view")),
 ) -> dict:
-    scope = resolve_org_scope(db, current)
-    query = db.query(DepartmentAsset).filter(
-        scope_filter(DepartmentAsset.org_node_id, scope)
-    )
+    ctx = get_scope_context(db, current)
+    query = apply_scope(db.query(DepartmentAsset), DepartmentAsset, ctx)
     query = _apply_filters(db, query, keyword, org_node_id)
     total = query.count()
     records = (
@@ -442,7 +397,9 @@ async def import_department_assets(
         default_node_id = node.id
     else:
         try:
-            default_node_id = _resolve_org_node(db, current, None)
+            default_node_id = resolve_write_org_node(
+                db, current, None, resource_label="部门资产"
+            )
         except HTTPException:
             default_node_id = None
 
@@ -533,10 +490,8 @@ def export_department_assets(
     current: User = Depends(require_permission("asset_department", "export")),
 ) -> StreamingResponse:
     """导出部门资产为 CSV（含组织节点列）。"""
-    scope = resolve_org_scope(db, current)
-    query = db.query(DepartmentAsset).filter(
-        scope_filter(DepartmentAsset.org_node_id, scope)
-    )
+    ctx = get_scope_context(db, current)
+    query = apply_scope(db.query(DepartmentAsset), DepartmentAsset, ctx)
     query = _apply_filters(db, query, keyword, org_node_id)
     records = query.order_by(DepartmentAsset.id.desc()).all()
     org_names = _org_names(db, records)
@@ -590,7 +545,9 @@ def create_department_asset(
     data = _clean_payload(body)
     if not data.get("asset_name") and not data.get("ip"):
         raise HTTPException(status_code=400, detail="资产名称和 IP 至少填写一项")
-    node_id = _resolve_org_node(db, current, body.org_node_id)
+    node_id = resolve_write_org_node(
+        db, current, body.org_node_id, resource_label="部门资产"
+    )
     record = DepartmentAsset(
         org_node_id=node_id,
         created_by=current.id,
@@ -627,7 +584,9 @@ def update_department_asset(
     if not data.get("asset_name") and not data.get("ip"):
         raise HTTPException(status_code=400, detail="资产名称和 IP 至少填写一项")
     if body.org_node_id is not None and int(body.org_node_id) != int(record.org_node_id or 0):
-        record.org_node_id = _resolve_org_node(db, current, body.org_node_id)
+        record.org_node_id = resolve_write_org_node(
+            db, current, body.org_node_id, resource_label="部门资产"
+        )
     for key, value in data.items():
         setattr(record, key, value)
     record.updated_by = current.id

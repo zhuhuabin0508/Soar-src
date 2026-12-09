@@ -19,7 +19,13 @@ from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip
-from app.core.data_scope import OrgScope, assert_in_scope, resolve_org_scope, scope_filter
+from app.core.data_access import (
+    DataScopeContext,
+    apply_scope,
+    get_scope_context,
+    resolve_write_org_node,
+)
+from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
 from app.core.ip_validation import (
     looks_like_ip_key,
     validate_extra_ip_fields,
@@ -29,7 +35,6 @@ from app.core.log_receiver_manager.pipeline.enricher_stage import invalidate_ass
 from app.core.timezone import beijing_now
 from app.database import get_db
 from app.dependencies import get_current_user, require_role, require_permission, require_any_permission
-from app.models.agent import Agent
 from app.models.asset import Asset, AssetChange, AssetCustomField, AssetTag, AssetTypeTemplate
 from app.models.org_node import OrgNode
 from app.models.user import User
@@ -268,53 +273,6 @@ def _coerce_status(val) -> str:
     return val if val in _ASSET_STATUS_VALUES else "in_use"
 
 
-def _resolve_asset_org_node(
-    db: Session,
-    user: User,
-    requested_node_id: int | None,
-) -> int:
-    """确定资产写入的组织节点，并校验 active 与调用人范围。
-
-    - 显式传节点：必须存在、active，且在调用人数据范围内（全量除外）。
-    - 未传节点：写入调用人所属节点；admin 无节点时写入根节点。
-    - 调用人没有所属节点且不是全量范围：拒绝写入。
-    """
-    scope = resolve_org_scope(db, user)
-
-    def _active_node(node_id: int) -> OrgNode:
-        node = db.query(OrgNode).filter(OrgNode.id == node_id).first()
-        if node is None:
-            raise HTTPException(status_code=400, detail="所属组织节点不存在")
-        if node.status != "active":
-            raise HTTPException(status_code=400, detail="所属组织节点已停用")
-        return node
-
-    if requested_node_id is not None:
-        node = _active_node(int(requested_node_id))
-        if not assert_in_scope(node.id, scope):
-            raise HTTPException(status_code=403, detail="不能在权限范围外写入资产")
-        return node.id
-
-    if user.org_node_id is not None:
-        return _active_node(int(user.org_node_id)).id
-
-    if scope.all:
-        root = (
-            db.query(OrgNode)
-            .filter(OrgNode.parent_id.is_(None), OrgNode.status == "active")
-            .order_by(OrgNode.id)
-            .first()
-        )
-        if root is None:
-            raise HTTPException(status_code=400, detail="组织树没有可用的根节点")
-        return root.id
-
-    raise HTTPException(
-        status_code=403,
-        detail="当前账号没有所属组织节点，不能写入资产",
-    )
-
-
 def _resolve_import_org_node(
     db: Session,
     user: User,
@@ -323,7 +281,7 @@ def _resolve_import_org_node(
     """导入行组织节点：先按 code、再按 name 匹配活跃节点；空值走调用人默认节点。"""
     value = str(raw_value or "").strip()
     if not value:
-        return _resolve_asset_org_node(db, user, None)
+        return resolve_write_org_node(db, user, None, resource_label="资产")
     node = (
         db.query(OrgNode)
         .filter(OrgNode.status == "active", func.lower(OrgNode.code) == value.lower())
@@ -702,7 +660,7 @@ def _template_field_conditions(
 def _apply_asset_filters(
     query, kb_id, asset_type, department, criticality, source, keyword,
     status=None, tag_id=None, type_code=None, template=None, field_filters=None,
-    scope: OrgScope | None = None,
+    ctx: DataScopeContext | None = None,
 ):
     """应用资产筛选条件（list_assets 与 /ids 共用，DRY）。
 
@@ -733,8 +691,8 @@ def _apply_asset_filters(
         query = query.filter(_keyword_condition(keyword, _template_keyword_columns(template)))
     for cond in _template_field_conditions(template, field_filters):
         query = query.filter(cond)
-    if scope is not None:
-        query = query.filter(scope_filter(Asset.org_node_id, scope))
+    if ctx is not None:
+        query = apply_scope(query, Asset, ctx)
     return query
 
 
@@ -824,7 +782,7 @@ def _filter_ids_by_ip_search(
     db: Session, search_ip, search_net,
     kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
     template, parsed_field_filters,
-    order_by=None, limit=None, scope: OrgScope | None = None,
+    order_by=None, limit=None, ctx: DataScopeContext | None = None,
 ):
     """IP/CIDR 智能搜索两阶段过滤（``GET /assets`` 与 ``GET /assets/ids`` 共用）。
 
@@ -848,7 +806,7 @@ def _filter_ids_by_ip_search(
     light_query = _apply_asset_filters(
         db.query(Asset.id, Asset.ip, Asset.identifier, Asset.name, Asset.type_code),
         kb_id, asset_type, department, criticality, source, "", status, tag_id, type_code,
-        template=template, field_filters=parsed_field_filters, scope=scope,
+        template=template, field_filters=parsed_field_filters, ctx=ctx,
     )
     if order_by is not None:
         light_query = light_query.order_by(order_by)
@@ -867,7 +825,7 @@ def _filter_ids_by_ip_search(
     stage2_query = _apply_asset_filters(
         db.query(Asset.id, Asset.extra_fields),
         kb_id, asset_type, department, criticality, source, "", status, tag_id, type_code,
-        template=template, field_filters=parsed_field_filters, scope=scope,
+        template=template, field_filters=parsed_field_filters, ctx=ctx,
     )
     key_cond = _stage2_extra_ip_key_condition(db, ip_extra_keys)
     if key_cond is not None:
@@ -943,7 +901,7 @@ def list_assets(
     匹配、其余模糊匹配），标准列与 extra_fields JSON 自动路由。
     """
     # ===== 模板上下文（模板字段筛选 + 关键词覆盖 extra 字段） =====
-    scope = resolve_org_scope(db, current)
+    ctx = get_scope_context(db, current)
     template = _get_template(db, type_code) if type_code else None
     parsed_field_filters = _parse_field_filters(field_filters)
 
@@ -966,7 +924,7 @@ def list_assets(
             db, search_ip, search_net,
             kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
             template, parsed_field_filters,
-            order_by=order_dir, scope=scope,
+            order_by=order_dir, ctx=ctx,
         )
         total = len(filtered_ids)
         start = (page - 1) * page_size
@@ -990,7 +948,7 @@ def list_assets(
         query = _apply_asset_filters(
             db.query(Asset), kb_id, asset_type,
             department, criticality, source, keyword, status, tag_id, type_code,
-            template=template, field_filters=parsed_field_filters, scope=scope,
+            template=template, field_filters=parsed_field_filters, ctx=ctx,
         )
 
         # 排序（白名单校验，非法值回退 id）
@@ -1067,11 +1025,7 @@ def to_dict_list_with_agent_name(records: list, db: Session) -> list[dict]:
     """序列化资产列表，附加 tags 与组织节点名称，便于前端展示。"""
     if not records:
         return []
-    node_ids = {r.org_node_id for r in records if r.org_node_id}
-    nodes_map: dict[int, str] = {}
-    if node_ids:
-        rows = db.query(OrgNode.id, OrgNode.name).filter(OrgNode.id.in_(node_ids)).all()
-        nodes_map = {node_id: name for node_id, name in rows}
+    nodes_map = org_name_map(db, [r.org_node_id for r in records])
     result = []
     for r in records:
         d = to_dict(r)
@@ -1125,7 +1079,7 @@ def list_asset_ids(
     template = _get_template(db, type_code) if type_code else None
     parsed_field_filters = _parse_field_filters(field_filters)
     search_ip, search_net = _parse_search_ip(keyword)
-    scope = resolve_org_scope(db, current)
+    ctx = get_scope_context(db, current)
     if search_ip or search_net:
         # 两阶段 IP 过滤与列表端点同一实现（结果集合一致，/ids 不排序、上限 10000），
         # 见 _filter_ids_by_ip_search
@@ -1133,13 +1087,13 @@ def list_asset_ids(
             db, search_ip, search_net,
             kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
             template, parsed_field_filters,
-            limit=10000, scope=scope,
+            limit=10000, ctx=ctx,
         )
         return {"ids": ids, "total": len(ids)}
     query = _apply_asset_filters(
         db.query(Asset.id), kb_id, asset_type,
         department, criticality, source, keyword, status, tag_id, type_code,
-        template=template, field_filters=parsed_field_filters, scope=scope,
+        template=template, field_filters=parsed_field_filters, ctx=ctx,
     )
     rows = query.limit(10000).all()
     ids = [r[0] for r in rows]
@@ -1164,7 +1118,7 @@ def get_field_options(
     返回 ``field_values`` 供模板字段筛选下拉补全选项。
     """
     base = db.query(Asset)
-    base = base.filter(scope_filter(Asset.org_node_id, resolve_org_scope(db, current)))
+    base = apply_scope(base, Asset, get_scope_context(db, current))
     if type_code:
         base = base.filter(Asset.type_code == type_code)
 
@@ -1205,7 +1159,7 @@ def get_asset_stats(
 ) -> dict:
     """资产统计信息（总数 / 按类型 / 按来源 / 按重要性 / 按状态 / 按模板）。"""
     query = db.query(Asset)
-    query = query.filter(scope_filter(Asset.org_node_id, resolve_org_scope(db, current)))
+    query = apply_scope(query, Asset, get_scope_context(db, current))
     if type_code:
         query = query.filter(Asset.type_code == type_code)
 
@@ -1264,7 +1218,7 @@ def get_asset_overview(
     from datetime import timedelta
 
     base = db.query(Asset)
-    base = base.filter(scope_filter(Asset.org_node_id, resolve_org_scope(db, current)))
+    base = apply_scope(base, Asset, get_scope_context(db, current))
     total = base.count()
 
     # 模板元信息 + 每个模板下资产数
@@ -1384,7 +1338,7 @@ def export_assets(
             if k:
                 selected_fields.add(k)
     query = db.query(Asset)
-    query = query.filter(scope_filter(Asset.org_node_id, resolve_org_scope(db, user)))
+    query = apply_scope(query, Asset, get_scope_context(db, user))
     if ids:
         # 解析逗号分隔的 ID，忽略非法值
         id_list = []
@@ -2424,7 +2378,7 @@ def detect_duplicates(
     base = db.query(Asset).filter(
         Asset.identifier != "", Asset.identifier.isnot(None)
     )
-    base = base.filter(scope_filter(Asset.org_node_id, resolve_org_scope(db, current)))
+    base = apply_scope(base, Asset, get_scope_context(db, current))
     if type_code:
         base = base.filter(Asset.type_code == type_code)
 
@@ -2522,12 +2476,10 @@ def batch_update_assets(
         for t in db.query(AssetTag).filter(AssetTag.id.in_(all_tag_ids)).all():
             tag_map[t.id] = t
     # 查出受影响资产，逐条更新并记 diff（不用 bulk update 以便记录每条变更）
-    scope = resolve_org_scope(db, user)
-    records = (
-        db.query(Asset)
-        .filter(Asset.id.in_(body.ids), scope_filter(Asset.org_node_id, scope))
-        .all()
-    )
+    ctx = get_scope_context(db, user)
+    records = apply_scope(
+        db.query(Asset).filter(Asset.id.in_(body.ids)), Asset, ctx
+    ).all()
     updated = 0
     for rec in records:
         before = _asset_snapshot(rec)
@@ -2755,7 +2707,7 @@ def create_asset(
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
         # 查重：同一组织节点下同标识才算冲突（A/B 部门可各存一条）
-        org_node_id = _resolve_asset_org_node(db, user, body.org_node_id)
+        org_node_id = resolve_write_org_node(db, user, body.org_node_id, resource_label="资产")
         existing = _check_identifier_conflict(
             db, body.type_code, identifier, org_node_id, template=template,
         )
@@ -2817,7 +2769,7 @@ def create_asset(
         raise HTTPException(status_code=422, detail=str(exc))
 
     # 查重：同一组织节点下同标识才算冲突
-    org_node_id = _resolve_asset_org_node(db, user, body.org_node_id)
+    org_node_id = resolve_write_org_node(db, user, body.org_node_id, resource_label="资产")
     existing = _check_identifier_conflict(
         db, body.type_code or "", identifier, org_node_id,
     )
@@ -2888,7 +2840,7 @@ def update_asset(
 
     org_node_id = record.org_node_id
     if body.org_node_id is not None:
-        org_node_id = _resolve_asset_org_node(db, user, body.org_node_id)
+        org_node_id = resolve_write_org_node(db, user, body.org_node_id, resource_label="资产")
 
     ip_addr = get_client_ip(request)
     before = _asset_snapshot(record)
@@ -3088,12 +3040,10 @@ def batch_delete_assets(
     if not ids:
         return {"ok": True, "deleted": 0}
     ip = get_client_ip(request) if request else None
-    scope = resolve_org_scope(db, user)
-    records = (
-        db.query(Asset)
-        .filter(Asset.id.in_(ids), scope_filter(Asset.org_node_id, scope))
-        .all()
-    )
+    ctx = get_scope_context(db, user)
+    records = apply_scope(
+        db.query(Asset).filter(Asset.id.in_(ids)), Asset, ctx
+    ).all()
     for rec in records:
         _record_asset_change(
             db, rec.id, rec.agent_id, "delete",

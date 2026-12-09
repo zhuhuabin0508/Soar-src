@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, create_model
 
+from app.core.data_scope import build_scope_payload, org_name_map
+
 logger = logging.getLogger(__name__)
 
 _TYPE_MAP = {
@@ -392,29 +394,6 @@ def _asset_scope_context(db, user_id) -> dict:
     }
 
 
-def _scope_payload(ctx: dict) -> dict:
-    scope = ctx.get("scope")
-    return {
-        "user_id": ctx.get("user_id"),
-        "roles": list(ctx.get("roles") or []),
-        "all": bool(scope.all) if scope is not None else False,
-        "node_ids": sorted(scope.node_ids) if scope is not None else [],
-    }
-
-
-def _org_name_map(db, rows) -> dict[int, str]:
-    """批量取资产行对应的组织节点名称。"""
-    from app.models.org_node import OrgNode
-
-    node_ids = {int(r.org_node_id) for r in rows if getattr(r, "org_node_id", None) is not None}
-    if not node_ids:
-        return {}
-    return {
-        int(node_id): name
-        for node_id, name in db.query(OrgNode.id, OrgNode.name).filter(OrgNode.id.in_(node_ids))
-    }
-
-
 async def execute_search_assets(
     keyword: str = "",
     department: str = "",
@@ -555,7 +534,7 @@ def _build_asset_tool(*, user_id: int | None = None):
             .all()
         )
         by_id = {r.id: r for r in rows}
-        org_names = _org_name_map(db, rows)
+        org_names = org_name_map(db, [r.org_node_id for r in rows])
         out: list[dict] = []
         for aid, closest_ip, dist in nearest:
             r = by_id.get(aid)
@@ -585,10 +564,10 @@ def _build_asset_tool(*, user_id: int | None = None):
             # 调用人范围：无调用人 / 无 asset_list:view / 无节点范围时返回空清单
             ctx = _asset_scope_context(db, user_id)
             if ctx["error"]:
-                return {"count": 0, "error": ctx["error"], "scope": _scope_payload(ctx)}
+                return {"count": 0, "error": ctx["error"], "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))}
             scope = ctx["scope"]
             if scope.is_empty:
-                return {"count": 0, "scope": _scope_payload(ctx)}
+                return {"count": 0, "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))}
             scope_cond = scope_filter(Asset.org_node_id, scope)
 
             # token 分类：单 IP / CIDR / 文本
@@ -724,10 +703,10 @@ def _build_asset_tool(*, user_id: int | None = None):
             if not per_token:
                 # 空 keyword：返回空分组（与原行为一致）
                 result = _pack([])
-                result["scope"] = _scope_payload(ctx)
+                result["scope"] = build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))
                 return result
-            org_names = _org_name_map(
-                db, [r for _, rows in per_token for r in rows]
+            org_names = org_name_map(
+                db, [r.org_node_id for _, rows in per_token for r in rows]
             )
             if len(per_token) == 1:
                 # 单一查询目标：保持原有按类型分组的返回结构
@@ -739,7 +718,7 @@ def _build_asset_tool(*, user_id: int | None = None):
                     result["matched"] = False
                     result["similar_ips"] = similar
                     result["similar_ips_count"] = len(similar)
-                result["scope"] = _scope_payload(ctx)
+                result["scope"] = build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))
                 return result
 
             # 批量：按查询目标分组返回，方便 LLM 逐 IP 对应命中结果
@@ -756,7 +735,7 @@ def _build_asset_tool(*, user_id: int | None = None):
                 "batch": True,
                 "count": total,
                 "queries": queries,
-                "scope": _scope_payload(ctx),
+                "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles")),
             }
         finally:
             db.close()

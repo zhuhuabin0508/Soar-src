@@ -8,8 +8,6 @@
 import asyncio
 import logging
 
-from sqlalchemy import or_
-
 logger = logging.getLogger(__name__)
 
 _MAX_LIMIT = 50
@@ -22,27 +20,6 @@ def _clamp_limit(limit) -> int:
     except (TypeError, ValueError):
         value = _DEFAULT_LIMIT
     return min(max(value, 1), _MAX_LIMIT)
-
-
-def _scope_payload(user_id, roles, scope) -> dict:
-    return {
-        "user_id": user_id,
-        "roles": list(roles or []),
-        "all": bool(scope.all) if scope is not None else False,
-        "node_ids": sorted(scope.node_ids) if scope is not None else [],
-    }
-
-
-def _org_name_map(db, rows) -> dict[int, str]:
-    from app.models.org_node import OrgNode
-
-    node_ids = {int(r.org_node_id) for r in rows if r.org_node_id is not None}
-    if not node_ids:
-        return {}
-    return {
-        int(node_id): name
-        for node_id, name in db.query(OrgNode.id, OrgNode.name).filter(OrgNode.id.in_(node_ids))
-    }
 
 
 def _serialize(row, org_names: dict[int, str]) -> dict:
@@ -81,11 +58,12 @@ def _run_sync(
     limit: int,
     user_id: int | None,
 ) -> dict:
-    from app.core.data_scope import (
-        expand_descendants,
-        resolve_org_scope,
-        scope_filter,
+    from app.core.data_access import DataScopeContext, apply_org_node, apply_scope
+    from app.core.data_filters import (
+        department_asset_exact_filter,
+        department_asset_keyword_filter,
     )
+    from app.core.data_scope import build_scope_payload, org_name_map, resolve_org_scope
     from app.database import SessionLocal
     from app.dependencies import has_permission_for_user, resolve_role_names
     from app.models.department_asset import DepartmentAsset
@@ -96,7 +74,7 @@ def _run_sync(
             "count": 0,
             "assets": [],
             "error": "缺少调用人（current_user_id），无法检索部门资产",
-            "scope": _scope_payload(None, [], None),
+            "scope": build_scope_payload(None),
         }
 
     db = SessionLocal()
@@ -107,7 +85,7 @@ def _run_sync(
                 "count": 0,
                 "assets": [],
                 "error": "调用人不存在或已停用，无法检索部门资产",
-                "scope": _scope_payload(user_id, [], None),
+                "scope": build_scope_payload(None, user_id, []),
             }
         roles = sorted(resolve_role_names(user, db))
         if not has_permission_for_user(db, user, "asset_department", "view"):
@@ -115,13 +93,12 @@ def _run_sync(
                 "count": 0,
                 "assets": [],
                 "error": "当前账号没有部门资产查看权限",
-                "scope": _scope_payload(user.id, roles, None),
+                "scope": build_scope_payload(None, user.id, roles),
             }
 
         scope = resolve_org_scope(db, user)
-        query = db.query(DepartmentAsset).filter(
-            scope_filter(DepartmentAsset.org_node_id, scope)
-        )
+        ctx = DataScopeContext(user.id, scope, tuple(roles))
+        query = apply_scope(db.query(DepartmentAsset), DepartmentAsset, ctx)
         if org_node_id not in (None, ""):
             try:
                 node_id = int(org_node_id)
@@ -130,51 +107,34 @@ def _run_sync(
                     "count": 0,
                     "assets": [],
                     "error": "org_node_id 必须是整数",
-                    "scope": _scope_payload(user.id, roles, scope),
+                    "scope": build_scope_payload(scope, user.id, roles),
                 }
             # 选中父节点时同时匹配其全部下级；与调用人范围取交集，不会越界
-            query = query.filter(
-                DepartmentAsset.org_node_id.in_(expand_descendants(db, [node_id]))
-            )
-        if keyword:
-            like = f"%{keyword.strip()}%"
-            query = query.filter(
-                or_(
-                    DepartmentAsset.system_name.ilike(like),
-                    DepartmentAsset.subsystem_name.ilike(like),
-                    DepartmentAsset.asset_name.ilike(like),
-                    DepartmentAsset.ip.ilike(like),
-                    DepartmentAsset.app_ops_owner.ilike(like),
-                    DepartmentAsset.security_owner.ilike(like),
-                    DepartmentAsset.app_ops_dept.ilike(like),
-                    DepartmentAsset.network_security_dept.ilike(like),
-                )
-            )
+            query = apply_org_node(query, DepartmentAsset.org_node_id, node_id, db)
+        query = department_asset_keyword_filter().apply(query, keyword)
         if system_name:
             query = query.filter(
                 DepartmentAsset.system_name.ilike(f"%{system_name.strip()}%")
             )
         if ip:
             query = query.filter(DepartmentAsset.ip.ilike(f"%{ip.strip()}%"))
-        if deploy_env:
-            query = query.filter(DepartmentAsset.deploy_env == deploy_env.strip())
-        if category_l1:
-            query = query.filter(DepartmentAsset.category_l1 == category_l1.strip())
-        if category_l2:
-            query = query.filter(DepartmentAsset.category_l2 == category_l2.strip())
-        if cloud:
-            query = query.filter(DepartmentAsset.cloud == cloud.strip())
+        query = department_asset_exact_filter().apply(query, {
+            "deploy_env": deploy_env,
+            "category_l1": category_l1,
+            "category_l2": category_l2,
+            "cloud": cloud,
+        })
 
         rows = (
             query.order_by(DepartmentAsset.id.desc())
             .limit(_clamp_limit(limit))
             .all()
         )
-        org_names = _org_name_map(db, rows)
+        org_names = org_name_map(db, [row.org_node_id for row in rows])
         return {
             "count": len(rows),
             "assets": [_serialize(row, org_names) for row in rows],
-            "scope": _scope_payload(user.id, roles, scope),
+            "scope": build_scope_payload(scope, user.id, roles),
         }
     except Exception as exc:  # noqa: BLE001
         logger.exception("部门资产检索失败: %s", exc)
