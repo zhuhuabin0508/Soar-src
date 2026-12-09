@@ -1421,7 +1421,8 @@ export default function AssetList() {
       await assetsApi.remove(rec.id)
       setDetail(null); load()
     } catch (e) {
-      toast.error(dataErrorText(e, '删除失败'))
+      // 403 已由请求客户端弹出具体原因，这里不再覆盖成第二条提示
+      if (e?.status !== 403) toast.error(dataErrorText(e, '删除失败'))
     }
   }
   const handleBatchDelete = async () => {

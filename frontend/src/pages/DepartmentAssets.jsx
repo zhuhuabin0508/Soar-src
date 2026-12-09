@@ -308,7 +308,8 @@ export default function DepartmentAssets() {
       setModalOpen(false)
       await load()
     } catch (e) {
-      toast.error(`保存失败：${dataErrorText(e, '保存失败')}`)
+      // 403 已由请求客户端弹出具体原因，这里不再覆盖成第二条提示
+      if (e?.status !== 403) toast.error(`保存失败：${dataErrorText(e, '保存失败')}`)
     } finally {
       setSaving(false)
     }
@@ -326,7 +327,7 @@ export default function DepartmentAssets() {
       toast.success('部门资产已删除')
       await load()
     } catch (e) {
-      toast.error(`删除失败：${dataErrorText(e, '删除失败')}`)
+      if (e?.status !== 403) toast.error(`删除失败：${dataErrorText(e, '删除失败')}`)
     }
   }
 

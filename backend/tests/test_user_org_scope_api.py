@@ -281,3 +281,37 @@ def test_delete_user_purges_org_grants():
     finally:
         db.close()
     assert left == 0
+
+
+def test_user_directory_follows_assignable_org_scope():
+    """非 admin 的用户列表、导出和单用户修改只覆盖自己可分配的节点。"""
+    import io
+
+    from openpyxl import load_workbook
+
+    admin, manager, _, _, _, node_b = _setup_users()
+    db = _db()
+    try:
+        role = db.query(Role).filter(Role.id == manager.role_id).one()
+        role.permissions = {"user": ["view", "edit", "export"]}
+        db.commit()
+        db.refresh(role)
+        outsider = _user(db, "outsider", role, node_b.id)
+    finally:
+        db.close()
+
+    listed = _client(manager).get("/users")
+    assert listed.status_code == 200, listed.text
+    assert {item["username"] for item in listed.json()} == {"manager", "target"}
+
+    admin_names = {item["username"] for item in _client(admin).get("/users").json()}
+    assert {"admin", "manager", "target", "outsider"} <= admin_names
+
+    denied = _client(manager).put(f"/users/{outsider.id}", json={"display_name": "越权"})
+    assert denied.status_code == 404
+
+    exported = _client(manager).get(f"/users/export?ids={outsider.id},{manager.id}")
+    assert exported.status_code == 200, exported.text
+    workbook = load_workbook(io.BytesIO(exported.content))
+    usernames = [row[0] for row in workbook.active.iter_rows(min_row=2, values_only=True)]
+    assert usernames == ["manager"]

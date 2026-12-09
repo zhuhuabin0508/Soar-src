@@ -115,6 +115,27 @@ def _allowed_org_node_ids(db: Session, current: User) -> set[int] | None:
     return set(data_scope.node_ids) | set(maintain_scope.node_ids)
 
 
+def _scope_user_query(db: Session, current: User):
+    """按可分配节点过滤用户查询。
+
+    admin、全量数据范围、``org:edit``（整棵树维护）保持不限制。
+    其余账号只能看到这些节点上的用户；未归属节点的账号仅全量操作人可见。
+    """
+    query = db.query(User)
+    allowed = _allowed_org_node_ids(db, current)
+    if allowed is None:
+        return query
+    return query.filter(User.org_node_id.in_(allowed))
+
+
+def _get_scoped_user(db: Session, current: User, user_id: int) -> User:
+    """读取操作人可见的用户；不存在或范围外统一 404。"""
+    user = _scope_user_query(db, current).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return user
+
+
 def _validate_org_node_for_current(
     db: Session,
     current: User,
@@ -176,13 +197,16 @@ def _purge_if_table_exists(db: Session, inspector, model, *criteria) -> int:
 @router.get("", response_model=list[UserOut])
 def list_users(
     db: Session = Depends(get_db),
-    _: User = Depends(require_permission("user", "view")),
+    current: User = Depends(require_permission("user", "view")),
 ) -> list[UserOut]:
-    """列出所有用户（含角色显示名与冻结状态）。"""
+    """列出当前操作人可见的用户（含角色显示名与冻结状态）。
+
+    admin 与整棵树维护者看到全部账号；其余账号只看到自己可分配节点上的用户。
+    """
     from app.core.security_policy import get_security_policy, is_account_locked
 
-    logger.info("列出所有用户")
-    users = db.query(User).order_by(User.id).all()
+    logger.info("列出用户: operator=%s", current.username)
+    users = _scope_user_query(db, current).order_by(User.id).all()
     # 批量查询角色名和组织节点名，避免 N+1
     role_ids = {u.role_id for u in users if u.role_id}
     roles_map: dict[int, str] = {}
@@ -442,6 +466,12 @@ async def import_users(
     policy = get_security_policy(db)
     strategy = conflict_strategy if conflict_strategy in ("skip", "overwrite") else "skip"
     admin_op = is_admin(current, db)
+    operator_allowed = _allowed_org_node_ids(db, current)
+
+    def _user_visible(user: User) -> bool:
+        if operator_allowed is None:
+            return True
+        return user.org_node_id is not None and int(user.org_node_id) in operator_allowed
 
     def cell(row: list, key: str) -> str:
         i = idx[key]
@@ -512,6 +542,9 @@ async def import_users(
 
         if existing:
             # ===== 覆盖更新 =====
+            if not _user_visible(existing):
+                fail("不能修改权限范围外的用户")
+                continue
             if not admin_op and is_admin(existing, db):
                 fail("仅管理员可覆盖管理员账号")
                 continue
@@ -562,6 +595,13 @@ async def import_users(
                 fail("；".join(pwd_errors))
                 continue
             final_role = role_name or "analyst"
+            # 有节点范围的操作人导入的新用户落到自己的所属节点，否则导入后自己看不到
+            import_org_id = None
+            if operator_allowed is not None:
+                if current.org_node_id is None or int(current.org_node_id) not in operator_allowed:
+                    fail("当前账号没有可归属的组织节点，不能导入用户")
+                    continue
+                import_org_id = int(current.org_node_id)
             user = User(
                 username=username,
                 password_hash=hash_password(password),
@@ -569,6 +609,7 @@ async def import_users(
                 email=email or None,
                 role=final_role,
                 role_id=role_id,
+                org_node_id=import_org_id,
                 is_active=is_active_val if is_active_val is not None else True,
                 allowed_login_methods=allowed_methods,
                 phone=phone or None,
@@ -602,12 +643,12 @@ def export_users(
 ) -> StreamingResponse:
     """导出用户列表为 xlsx（不含密码等敏感字段）。
 
-    - 未传 ``ids``：导出全部用户；
-    - 传 ``ids``：只导出选中的用户（用于「导出选中」）。
+    - 未传 ``ids``：导出当前操作人可见的全部用户；
+    - 传 ``ids``：只导出选中且在可见范围内的用户（用于「导出选中」）。
     """
     from app.core.audit import get_client_ip, log_audit
 
-    query = db.query(User)
+    query = _scope_user_query(db, current)
     if ids:
         id_list = [int(p) for p in ids.split(",") if p.strip().isdigit()]
         if id_list:
@@ -669,9 +710,7 @@ def update_user(
     权限的非 admin 用户只能更新 ``display_name``/``email``/``allowed_login_methods``
     等非敏感资料字段，杜绝通过批量更新把普通账号提升为管理员。
     """
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 角色/启用状态为敏感字段：仅 admin 可修改（防特权升级 / Mass Assignment）
     sensitive_fields = ("role", "role_id", "is_active")
@@ -773,9 +812,7 @@ def get_user_org_grants(
     """读取用户的额外组织节点授权（仅 admin 可见）。"""
     if not is_admin(current, db):
         raise HTTPException(status_code=403, detail="仅管理员可查看额外组织授权")
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    _get_scoped_user(db, current, user_id)
     return {"items": _org_grant_items(db, user_id)}
 
 
@@ -789,9 +826,7 @@ def update_user_org_grants(
     """替换用户的额外组织节点授权（仅 admin）。"""
     if not is_admin(current, db):
         raise HTTPException(status_code=403, detail="仅管理员可配置额外组织授权")
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    _get_scoped_user(db, current, user_id)
 
     node_ids = [item.org_node_id for item in body.grants]
     if len(node_ids) != len(set(node_ids)):
@@ -857,9 +892,7 @@ def update_user_data_scope_all(
     """设置 admin 用户是否查看全部已挂节点数据（仅 admin）。"""
     if not is_admin(current, db):
         raise HTTPException(status_code=403, detail="仅管理员可修改全量数据范围")
-    user = db.query(User).filter(User.id == user_id).first()
-    if user is None:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
     if not is_admin(user, db):
         raise HTTPException(status_code=400, detail="仅 admin 用户支持全量数据范围")
     if body.data_scope_all and user.org_node_id is None:
@@ -923,9 +956,7 @@ def delete_user(
     if current.id == user_id:
         raise HTTPException(status_code=400, detail="不可删除当前登录账号")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 保护最后一个管理员（role 字段或 role_id 指向 admin 角色均计入）
     if is_admin(user, db):
@@ -1024,9 +1055,7 @@ def reset_password(
     重置即解冻：被冻结账户多因密码连续错误，重置后同步清零失败计数、
     清空锁定截止时间，用户可直接用新密码登录（首登仍强制改密）。
     """
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 目标是管理员账号时仅 admin 可重置（防垂直越权接管）
     if is_admin(user, db) and not is_admin(current, db):
@@ -1065,9 +1094,7 @@ def toggle_active(
     if current.id == user_id:
         raise HTTPException(status_code=400, detail="不可禁用当前登录账号")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 禁用/启用管理员账号为高敏感操作：仅 admin 可执行
     if is_admin(user, db) and not is_admin(current, db):
@@ -1124,9 +1151,7 @@ def unlock_user(
     from app.core.audit import get_client_ip, log_audit
     from app.core.security_policy import get_security_policy, is_account_locked
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 解锁管理员账号为高敏感操作：仅 admin 可执行（防越权解除管理员锁定）
     if is_admin(user, db) and not is_admin(current, db):
@@ -1195,9 +1220,7 @@ def force_logout(
     if current.id == user_id:
         raise HTTPException(status_code=400, detail="不可强制下线当前登录账号，请使用「退出登录」")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     revoked = revoke_all_sessions(user_id)
     ip = get_client_ip(request)

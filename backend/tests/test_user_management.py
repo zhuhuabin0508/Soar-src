@@ -31,7 +31,7 @@ from app.models.chat_session import ChatSession
 from app.models.feedback import Feedback
 from app.models.notification import Notification
 from app.models.notification_rule import NotificationRule
-from app.models.org_node import OrgNode
+from app.models.org_node import OrgNode, UserOrgGrant
 from app.models.resource_share import ResourceShare
 from app.models.role import Role
 from app.models.system_config import SystemConfig
@@ -53,6 +53,7 @@ _TABLES = [
     User.__table__,
     Role.__table__,
     OrgNode.__table__,
+    UserOrgGrant.__table__,
     SystemConfig.__table__,
     AgentMemory.__table__,
     TicketGroupMember.__table__,
@@ -169,8 +170,21 @@ def test_update_username_rejects_invalid_boundaries():
 def test_update_username_only_admin_can_change():
     _reset_db()
     _seed_user_manager_role()
-    operator = _seed_user(1, "operator", role="analyst", role_id=9)
+    _seed_user(1, "operator", role="analyst", role_id=9)
     _seed_user(2, "target")
+    db = _TestSessionLocal()
+    try:
+        node = OrgNode(name="同部门", status="active")
+        db.add(node)
+        db.commit()
+        db.refresh(node)
+        for user in db.query(User).all():
+            user.org_node_id = node.id
+        db.commit()
+        operator = db.query(User).filter(User.id == 1).one()
+        db.expunge(operator)
+    finally:
+        db.close()
     client = _client(operator)
 
     denied = client.put("/users/2", json={"username": "hacked"})
