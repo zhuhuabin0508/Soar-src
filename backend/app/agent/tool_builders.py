@@ -347,50 +347,23 @@ def _merge_discovery_results(payload: dict, discovery: dict) -> dict:
 
 
 def _asset_scope_context(db, user_id) -> dict:
-    """解析调用人的资产清单查看范围（页面与工具同一口径）。
+    """解析调用人的资产清单查看范围（复用工具数据权限公共扩展）。
 
     Returns:
         ``{"error": str|None, "scope": OrgScope|None, "user_id": int|None,
         "roles": list[str], "can_view": bool}``。
-        无调用人、用户停用、无 ``asset_list:view`` 时 ``error`` 有值，
-        调用方应返回空结果并说明原因。
     """
-    from app.core.data_scope import resolve_org_scope
-    from app.dependencies import has_permission_for_user, resolve_role_names
-    from app.models.user import User
+    from app.core.data_access import resolve_tool_scope
 
-    if not user_id:
-        return {
-            "error": "缺少调用人（current_user_id），无法检索资产清单",
-            "scope": None,
-            "user_id": None,
-            "roles": [],
-            "can_view": False,
-        }
-    user = db.query(User).filter(User.id == int(user_id)).first()
-    if user is None or not getattr(user, "is_active", False):
-        return {
-            "error": "调用人不存在或已停用，无法检索资产清单",
-            "scope": None,
-            "user_id": int(user_id),
-            "roles": [],
-            "can_view": False,
-        }
-    roles = sorted(resolve_role_names(user, db))
-    if not has_permission_for_user(db, user, "asset_list", "view"):
-        return {
-            "error": "当前账号没有资产清单查看权限",
-            "scope": None,
-            "user_id": user.id,
-            "roles": roles,
-            "can_view": False,
-        }
+    result = resolve_tool_scope(
+        db, user_id, module="asset_list", label="资产清单"
+    )
     return {
-        "error": None,
-        "scope": resolve_org_scope(db, user),
-        "user_id": user.id,
-        "roles": roles,
-        "can_view": True,
+        "error": result.error,
+        "scope": result.scope,
+        "user_id": result.user_id,
+        "roles": list(result.roles),
+        "can_view": result.allowed,
     }
 
 

@@ -48,6 +48,71 @@ class DataScopeContext:
         return build_scope_payload(self.scope, self.user_id, self.roles)
 
 
+@dataclass(frozen=True)
+class ToolDataScope:
+    """智能体工具调用人的数据范围结果（功能权限 + 组织范围）。"""
+
+    user_id: int | None
+    roles: tuple[str, ...]
+    scope: OrgScope | None
+    allowed: bool
+    error: str | None
+
+    def payload(self) -> dict:
+        return build_scope_payload(self.scope, self.user_id, self.roles)
+
+
+def resolve_tool_scope(
+    db: Session,
+    user_id: int | None,
+    *,
+    module: str,
+    action: str = "view",
+    label: str | None = None,
+) -> ToolDataScope:
+    """解析智能体工具调用人的功能权限与组织范围。
+
+    所有智能体工具共用这一口径：无调用人、账号停用、无功能权限时返回
+    ``error``；成功时 ``scope`` 用于过滤业务查询。
+    """
+    from app.core.permissions import MODULE_LABELS
+    from app.dependencies import has_permission_for_user, resolve_role_names
+
+    label = label or MODULE_LABELS.get(module, module)
+    if not user_id:
+        return ToolDataScope(
+            None, (), None, False,
+            f"缺少调用人（current_user_id），无法访问{label}",
+        )
+    user = db.query(User).filter(User.id == int(user_id)).first()
+    if user is None or not getattr(user, "is_active", False):
+        return ToolDataScope(
+            int(user_id), (), None, False, f"调用人不存在或已停用，无法访问{label}"
+        )
+    roles = tuple(sorted(resolve_role_names(user, db)))
+    if not has_permission_for_user(db, user, module, action):
+        return ToolDataScope(
+            user.id, roles, None, False, f"当前账号没有{label}查看权限"
+        )
+    return ToolDataScope(
+        user.id, roles, resolve_org_scope(db, user), True, None
+    )
+
+
+def apply_scope_dict(query, model, scope: dict | None):
+    """沙箱工具用：按 ``get_tool_data_scope`` 返回的字典过滤查询。
+
+    发生错误（无调用人/无权限）时返回空结果，避免向模型泄露数据。
+    """
+    column = getattr(model, "org_node_id")
+    data = scope if isinstance(scope, dict) else {}
+    if data.get("error"):
+        return query.filter(column.in_([]))
+    if data.get("all"):
+        return query
+    return query.filter(column.in_(data.get("node_ids") or []))
+
+
 def get_scope_context(db: Session, user: User) -> DataScopeContext:
     """计算调用人的数据范围与角色名（页面接口/智能体工具共用口径）。"""
     from app.dependencies import resolve_role_names

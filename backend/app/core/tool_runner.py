@@ -2159,7 +2159,6 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         from app.models.knowledge_base import KnowledgeBase, KnowledgeSegment
         from app.models.asset import Asset
         from app.models.device import Device, DeviceAction
-        from app.core.timezone import beijing_now
         namespace["SessionLocal"] = SessionLocal
         namespace["BannedIP"] = BannedIP
         namespace["BanRecord"] = BanRecord
@@ -2197,6 +2196,34 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     namespace["current_agent_id"] = agent_id
     # 当前对话用户 ID：供工具生成文件归属 created_by（双层隔离）
     namespace["current_user_id"] = user_id
+
+    # 智能体工具数据权限公共扩展：工具代码无需各自实现身份/权限/范围解析。
+    # 用法：
+    #   scope = get_tool_data_scope("asset_list")
+    #   if scope.get("error"): return {"count": 0, "error": scope["error"]}
+    #   query = apply_data_scope(query, Asset, scope)
+    def get_tool_data_scope(module: str, action: str = "view", label: str | None = None) -> dict:
+        from app.core.data_access import resolve_tool_scope
+        from app.database import SessionLocal as _ToolScopeSession
+
+        db = _ToolScopeSession()
+        try:
+            result = resolve_tool_scope(
+                db, user_id, module=module, action=action, label=label
+            )
+            payload = result.payload()
+            payload["error"] = result.error
+            return payload
+        finally:
+            db.close()
+
+    namespace["get_tool_data_scope"] = get_tool_data_scope
+    try:
+        from app.core.data_access import apply_scope_dict
+
+        namespace["apply_data_scope"] = apply_scope_dict
+    except ImportError:  # pragma: no cover
+        logger.debug("data_access 未安装，工具命名空间不注入 apply_data_scope")
 
     try:
         exec(compile(code, f"<tool:{name}>", "exec"), namespace)  # noqa: S102

@@ -385,28 +385,21 @@ async def execute_search_discovered_assets(
 ) -> dict:
     """检索资产发现原始数据（接口同步数据，不按组织树过滤）。
 
-    只校验调用人的 ``asset_discovery:view`` 功能权限；无调用人时返回空结果
-    并说明原因，避免智能体绕过登录身份读取数据。
+    通过工具数据权限公共扩展只校验调用人的 ``asset_discovery:view``
+    功能权限；无调用人时返回空结果并说明原因，避免智能体绕过登录身份读取数据。
     """
-    if not user_id:
-        return {
-            "error": "缺少调用人（current_user_id），无法检索资产发现",
-            "count": 0,
-            "assets": [],
-        }
+    from app.core.data_access import resolve_tool_scope
     from app.database import SessionLocal
-    from app.dependencies import has_permission_for_user
-    from app.models.user import User
 
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.id == int(user_id)).first()
-        if user is None or not getattr(user, "is_active", False):
-            return {"error": "调用人不存在或已停用，无法检索资产发现", "count": 0, "assets": []}
-        if not has_permission_for_user(db, user, "asset_discovery", "view"):
-            return {"error": "当前账号没有资产发现查看权限", "count": 0, "assets": []}
+        scope_result = resolve_tool_scope(
+            db, user_id, module="asset_discovery", label="资产发现"
+        )
     finally:
         db.close()
+    if scope_result.error:
+        return {"error": scope_result.error, "count": 0, "assets": []}
 
     text_keyword = (keyword or "").strip()
     if not text_keyword:

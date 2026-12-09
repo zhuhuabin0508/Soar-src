@@ -58,46 +58,35 @@ def _run_sync(
     limit: int,
     user_id: int | None,
 ) -> dict:
-    from app.core.data_access import DataScopeContext, apply_org_node, apply_scope
+    from app.core.data_access import (
+        DataScopeContext,
+        apply_org_node,
+        apply_scope,
+        resolve_tool_scope,
+    )
     from app.core.data_filters import (
         department_asset_exact_filter,
         department_asset_keyword_filter,
     )
-    from app.core.data_scope import build_scope_payload, org_name_map, resolve_org_scope
+    from app.core.data_scope import org_name_map
     from app.database import SessionLocal
-    from app.dependencies import has_permission_for_user, resolve_role_names
     from app.models.department_asset import DepartmentAsset
-    from app.models.user import User
-
-    if not user_id:
-        return {
-            "count": 0,
-            "assets": [],
-            "error": "缺少调用人（current_user_id），无法检索部门资产",
-            "scope": build_scope_payload(None),
-        }
 
     db = SessionLocal()
     try:
-        user = db.query(User).filter(User.id == int(user_id)).first()
-        if user is None or not getattr(user, "is_active", False):
+        result = resolve_tool_scope(
+            db, user_id, module="asset_department", label="部门资产"
+        )
+        if result.error:
             return {
                 "count": 0,
                 "assets": [],
-                "error": "调用人不存在或已停用，无法检索部门资产",
-                "scope": build_scope_payload(None, user_id, []),
-            }
-        roles = sorted(resolve_role_names(user, db))
-        if not has_permission_for_user(db, user, "asset_department", "view"):
-            return {
-                "count": 0,
-                "assets": [],
-                "error": "当前账号没有部门资产查看权限",
-                "scope": build_scope_payload(None, user.id, roles),
+                "error": result.error,
+                "scope": result.payload(),
             }
 
-        scope = resolve_org_scope(db, user)
-        ctx = DataScopeContext(user.id, scope, tuple(roles))
+        scope = result.scope
+        ctx = DataScopeContext(result.user_id, scope, result.roles)
         query = apply_scope(db.query(DepartmentAsset), DepartmentAsset, ctx)
         if org_node_id not in (None, ""):
             try:
@@ -107,7 +96,7 @@ def _run_sync(
                     "count": 0,
                     "assets": [],
                     "error": "org_node_id 必须是整数",
-                    "scope": build_scope_payload(scope, user.id, roles),
+                    "scope": result.payload(),
                 }
             # 选中父节点时同时匹配其全部下级；与调用人范围取交集，不会越界
             query = apply_org_node(query, DepartmentAsset.org_node_id, node_id, db)
@@ -134,7 +123,7 @@ def _run_sync(
         return {
             "count": len(rows),
             "assets": [_serialize(row, org_names) for row in rows],
-            "scope": build_scope_payload(scope, user.id, roles),
+            "scope": result.payload(),
         }
     except Exception as exc:  # noqa: BLE001
         logger.exception("部门资产检索失败: %s", exc)
