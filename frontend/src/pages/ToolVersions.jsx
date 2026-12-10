@@ -2,6 +2,7 @@ import { useEffect, useState, useCallback } from 'react'
 import {
   History, Inbox, Loader2, RotateCcw, Eye, GitCompareArrows, CheckCircle2,
   GitBranch, FlaskConical, Tag, Clock, User, MessageSquareText, GitCommitHorizontal,
+  Search, Wrench, Boxes, FileCode2,
 } from 'lucide-react'
 import { tools as toolsApi, request as apiRequest } from '../api/client'
 import { Modal } from '../components/Dialog'
@@ -38,7 +39,15 @@ function timeAgo(iso) {
 }
 
 export default function ToolVersions() {
+    const TYPE_LABEL = {
+    code: ['代码', 'text-blue-600 bg-blue-500/10'],
+    http: ['HTTP', 'text-emerald-600 bg-emerald-500/10'],
+    openapi: ['OpenAPI', 'text-violet-600 bg-violet-500/10'],
+  }
+
   const [loading, setLoading] = useState(false)
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState('all') // all | versionsed | gray | none
   const [rows, setRows] = useState([])
   const [histOpen, setHistOpen] = useState(false)
   const [histTool, setHistTool] = useState(null)
@@ -91,6 +100,16 @@ export default function ToolVersions() {
 
   const currentVersion = versions.length > 0 ? versions[0].version : null
   const grayConfig = histTool?.gray_config || {}
+  // 主列表统计
+  const versionsToolCount = rows.filter((r) => r.latest_version).length
+  const grayToolCount = rows.filter((r) => r.gray_config?.enabled).length
+  const filteredRows = (() => {
+    let list = rows
+    if (filter === 'versionsed') list = list.filter((r) => r.latest_version)
+    if (filter === 'gray') list = list.filter((r) => r.gray_config?.enabled)
+    if (search) list = list.filter((r) => r.name.toLowerCase().includes(search.toLowerCase()))
+    return list
+  })()
 
   function toggleCheck(v) {
     setChecked((c) => (c.includes(v) ? c.filter((x) => x !== v) : [...c, v]))
@@ -171,12 +190,15 @@ export default function ToolVersions() {
 
   const columns = [
     {
-      key: 'name', header: '名称', width: '220px',
+      key: 'name', header: '名称', width: '240px',
       render: (r) => (
         <span className="flex items-center gap-2 font-medium">
-          {r.name}
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+            <Wrench className="h-3.5 w-3.5" />
+          </span>
+          <span className="truncate">{r.name}</span>
           {r.gray_config?.enabled && (
-            <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/10 px-1 py-0.5 text-[10px] font-medium text-violet-600">
+            <span className="inline-flex shrink-0 items-center gap-0.5 rounded-full bg-violet-500/10 px-1.5 py-0.5 text-[10px] font-medium text-violet-600">
               <FlaskConical className="h-2.5 w-2.5" /> 灰度
             </span>
           )}
@@ -184,11 +206,18 @@ export default function ToolVersions() {
       ),
     },
     {
-      key: 'tool_type', header: '类型', width: '100px',
-      render: (r) => <span className="text-muted-foreground">{r.tool_type}</span>,
+      key: 'tool_type', header: '类型', width: '90px',
+      render: (r) => {
+        const t = TYPE_LABEL[r.tool_type] || [r.tool_type || '—', 'text-muted-foreground bg-muted']
+        return (
+          <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${t[1]}`}>
+            {t[0]}
+          </span>
+        )
+      },
     },
     {
-      key: 'latest_version', header: '版本', width: '90px',
+      key: 'latest_version', header: '版本', width: '80px',
       render: (r) => (
          r.latest_version ? (
           <span className="inline-flex h-5 min-w-8 items-center justify-center rounded-md bg-primary/10 px-1.5 font-mono text-[11px] font-semibold text-primary">
@@ -211,17 +240,88 @@ export default function ToolVersions() {
 
   return (
     <div>
+      {/* 顶部统计卡（可点击筛选） */}
+      <div className="mb-4 grid grid-cols-3 gap-3">
+        <button
+          type="button"
+          onClick={() => setFilter('all')}
+          className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition hover:shadow-md ${
+            filter === 'all' ? 'border-primary/50 bg-primary/5' : 'border-border bg-card'
+          }`}
+          title="显示全部工具"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-500/10 text-blue-500">
+            <Boxes className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-[11px] text-muted-foreground">工具总数</div>
+            <div className="text-2xl font-bold tabular-nums">{rows.length}</div>
+          </div>
+          <span className="ml-auto text-[10px] text-muted-foreground">{filter === 'all' ? '全部' : '点击查看全部'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilter(filter === 'versionsed' ? 'all' : 'versionsed')}
+          className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition hover:shadow-md ${
+            filter === 'versionsed' ? 'border-violet-500/50 bg-violet-500/5' : 'border-border bg-card'
+          }`}
+          title="查看有版本的工具"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-violet-500/10 text-violet-500">
+            <GitCommitHorizontal className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-[11px] text-muted-foreground">有版本的工具</div>
+            <div className="text-2xl font-bold tabular-nums">{versionsToolCount}</div>
+          </div>
+          <span className="ml-auto text-[10px] text-muted-foreground">{filter === 'versionsed' ? '已筛选' : '点击查看'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilter(filter === 'gray' ? 'all' : 'gray')}
+          className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition hover:shadow-md ${
+            filter === 'gray' ? 'border-amber-500/50 bg-amber-500/5' : 'border-border bg-card'
+          }`}
+          title="查看灰度中的工具"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-amber-500/10 text-amber-500">
+            <FlaskConical className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-[11px] text-muted-foreground">灰度中</div>
+            <div className="text-2xl font-bold tabular-nums">{grayToolCount}</div>
+          </div>
+          <span className="ml-auto text-[10px] text-muted-foreground">{filter === 'gray' ? '已筛选' : '点击查看'}</span>
+        </button>
+      </div>
+
+      {/* 搜索框 */}
+      <div className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2">
+        <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索工具名称..."
+          className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+        />
+        {search && (
+          <button type="button" onClick={() => setSearch('')} className="text-xs text-muted-foreground hover:text-foreground">
+            清除
+          </button>
+        )}
+      </div>
+
       {loading ? (
         <div className="flex items-center justify-center py-10 text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 加载中...
         </div>
-      ) : rows.length === 0 ? (
+      ) : filteredRows.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-16 text-muted-foreground">
           <Inbox className="h-8 w-8" />
-          <span>暂无工具</span>
+          <span>{search ? `没有匹配「${search}」的工具` : '暂无工具'}</span>
         </div>
       ) : (
-        <DataTable columns={columns} data={rows} rowKey="id" />
+        <DataTable columns={columns} data={filteredRows} rowKey="id" />
       )}
 
       <Modal
