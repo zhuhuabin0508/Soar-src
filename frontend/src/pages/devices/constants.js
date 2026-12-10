@@ -85,6 +85,7 @@ export const ACTION_TYPES = [
   { value: 'isolate_endpoint', label: '隔离终端' },
   { value: 'add_ioc', label: '添加 IOC' },
   { value: 'delete_ioc', label: '删除 IOC' },
+  { value: 'sync_asset', label: '资产同步' },
   { value: 'custom', label: '自定义' },
 ]
 
@@ -98,7 +99,7 @@ export const DEVICE_AUTH_TYPES = [
   { value: 'mtls', label: 'mTLS 双向证书' },
   { value: 'qingteng', label: '青藤签名 (JWT/Sign)' },
   { value: 'tianqing', label: '奇安信天擎 (ODP)' },
-  { value: 'jiaotu', label: '奇安信椒图云锁 (Token)' },
+  { value: 'jiaotu', label: '奇安信椒图云锁 (NGSOC Token)' },
   { value: 'sangfor_xdr', label: '深信服 XDR 联动码签名 (AK/SK)' },
 ]
 
@@ -109,6 +110,7 @@ export const ACTION_AUTH_TYPES = [
   { value: 'api_key', label: 'API Key' },
   { value: 'bearer', label: 'Bearer Token' },
   { value: 'qingteng', label: '青藤签名 (JWT/Sign)' },
+  { value: 'jiaotu', label: '奇安信椒图云锁 (NGSOC Token)' },
   { value: 'sangfor_xdr', label: '深信服 XDR 联动码签名 (AK/SK)' },
 ]
 

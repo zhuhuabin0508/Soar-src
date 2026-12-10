@@ -80,7 +80,9 @@ export async function request(path, options = {}) {
         permDetail = d.detail || d.message || ''
       } catch { /* ignore */ }
       toast.error(permDetail || '权限不足，无法执行此操作')
-      throw new Error(permDetail || '权限不足，无法执行此操作')
+      const forbidden = new Error(permDetail || '权限不足，无法执行此操作')
+      forbidden.status = 403
+      throw forbidden
     }
     // 401 未认证/token 过期：先尝试刷新令牌，刷新失败再跳转登录页
     // 使用全局标志避免并发请求触发多次刷新/跳转

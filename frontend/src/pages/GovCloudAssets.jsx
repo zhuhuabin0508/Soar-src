@@ -14,6 +14,7 @@ import {
 import { Modal, Drawer } from '../components/Dialog'
 import { inputCls } from '../components/property/FormControls'
 import { hasPermission } from '../utils/permissions'
+import { useRequestGate } from '../hooks/useRequestGate'
 
 const TYPE_ICONS = {
   cloud_host: Server,
@@ -81,7 +82,7 @@ const DETAIL_PRIORITY = [
   'ip', 'ip_address', 'private_ip', 'public_ip', 'manage_ip', 'inner_ip',
 ]
 
-function ImportDialog({ open, tableName, sourceName, importing, importPhase, onClose, onConfirm }) {
+function ImportDialog({ open, tableName, sourceName, onClose, onConfirm }) {
   const [mode, setMode] = useState('full')
   const [file, setFile] = useState(null)
   // 格式错误在字段正下方红字提示（普通录入报错不弹全局弹窗）
@@ -115,7 +116,6 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
   function handleDrop(e) {
     e.preventDefault()
     setDragOver(false)
-    if (importing) return
     validateAndSet(e.dataTransfer.files?.[0])
   }
 
@@ -123,19 +123,19 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
     <Modal
       open={open}
       title={`导入「${tableName}」`}
-      onClose={importing ? undefined : onClose}
+      onClose={onClose}
       size="md"
       footer={
         <>
-          <Button variant="secondary" size="sm" disabled={importing} onClick={onClose}>取消</Button>
+          <Button variant="secondary" size="sm" onClick={onClose}>取消</Button>
           <Button
             variant="primary"
             size="sm"
-            disabled={importing || !file}
+            disabled={!file}
             onClick={() => onConfirm(file, mode)}
           >
-            {importing ? <Loader2 className="h-4 w-4 animate-spin" /> : <Upload className="h-4 w-4" />}
-            {importing ? importPhase || '导入中' : (mode === 'full' ? '开始全量导入' : '开始增量导入')}
+            <Upload className="h-4 w-4" />
+            {mode === 'full' ? '提交后台导入' : '提交后台增量导入'}
           </Button>
         </>
       }
@@ -146,7 +146,6 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
       <div className="grid gap-2 sm:grid-cols-2">
         <button
           type="button"
-          disabled={importing}
           onClick={() => setMode('full')}
           className={`rounded-lg border p-3 text-left transition-colors ${
             mode === 'full' ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted'
@@ -162,7 +161,6 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
         </button>
         <button
           type="button"
-          disabled={importing}
           onClick={() => setMode('incremental')}
           className={`rounded-lg border p-3 text-left transition-colors ${
             mode === 'incremental' ? 'border-primary bg-primary/10' : 'border-border hover:bg-muted'
@@ -192,14 +190,12 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
         {/* 拖拽上传区：点击选择或直接拖入文件 */}
         <button
           type="button"
-          disabled={importing}
           onClick={() => pickRef.current?.click()}
-          onDragOver={(e) => { e.preventDefault(); if (!importing) setDragOver(true) }}
+          onDragOver={(e) => { e.preventDefault(); setDragOver(true) }}
           onDragLeave={() => setDragOver(false)}
           onDrop={handleDrop}
           className={`flex w-full flex-col items-center gap-1.5 rounded-lg border border-dashed p-4 text-center transition-colors ${
-            importing ? 'cursor-not-allowed opacity-60'
-              : dragOver ? 'border-primary bg-primary/10'
+            dragOver ? 'border-primary bg-primary/10'
               : 'border-border hover:border-primary/40 hover:bg-muted/50'
           }`}
         >
@@ -213,16 +209,14 @@ function ImportDialog({ open, tableName, sourceName, importing, importPhase, onC
             <FileSpreadsheet className="h-4 w-4 shrink-0 text-primary" />
             <span className="min-w-0 flex-1 truncate text-sm text-foreground">{file.name}</span>
             <span className="shrink-0 text-xs tabular-nums text-muted-foreground">{fmtSize(file.size)}</span>
-            {!importing && (
-              <button
-                type="button"
-                onClick={() => setFile(null)}
-                className="shrink-0 rounded p-1 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
-                aria-label="移除已选文件"
-              >
-                <X className="h-3.5 w-3.5" />
-              </button>
-            )}
+            <button
+              type="button"
+              onClick={() => setFile(null)}
+              className="shrink-0 rounded p-1 text-muted-foreground transition hover:bg-secondary hover:text-foreground"
+              aria-label="移除已选文件"
+            >
+              <X className="h-3.5 w-3.5" />
+            </button>
           </div>
         )}
       </div>
@@ -476,6 +470,7 @@ export default function GovCloudAssets() {
   const canEdit = hasPermission('asset_discovery', 'edit')
   const canImport = hasPermission('asset_discovery', 'import')
   const canExport = hasPermission('asset_discovery', 'export')
+  const requestGate = useRequestGate()
   const [importOpen, setImportOpen] = useState(false)
   const [searchParams, setSearchParams] = useSearchParams()
   const [fieldLabels, setFieldLabels] = useState({})
@@ -487,8 +482,6 @@ export default function GovCloudAssets() {
   const [items, setItems] = useState([])
   const [total, setTotal] = useState(0)
   const [cons, setCons] = useState(null)
-  const [importing, setImporting] = useState(false)
-  const [importPhase, setImportPhase] = useState('')
   // 青藤主机 API 同步中（登录青藤平台 → 分页拉取 linux/win 主机 → 入库）
   const [syncing, setSyncing] = useState(false)
   const [syncProgress, setSyncProgress] = useState(null)
@@ -665,7 +658,7 @@ export default function GovCloudAssets() {
     setAssetModule('')
   }
 
-  async function handleImport(file, mode) {
+  function handleImport(file, mode) {
     if (!file || !currentTable?.code) return
     const name = file.name.toLowerCase()
     if (!name.endsWith('.xlsx') && !name.endsWith('.csv')) {
@@ -674,31 +667,24 @@ export default function GovCloudAssets() {
     }
     const tableName = currentTable.excel_name || currentTable.label
     const isFull = mode !== 'incremental'
-    setImporting(true)
-    setImportPhase('上传中…')
-    try {
-      const result = await govCloudApi.importExcel(file, currentTable.code, ({ phase, percent }) => {
-        if (phase === 'uploading') setImportPhase(`上传中 ${percent || 0}%`)
-        if (phase === 'processing') setImportPhase('服务端处理中，请稍候…')
-      }, isFull ? 'full' : 'incremental')
-      if (isFull) {
-        if (result.consistent) {
-          toast.success(`${tableName} 全量已对齐：Excel ${result.excel_rows} 行 / 库内 ${result.live_count} 条`)
+    // 静默模式：点击后立即关闭弹窗，后台解析/入库，不再展示上传或处理进度。
+    setImportOpen(false)
+    return requestGate.runOnce(`import:${currentTable.code}`, async () => {
+      try {
+        const result = await govCloudApi.importExcelAsync(
+          file,
+          currentTable.code,
+          isFull ? 'full' : 'incremental',
+        )
+        if (result?.deduplicated) {
+          toast.info(`${tableName} 相同文件已在后台处理中`)
         } else {
-          toast.error(result.note || '全量导入完成但一致性校验未通过')
+          toast.success(`${tableName} 已提交后台导入`)
         }
-      } else {
-        toast.success(`${tableName} 增量完成：新增 ${result.inserted} / 更新 ${result.updated} / 库内 ${result.live_count} 条`)
+      } catch (e) {
+        toast.error(e.message || '导入提交失败')
       }
-      setImportOpen(false)
-      setPage(1)
-      await load(1)
-    } catch (e) {
-      toast.error(e.message || '导入失败')
-    } finally {
-      setImporting(false)
-      setImportPhase('')
-    }
+    })
   }
 
   async function handleExport() {
@@ -725,6 +711,10 @@ export default function GovCloudAssets() {
     setSyncing(true)
     try {
       const result = await govCloudApi.syncQingteng(deviceIds)
+      if (result?.async) {
+        toast.success(result.message || '青藤主机同步已提交后台执行')
+        return
+      }
       const results = result?.results || []
       const okItems = results.filter((r) => r.success)
       const failItems = results.filter((r) => !r.success)
@@ -750,6 +740,10 @@ export default function GovCloudAssets() {
     setSyncing(true)
     try {
       const result = await govCloudApi.syncTianqing(deviceIds)
+      if (result?.async) {
+        toast.success(result.message || '天擎终端同步已提交后台执行')
+        return
+      }
       const results = result?.results || []
       const okItems = results.filter((r) => r.success)
       const failItems = results.filter((r) => !r.success)
@@ -1029,7 +1023,7 @@ export default function GovCloudAssets() {
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={load} disabled={loading || importing || syncing || !sourceEnabled}>
+          <Button variant="secondary" size="sm" onClick={load} disabled={loading || syncing || !sourceEnabled}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
@@ -1062,7 +1056,7 @@ export default function GovCloudAssets() {
               variant="secondary"
               size="sm"
               onClick={handleExport}
-              disabled={exporting || loading || importing || syncing || !currentTable || total === 0}
+              disabled={exporting || loading || syncing || !currentTable || total === 0}
               title="导出当前数据表为 CSV（遵循搜索条件，含全部数据）"
             >
               {exporting ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Download className="h-3.5 w-3.5" />}
@@ -1077,18 +1071,23 @@ export default function GovCloudAssets() {
             <Button
               variant="primary"
               size="sm"
-              disabled={syncing || loading || importing || !currentTable}
-              onClick={
-                isTianqing
-                  ? handleTianqingSync
-                  : isTianqingSoftware
-                    ? handleTianqingSoftwareSync
-                    : isJiaotuApi
-                      ? handleJiaotuSync
-                      : isQingtengAsset
-                        ? handleAssetModuleSync
-                        : isQingtengComponent ? handleComponentSync : handleSync
-              }
+              disabled={syncing || loading || !currentTable}
+              onClick={() => {
+                const key = `sync:${currentTable?.code || 'all'}`
+                // 防抖 + 仅保留最后一次：短时间连续点击只提交最后一次有效同步
+                requestGate.runLatest(key, () => {
+                  const handler = isTianqing
+                    ? handleTianqingSync
+                    : isTianqingSoftware
+                      ? handleTianqingSoftwareSync
+                      : isJiaotuApi
+                        ? handleJiaotuSync
+                        : isQingtengAsset
+                          ? handleAssetModuleSync
+                          : isQingtengComponent ? handleComponentSync : handleSync
+                  return handler()
+                }, 300)
+              }}
               title={
                 isTianqing
                   ? '登录设备管理中配置的天擎平台，通过 ODP 拉取全网终端清单入库'
@@ -1122,11 +1121,11 @@ export default function GovCloudAssets() {
             <Button
               variant="primary"
               size="sm"
-              disabled={importing || syncing || !currentTable}
+              disabled={syncing || !currentTable}
               onClick={() => setImportOpen(true)}
             >
-              {importing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Upload className="h-3.5 w-3.5" />}
-              {importing ? importPhase || '导入中' : `导入${currentTable?.excel_name || ' Excel'}`}
+              <Upload className="h-3.5 w-3.5" />
+              导入{currentTable?.excel_name || ' Excel'}
             </Button>
           ) : null}
         </div>
@@ -1420,12 +1419,6 @@ export default function GovCloudAssets() {
                     </button>
                   )
                 })}
-                {importing && (
-                  <span className="inline-flex items-center gap-1.5 rounded-full border border-transparent bg-info/15 px-3 py-1 text-xs font-medium text-info ring-1 ring-info/40">
-                    <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-info" />
-                    导入中
-                  </span>
-                )}
                 <div className="ml-auto flex items-center gap-4 text-xs text-muted-foreground">
                   <span className="inline-flex items-center gap-1.5" title="当前来源各数据表资产总量">
                     <Boxes className="h-3.5 w-3.5 text-primary/80" />
@@ -1567,9 +1560,7 @@ export default function GovCloudAssets() {
         open={importOpen}
         tableName={currentTable?.excel_name || currentTable?.label || '当前表'}
         sourceName={sourceTitle(currentGroup)}
-        importing={importing}
-        importPhase={importPhase}
-        onClose={() => { if (!importing) setImportOpen(false) }}
+        onClose={() => setImportOpen(false)}
         onConfirm={handleImport}
       />
       {/* 资产详情：右侧抽屉（保留列表背景上下文，便于对照相邻行浏览） */}

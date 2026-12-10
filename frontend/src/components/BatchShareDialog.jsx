@@ -82,7 +82,7 @@ export default function BatchShareDialog({
     if (!open) return
     setLoading(true)
     try {
-      const list = await usersApi.list().catch(() => [])
+      const list = await usersApi.options().catch(() => [])
       setUsers(Array.isArray(list) ? list : [])
     } finally {
       setLoading(false)

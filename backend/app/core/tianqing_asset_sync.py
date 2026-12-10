@@ -27,7 +27,8 @@ import httpx
 from sqlalchemy import func
 from sqlalchemy.orm import Session
 
-from app.core.asset_upsert import bulk_upsert
+from app.core.api_integration import ApiExecutor, ApiIntegrationError, ApiRequest
+from app.core.asset_upsert import chunked_bulk_upsert
 from app.core.security import decrypt_device_secret, validate_outbound_url
 from app.core.timezone import beijing_now
 from app.devices.action_executor import record_device_call
@@ -152,30 +153,56 @@ def _gql(
 
     传入 ``client`` 时复用连接（仅单线程场景；并发 Worker 勿共享同一 client）。
     """
-    base_url = _normalize_base_url(device)
-    validate_outbound_url(base_url, field="天擎 api_url")
-    url = f"{base_url}/Gql/S"
-    payload = {"project": ODP_PROJECT, "query": query, "variables": {}}
-    if client is not None:
-        resp = client.post(url, headers=_sign_headers(device), json=payload)
-    else:
-        with _http_client(timeout, verify) as own_client:
-            resp = own_client.post(url, headers=_sign_headers(device), json=payload)
-    if resp.status_code >= 400:
-        raise RuntimeError(f"天擎 ODP 请求失败 HTTP {resp.status_code}: {resp.text[:300]}")
-    try:
-        body = resp.json() or {}
-    except Exception:  # noqa: BLE001
-        raise RuntimeError(f"天擎 ODP 返回非 JSON: {resp.text[:200]}") from None
-    data = body.get("data")
-    errors = body.get("errors") or []
-    if data is None:
-        first = (errors[0] or {}).get("message") if errors else ""
-        raise RuntimeError(f"天擎 ODP 查询失败: {first or str(body)[:300]}")
-    # 部分可选字段为空时 ODP 会返回 errors；只要 data 非空就继续使用
-    if errors:
-        logger.info("天擎 ODP 返回 %d 条字段级告警（忽略）", len(errors))
-    return data
+
+    def _sign(req: ApiRequest) -> None:
+        headers = dict(req.headers or {})
+        headers.update(_sign_headers(device))
+        req.headers = headers
+
+    def _parse(resp: httpx.Response) -> dict:
+        try:
+            body = resp.json() or {}
+        except Exception:  # noqa: BLE001
+            raise ApiIntegrationError(
+                f"天擎 ODP 返回非 JSON: {resp.text[:200]}",
+                status_code=resp.status_code,
+                response_text=resp.text[:300],
+            ) from None
+        data = body.get("data")
+        errors = body.get("errors") or []
+        if data is None:
+            first = (errors[0] or {}).get("message") if errors else ""
+            raise ApiIntegrationError(
+                f"天擎 ODP 查询失败: {first or str(body)[:300]}",
+                status_code=resp.status_code,
+                response_text=resp.text[:300],
+            )
+        # 部分可选字段为空时 ODP 会返回 errors；只要 data 非空就继续使用
+        if errors:
+            logger.info("天擎 ODP 返回 %d 条字段级告警（忽略）", len(errors))
+        return data
+
+    executor = ApiExecutor(
+        _normalize_base_url(device),
+        timeout=timeout,
+        verify=verify,
+        retries=1,
+        backoff=0.3,
+        max_backoff=3.0,
+        jitter=0.0,
+    )
+    return executor.request(
+        ApiRequest(
+            method="POST",
+            path="/Gql/S",
+            json_body={"project": ODP_PROJECT, "query": query, "variables": {}},
+            timeout=timeout,
+            verify=verify,
+        ),
+        signer=_sign,
+        parser=_parse,
+        client=client,
+    )
 
 
 def get_version(device: Device, oid: str, asset_id: str, *, timeout: float = 30, verify: bool = False) -> str:
@@ -411,18 +438,15 @@ def sync_device_endpoints(
 
         for v in unique_values:
             v["batch_id"] = batch.id
-        inserted = updated = 0
-        for i in range(0, len(unique_values), UPSERT_CHUNK):
-            chunk = unique_values[i:i + UPSERT_CHUNK]
-            chunk_inserted, chunk_updated = bulk_upsert(
-                db,
-                TianqingEndpointAsset,
-                chunk,
-                update_cols=TIANQING_UPDATE_COLS,
-                skip_unchanged=import_mode == "incremental",
-            )
-            inserted += chunk_inserted
-            updated += chunk_updated
+        inserted, updated = chunked_bulk_upsert(
+            db,
+            TianqingEndpointAsset,
+            unique_values,
+            update_cols=TIANQING_UPDATE_COLS,
+            chunk_size=UPSERT_CHUNK,
+            skip_unchanged=import_mode == "incremental",
+            commit_per_chunk=False,
+        )
 
         deleted = 0
         if import_mode == "full":

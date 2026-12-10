@@ -20,7 +20,9 @@ from app.api.v1 import (
     backup,
     bigscreen,
     dashboard,
+    data_scope,
     deliverables,
+    department_assets,
     device_templates,
     devices,
     duty,
@@ -41,6 +43,7 @@ from app.api.v1 import (
     notifications,
     open_api,
     open_api_admin,
+    org_nodes,
     reports,
     resource_shares,
     roles,
@@ -100,6 +103,10 @@ api_router.include_router(skills.router)
 # 用户与角色管理
 api_router.include_router(users.router)
 api_router.include_router(roles.router)
+# 组织架构（数据权限的组织树主数据）
+api_router.include_router(org_nodes.router)
+# 数据范围摘要（页面范围提示）
+api_router.include_router(data_scope.router)
 # 系统配置
 api_router.include_router(system_config.router)
 # 系统监控（健康检查/性能指标/审计日志）
@@ -116,6 +123,8 @@ api_router.include_router(backup.router)
 api_router.include_router(banned_ips.router)
 # 资产管理
 api_router.include_router(assets.router)
+# 部门资产（部门自维护台账，演示版字段）
+api_router.include_router(department_assets.router)
 # 资产类型模板
 api_router.include_router(asset_templates.router)
 # 资源共享授权管理（owner 把资源编辑权限共享给其他用户）
@@ -127,6 +136,11 @@ api_router.include_router(feedback.router)
 api_router.include_router(deliverables.router)
 # 政务云爬取资产（Excel 全量导入与展示）
 api_router.include_router(govcloud.router)
+# 统一资产（发现数据归集视图）
+from app.api.v1 import unified_assets, unified_asset_sync  # noqa: E402
+
+api_router.include_router(unified_assets.router)
+api_router.include_router(unified_asset_sync.router)
 # IP地址信息库（4 库 IPv4 数据源：查询/导入/批次）
 api_router.include_router(ip_library.router)
 # 日志中心（统一查看操作日志/执行日志/模型调用日志 + 保留策略）

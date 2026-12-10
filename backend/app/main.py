@@ -10,7 +10,6 @@
 - 启动时种子默认 admin 用户（首次启动）。
 """
 import logging
-import os
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
@@ -33,6 +32,29 @@ logging.basicConfig(
     format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
 )
 logger = logging.getLogger(__name__)
+
+_UNIFIED_ASSET_TABLES = (
+    "unified_assets",
+    "unified_asset_links",
+    "unified_asset_observations",
+    "unified_asset_reconcile_runs",
+    "unified_asset_sync_policies",
+)
+
+
+def _verify_unified_asset_tables(engine) -> None:
+    missing: list[str] = []
+    with engine.connect() as conn:
+        for name in _UNIFIED_ASSET_TABLES:
+            reg = conn.execute(text("SELECT to_regclass(:n)"), {"n": name}).scalar()
+            if not reg:
+                missing.append(name)
+    if not missing:
+        return
+    msg = "统一资产表缺失: " + ", ".join(missing)
+    logger.error(msg)
+    if settings.APP_ENV.strip().lower() == "production":
+        raise RuntimeError(msg)
 
 
 def _init_db() -> None:
@@ -57,11 +79,13 @@ def _init_db() -> None:
 
     Base.metadata.create_all(bind=engine)
     logger.info("DB tables ensured via Base.metadata.create_all")
+    _verify_unified_asset_tables(engine)
 
     # 轻量迁移：补齐新增列（不引入 Alembic 的过渡方案）
     run_lightweight_migrations(engine)
     # 迁移可能 DROP 重建政务云分表，补一次建表
     Base.metadata.create_all(bind=engine)
+    _verify_unified_asset_tables(engine)
 
     # 迁移完成后重新同步 Hermes 内置工具（确保 is_preset 等新增字段被正确标记）。
     # entrypoint.sh 中的 ensure_seed_data() 在迁移前运行，此时 is_preset 列可能尚不存在，
@@ -98,6 +122,15 @@ def _init_db() -> None:
         # 已有角色补齐新增权限模块（如 asset_discovery），admin 始终展开全量矩阵
         _sync_role_permission_modules(db)
 
+        # 组织树根节点与 admin 默认归属（一次性；不覆盖后续人工调整）
+        try:
+            from app.core.org_seed import ensure_default_org_root
+
+            ensure_default_org_root(db)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("组织树根节点初始化失败（忽略）: %s", exc)
+            db.rollback()
+
         # 注册内置解析策略（Sangfor XDR 等，幂等；见 app/engine/strategies/）
         try:
             from app.engine.strategy_seed import seed_builtin_strategies
@@ -117,6 +150,9 @@ def _init_db() -> None:
             # 天擎 ODP 只读动作包：为存量/新增天擎设备幂等补齐动作
             from app.core.tianqing_odp_actions import ensure_tianqing_actions
             ensure_tianqing_actions(db)
+            # 椒图云锁只读动作包：为存量/新增椒图设备幂等补齐动作
+            from app.core.jiaotu_actions import ensure_jiaotu_actions
+            ensure_jiaotu_actions(db)
             db.commit()
         except Exception as exc:  # noqa: BLE001
             logger.warning("内置设备库模板注册失败（忽略）: %s", exc)
@@ -282,7 +318,9 @@ async def lifespan(app: FastAPI):
     try:
         _init_db()
     except Exception as exc:  # noqa: BLE001
-        # 建表失败不应阻断 API 启动（例如 DB 暂未就绪时仍允许健康检查）
+        if settings.APP_ENV.strip().lower() == "production":
+            raise
+        # 开发环境：DB 未就绪时仍允许健康检查，但统一资产表缺失会 error 日志
         logger.warning("启动初始化失败（忽略，继续启动）: %s", exc)
     # 上次进程未完成的「同步中」占位已无在途请求，恢复为待同步（避免永久卡在同步中）
     try:
@@ -562,41 +600,6 @@ async def _file_receive_access_middleware(request, call_next):
 
 # 所有业务路由统一前缀 /api/v1
 app.include_router(api_router, prefix="/api/v1")
-
-# ============ MCP 传输边界鉴权（X-API-Key）============
-# 阶段一：传输鉴权。/mcp 端点校验 X-API-Key 请求头。
-# - 未配置 MCP_API_KEY（环境变量为空）时跳过鉴权（降级，与平台其他鉴权降级策略一致）。
-# - 配置后：X-API-Key 头不匹配返回 401。
-# - OPTIONS 预检请求放行（CORS 预检不带业务头）。
-@app.middleware("http")
-async def _mcp_auth_middleware(request, call_next):
-    if request.url.path.startswith("/mcp") and request.method != "OPTIONS":
-        expected = os.getenv("MCP_API_KEY", "")
-        if expected:
-            provided = request.headers.get("X-API-Key", "")
-            if provided != expected:
-                return JSONResponse(
-                    status_code=401,
-                    content={"detail": "Invalid X-API-Key"},
-                )
-    return await call_next(request)
-
-
-# ============ MCP Server 挂载（Streamable HTTP，路径 /mcp）============
-# 阶段一：MCP 通路。把平台工具暴露为 MCP 标准工具，供外部 MCP 客户端/智能体调用。
-# mcp 包缺失或挂载失败时跳过，不影响平台其余功能。
-try:
-    from app.mcp.server import server as mcp_server
-
-    # 独立容器模式：MCP_STANDALONE=1 时主服务不挂 /mcp（由独立容器提供），
-    # 实现故障隔离；默认 0 时主服务照常挂载（兼容/回滚）。
-    if os.getenv("MCP_STANDALONE", "0") != "1":
-        app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/"))
-        logger.info("MCP Server 已挂载: /mcp")
-    else:
-        logger.info("MCP 由独立容器提供（MCP_STANDALONE=1），主服务不挂载 /mcp")
-except Exception as exc:  # noqa: BLE001
-    logger.warning("MCP Server 挂载失败（跳过）: %s", exc)
 
 
 # ============ 公开端点：版本号（供前端左下角显示，无需认证）============

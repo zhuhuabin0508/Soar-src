@@ -7,6 +7,18 @@ from app.agent.tool_builders import (
     _merge_discovery_results,
     _split_tokens,
 )
+from app.core.data_scope import OrgScope
+
+
+def _full_scope(db, user_id):
+    """测试替身：资产清单数据范围全量（不查组织树/用户表）。"""
+    return {
+        "error": None,
+        "scope": OrgScope(all=True),
+        "user_id": user_id,
+        "roles": ["admin"],
+        "can_view": True,
+    }
 
 
 class _FakeQuery:
@@ -177,11 +189,34 @@ def test_merge_ignores_non_dict_inputs():
     assert _merge_discovery_results(None, {"assets": []}) is None
 
 
+def test_asset_tool_without_caller_returns_empty_inventory(monkeypatch):
+    """无调用人：资产清单为空并说明原因（资产发现也不返回数据）。"""
+    monkeypatch.setattr("app.database.SessionLocal", _FakeDB)
+
+    async def fake_discovery(**kwargs):
+        return {"error": "缺少调用人（current_user_id），无法检索资产发现", "count": 0, "assets": []}
+
+    monkeypatch.setattr(
+        "app.agent.discovery_search.execute_search_discovered_assets", fake_discovery
+    )
+
+    tool = _build_asset_tool()
+    result = asyncio.run(tool.coroutine(keyword="1.2.3.4"))
+
+    assert result["count"] == 0
+    assert "缺少调用人" in result["error"]
+    assert result["scope"]["all"] is False
+    assert result["scope"]["node_ids"] == []
+    assert result["资产发现"] == []
+    assert "缺少调用人" in result["资产发现_error"]
+
+
 def test_asset_tool_coroutine_merges_discovery(monkeypatch):
     """IP 查询：资产清单（空）+ 资产发现命中 → 返回结构含「资产发现」分组。"""
     monkeypatch.setattr("app.database.SessionLocal", _FakeDB)
+    monkeypatch.setattr("app.agent.tool_builders._asset_scope_context", _full_scope)
 
-    async def fake_discovery(keyword="", resource_type="", limit=10):
+    async def fake_discovery(keyword="", resource_type="", limit=10, user_id=None):
         assert keyword == "1.2.3.4"
         return {
             "source": "asset_discovery",
@@ -195,7 +230,7 @@ def test_asset_tool_coroutine_merges_discovery(monkeypatch):
         "app.agent.discovery_search.execute_search_discovered_assets", fake_discovery
     )
 
-    tool = _build_asset_tool(["host_asset"])
+    tool = _build_asset_tool(user_id=1)
     assert tool is not None
     result = asyncio.run(tool.coroutine(keyword="1.2.3.4"))
 
@@ -206,8 +241,9 @@ def test_asset_tool_coroutine_merges_discovery(monkeypatch):
 def test_asset_tool_coroutine_batch_merges_per_ip(monkeypatch):
     """批量 IP 查询：每个 IP 各自合并资产发现命中，matched 含发现命中。"""
     monkeypatch.setattr("app.database.SessionLocal", _FakeDB)
+    monkeypatch.setattr("app.agent.tool_builders._asset_scope_context", _full_scope)
 
-    async def fake_discovery(keyword="", resource_type="", limit=10):
+    async def fake_discovery(keyword="", resource_type="", limit=10, user_id=None):
         # 只有一个 IP 在资产发现中命中
         queries = []
         for ip in keyword.split(","):
@@ -228,7 +264,7 @@ def test_asset_tool_coroutine_batch_merges_per_ip(monkeypatch):
         "app.agent.discovery_search.execute_search_discovered_assets", fake_discovery
     )
 
-    tool = _build_asset_tool(["host_asset"])
+    tool = _build_asset_tool(user_id=1)
     result = asyncio.run(tool.coroutine(keyword="1.2.3.4,5.6.7.8"))
 
     assert result["batch"] is True
@@ -242,6 +278,7 @@ def test_asset_tool_coroutine_batch_merges_per_ip(monkeypatch):
 def test_asset_tool_coroutine_skips_discovery_for_text(monkeypatch):
     """文本查询：不触发资产发现查询。"""
     monkeypatch.setattr("app.database.SessionLocal", _FakeDB)
+    monkeypatch.setattr("app.agent.tool_builders._asset_scope_context", _full_scope)
 
     async def boom(**kwargs):
         raise AssertionError("文本查询不应调用资产发现")
@@ -250,7 +287,7 @@ def test_asset_tool_coroutine_skips_discovery_for_text(monkeypatch):
         "app.agent.discovery_search.execute_search_discovered_assets", boom
     )
 
-    tool = _build_asset_tool(["host_asset"])
+    tool = _build_asset_tool(user_id=1)
     result = asyncio.run(tool.coroutine(keyword="财务服务器"))
 
     assert "资产发现" not in result
@@ -259,6 +296,7 @@ def test_asset_tool_coroutine_skips_discovery_for_text(monkeypatch):
 def test_asset_tool_coroutine_survives_discovery_failure(monkeypatch):
     """资产发现查询异常：只记日志，资产清单结果正常返回。"""
     monkeypatch.setattr("app.database.SessionLocal", _FakeDB)
+    monkeypatch.setattr("app.agent.tool_builders._asset_scope_context", _full_scope)
 
     async def broken_discovery(**kwargs):
         raise RuntimeError("govcloud 表不可用")
@@ -267,7 +305,7 @@ def test_asset_tool_coroutine_survives_discovery_failure(monkeypatch):
         "app.agent.discovery_search.execute_search_discovered_assets", broken_discovery
     )
 
-    tool = _build_asset_tool(["host_asset"])
+    tool = _build_asset_tool(user_id=1)
     result = asyncio.run(tool.coroutine(keyword="1.2.3.4"))
 
     assert result["count"] == 0

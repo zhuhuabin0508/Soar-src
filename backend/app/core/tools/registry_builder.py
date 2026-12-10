@@ -317,7 +317,7 @@ class ToolRegistryBuilder:
             return
         from app.agent.tool_builders import _build_asset_tool
 
-        asset_tool = _build_asset_tool(enabled_asset_types)
+        asset_tool = _build_asset_tool(user_id=self.user_id)
         if asset_tool is not None:
             preset = self._preset_meta("search_assets")
             gov = self._governance_from_preset("search_assets", preset)

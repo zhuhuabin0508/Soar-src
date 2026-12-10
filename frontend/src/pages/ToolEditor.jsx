@@ -909,6 +909,8 @@ function ToolEditor() {
             can_edit: typeof tool.can_edit === 'boolean' ? tool.can_edit : true,
             created_by: tool.created_by ?? null,
           })
+          // 灰度配置：编辑时读回，否则开关每次打开都显示「关」（grayInfo 只被保存函数赋值）
+          setGrayInfo(tool.gray_config || null)
         } else {
           setError('未找到该工具')
         }

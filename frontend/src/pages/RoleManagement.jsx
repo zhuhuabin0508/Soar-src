@@ -18,20 +18,25 @@ import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
 // 后端 /roles/modules 未及时热更新时，仍保证矩阵能画出这些行
 const LOCAL_MODULE_FALLBACK = {
   asset_discovery: ['view', 'edit', 'delete'],
+  asset_department: ['view', 'edit', 'delete', 'import', 'export'],
   bigscreen: ['view'],
   bigscreen2: ['view'],
   ticket_monitor: ['view'],
   open_api: ['view', 'edit'],
   file_receive: ['view', 'download', 'delete', 'manage'],
+  org: ['view', 'edit'],
 }
 const LOCAL_MODULE_LABELS = {
   asset_discovery: '资产发现',
+  asset_department: '部门资产',
   bigscreen: '盾立方W',
   bigscreen2: '盾立方指挥大屏',
   ticket_monitor: '工单监控大屏',
   open_api: 'API开放',
   file_receive: '文件接收',
+  org: '组织架构',
 }
+const LOCAL_ACTION_LABELS = {}
 
 function mergeModuleDef(modData) {
   const modules = { ...LOCAL_MODULE_FALLBACK, ...(modData?.modules || {}) }
@@ -39,7 +44,7 @@ function mergeModuleDef(modData) {
   return {
     modules,
     module_labels,
-    action_labels: modData?.action_labels || {},
+    action_labels: { ...LOCAL_ACTION_LABELS, ...(modData?.action_labels || {}) },
   }
 }
 
@@ -101,7 +106,7 @@ const MODULE_GROUPS = [
   {
     key: 'system',
     label: '系统管理',
-    modules: ['user', 'role', 'feedback', 'system_config', 'system_monitor', 'audit_log', 'open_api'],
+    modules: ['user', 'role', 'org', 'feedback', 'system_config', 'system_monitor', 'audit_log', 'open_api'],
   },
 ]
 

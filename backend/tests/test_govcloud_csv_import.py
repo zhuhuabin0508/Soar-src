@@ -4,7 +4,13 @@ import io
 import pytest
 from fastapi import HTTPException
 
-from app.api.v1.govcloud import _decode_csv_bytes, _parse_csv, import_govcloud_excel
+from app.api.v1.govcloud import (
+    _decode_csv_bytes,
+    _parse_csv,
+    _prepare_import_rows,
+    import_govcloud_excel,
+    import_govcloud_excel_async,
+)
 
 
 def test_decode_utf8_plain():
@@ -93,6 +99,20 @@ def test_parse_csv_chinese_headers_normalized():
     }]
 
 
+def test_prepare_import_rows_dedup_and_skip():
+    unique, ids, skipped, duplicate = _prepare_import_rows([
+        {"_id": "a", "name": "first"},
+        {"_id": "a", "name": "last"},
+        {"_id": "b"},
+        {"foo": "no-id"},
+    ])
+    assert skipped == 1
+    assert duplicate == 1
+    assert ids == {"a", "b"}
+    assert len(unique) == 2
+    assert {row["_id"]: row.get("name") for row in unique}["a"] == "last"
+
+
 def test_source_id_falls_back_to_source_id_column():
     # source_id 列（导出 CSV 尾部业务列）优先作为唯一标识：回导场景保持标识稳定
     from app.api.v1.govcloud import _source_id
@@ -157,6 +177,25 @@ def test_import_rejects_other_extensions():
                 request=None, db=_FakeDB(), user=_fake_user(),
             )
         assert exc.value.status_code == 400
+
+
+def test_async_import_rejects_other_extensions():
+    for name in ("云主机资产.xls", "云主机资产.txt"):
+        with pytest.raises(HTTPException) as exc:
+            import_govcloud_excel_async(
+                file=_FakeUpload(name), resource_type="cloud_host", mode="full",
+                request=None, db=_FakeDB(), user=_fake_user(),
+            )
+        assert exc.value.status_code == 400
+
+
+def test_async_import_empty_file_rejected():
+    with pytest.raises(HTTPException) as exc:
+        import_govcloud_excel_async(
+            file=_FakeUpload("云主机资产.csv"), resource_type="cloud_host",
+            mode="full", request=None, db=_FakeDB(), user=_fake_user(),
+        )
+    assert exc.value.status_code == 400
 
 
 def test_import_empty_file_rejected():

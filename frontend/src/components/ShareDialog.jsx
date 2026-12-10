@@ -123,7 +123,7 @@ export default function ShareDialog({
     try {
       const [shareList, userList, roleList] = await Promise.all([
         resourceShares.list(resourceType, resourceId),
-        usersApi.list().catch(() => []),
+        usersApi.options().catch(() => []),
         rolesApi.list().catch(() => []),
       ])
       setShares(shareList || [])

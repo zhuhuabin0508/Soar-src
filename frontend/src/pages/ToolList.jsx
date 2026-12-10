@@ -466,8 +466,13 @@ function ToolList() {
     setGrayLoading(true)
     setGrayOpen(true)
     try {
-      const r = await apiRequest('/mcp/stats/gray')
+      const [r, st] = await Promise.all([
+        apiRequest('/mcp/stats/gray'),
+        apiRequest('/mcp/stats').catch(() => null),
+      ])
       setGrayTools(Array.isArray(r?.tools) ? r.tools : [])
+      // 同步刷新卡片数字（状态卡是页面加载时的快照，操作后不刷新会显示旧值）
+      if (st) setStats(st)
     } catch (e) {
       toast.error('加载灰度工具明细失败: ' + (e.message || e))
       setGrayTools([])

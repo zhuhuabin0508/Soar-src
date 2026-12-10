@@ -50,12 +50,20 @@ export const govCloudApi = {
   // mode: full 全量对齐（删除青藤平台已不存在的主机）/ incremental 增量
   syncQingteng: (deviceIds = [], mode = 'full') => request('/govcloud/qingteng/sync', {
     method: 'POST',
-    body: JSON.stringify({ device_ids: deviceIds, mode: mode === 'incremental' ? 'incremental' : 'full' }),
+    body: JSON.stringify({
+      device_ids: deviceIds,
+      mode: mode === 'incremental' ? 'incremental' : 'full',
+      async_run: true,
+    }),
   }),
   // 天擎终端同步：device_ids 为空同步全部已启用的天擎设备
   syncTianqing: (deviceIds = [], mode = 'full') => request('/govcloud/tianqing/sync', {
     method: 'POST',
-    body: JSON.stringify({ device_ids: deviceIds, mode: mode === 'incremental' ? 'incremental' : 'full' }),
+    body: JSON.stringify({
+      device_ids: deviceIds,
+      mode: mode === 'incremental' ? 'incremental' : 'full',
+      async_run: true,
+    }),
   }),
   // 天擎组件（终端软件）异步同步：逐台终端拉取，返回批次 ID 后轮询进度
   syncTianqingSoftware: ({ deviceIds = [], mode = 'full' } = {}) => request(
@@ -159,45 +167,17 @@ export const govCloudApi = {
     // 首次查询需要构建青藤风险索引（拉取漏洞/补丁详情），放宽超时
     return request(`/govcloud/qingteng/cve-hosts?${qs.toString()}`, { timeoutMs: 180000 })
   },
-  importExcel: (file, resource_type, onProgress, mode = 'full') => new Promise((resolve, reject) => {
+  // 静默异步导入：只负责上传并返回 batch_id，不展示上传/解析进度
+  importExcelAsync: (file, resource_type, mode = 'full') => {
     const fd = new FormData()
     fd.append('file', file)
     const qs = new URLSearchParams()
     if (resource_type) qs.set('resource_type', resource_type)
     qs.set('mode', mode === 'incremental' ? 'incremental' : 'full')
-    const xhr = new XMLHttpRequest()
-    xhr.open('POST', `/api/v1/govcloud/import?${qs.toString()}`)
-    const headers = authHeader()
-    if (headers.Authorization) xhr.setRequestHeader('Authorization', headers.Authorization)
-    xhr.upload.onprogress = (e) => {
-      if (e.lengthComputable && onProgress) {
-        onProgress({ phase: 'uploading', percent: Math.round((e.loaded / e.total) * 100) })
-      }
-    }
-    xhr.upload.onload = () => {
-      if (onProgress) onProgress({ phase: 'processing' })
-    }
-    xhr.onload = () => {
-      let data = null
-      try { data = JSON.parse(xhr.responseText) } catch { /* ignore */ }
-      if (xhr.status >= 200 && xhr.status < 300) {
-        if (onProgress) onProgress({ phase: 'done' })
-        resolve(data)
-      } else {
-        if (onProgress) onProgress({ phase: 'error' })
-        if (xhr.status === 401 && !window.location.pathname.startsWith('/login')) {
-          localStorage.removeItem('soar_token')
-          localStorage.removeItem('soar_user')
-          setTimeout(() => { window.location.href = '/login' }, 100)
-        }
-        const detail = (data && (data.detail || data.message)) || `HTTP ${xhr.status}`
-        reject(new Error(`导入失败：${detail}`))
-      }
-    }
-    xhr.onerror = () => {
-      if (onProgress) onProgress({ phase: 'error' })
-      reject(new Error('网络错误，导入失败'))
-    }
-    xhr.send(fd)
-  }),
+    return request(`/govcloud/import-async?${qs.toString()}`, {
+      method: 'POST',
+      body: fd,
+      timeoutMs: 600000,
+    })
+  },
 }

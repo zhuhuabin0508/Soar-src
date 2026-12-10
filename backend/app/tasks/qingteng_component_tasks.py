@@ -5,6 +5,8 @@
 
 由 API 派发，API 先按设备创建 pending 批次，再调用本任务；
 任务按设备逐个执行，单设备失败不影响其它设备。
+
+统一资产：组件数据属 M3 事实层，本任务完成后不派发 ``reconcile_unified_assets``。
 """
 from __future__ import annotations
 

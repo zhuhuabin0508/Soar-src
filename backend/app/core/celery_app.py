@@ -91,24 +91,33 @@ celery_app.conf.beat_schedule = {
         "task": "scan_file_receive_alerts",
         "schedule": 60.0,
     },
-    # 工具健康检查（治理层）：探测 http 工具连通性，连续失败 3 次自动下线，恢复自动上线
-    "check-tool-health": {
-        "task": "check_tool_health",
-        "schedule": crontab(minute="*/15"),
-    },
     # 文件接收：每 10 分钟清理过期会话、孤儿临时目录、无引用对象与旧访问日志
     "cleanup-file-receive": {
         "task": "cleanup_file_receive",
         "schedule": 600.0,
     },
-    # 工具评测：每天凌晨 2 点跑全部有评测用例的工具，发现行为退化
-    "run-tool-evals": {
-        "task": "run_tool_evals",
-        "schedule": crontab(hour=2, minute=0),
-    },
 }
 
+# 统一资产：多来源归集暂缓（UNIFIED_ASSET_ENABLED=false 时不注册夜间任务）
+if settings.UNIFIED_ASSET_ENABLED:
+    celery_app.conf.beat_schedule["nightly-unified-asset-reconcile"] = {
+        "task": "reconcile_unified_assets",
+        "schedule": crontab(hour=2, minute=30),
+        "kwargs": {"trigger": "scheduled", "deactivate_missing_links": False},
+    }
+
 # 自动发现 app 包下的 tasks 模块（即 app.tasks）
+
+# 治理：工具健康检查（15 分钟探测，连续失败自动下线/半开恢复）+ 定时评测（每天凌晨 2 点）
+celery_app.conf.beat_schedule["check-tool-health"] = {
+    "task": "check_tool_health",
+    "schedule": crontab(minute="*/15"),
+}
+celery_app.conf.beat_schedule["run-tool-evals"] = {
+    "task": "run_tool_evals",
+    "schedule": crontab(hour=2, minute=0),
+}
+
 celery_app.autodiscover_tasks(["app"])
 
 logger.info("Celery app configured and tasks autodiscovered")

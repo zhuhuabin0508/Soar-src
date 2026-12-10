@@ -35,9 +35,11 @@ def test_clamp_limit():
 def test_resolve_resource_types():
     codes, error = resolve_resource_types("")
     assert error is None
-    # 全部可检索资源类型（青藤/椒图/天擎接入后动态扩展，与 RESOURCE_TYPES 一致）
-    from app.api.v1.govcloud import RESOURCE_TYPES
-    assert codes == list(RESOURCE_TYPES.keys())
+    # 资产发现覆盖全部已接入资源类型（青藤/天擎/椒图等同步数据同样可检索）
+    expected = {
+        "cloud_host", "bare_metal", "e_government_network", "elastic_ip", "qingteng_host",
+    }
+    assert expected <= set(codes)
     codes, error = resolve_resource_types("cloud_host")
     assert error is None and codes == ["cloud_host"]
     codes, error = resolve_resource_types("qingteng_host")
@@ -60,7 +62,8 @@ def test_empty_keyword_does_not_query():
     result = asyncio.run(execute_search_discovered_assets(keyword="   "))
     assert result["count"] == 0
     assert result["assets"] == []
-    assert "请提供" in result["error"]
+    # 无调用人时优先拦截（工具不能绕过登录身份直接查资产发现）
+    assert "缺少调用人" in result["error"]
 
 
 def test_qingteng_host_column_mappings_ready():

@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import { usersApi } from '../api/users'
 import { rolesApi } from '../api/roles'
+import { orgNodesApi } from '../api/orgNodes'
 import { useAuthStore } from '../store/authStore'
 import { authApi } from '../api/auth'
 import { hasPermission, isAdmin } from '../utils/permissions'
@@ -24,6 +25,8 @@ import {
   Section,
   TextInput,
   SelectInput,
+  inputCls,
+  labelCls,
 } from '../components/property/FormControls'
 import useLockBackgroundScroll from '../hooks/useLockBackgroundScroll'
 
@@ -436,7 +439,13 @@ function UserManagement() {
     is_active: true,
     force_change_password: false,
     allowed_login_methods: ['password', 'otp', 'sso'], // 默认允许全部方式
+    org_node_id: null,
+    org_include_descendants: false,
+    data_scope_all: false,
   })
+  const [orgNodes, setOrgNodes] = useState([])
+  const [orgGrants, setOrgGrants] = useState([])
+  const [orgGrantsLoaded, setOrgGrantsLoaded] = useState(false)
   const [saving, setSaving] = useState(false)
   const [formErrors, setFormErrors] = useState({})
 
@@ -487,6 +496,20 @@ function UserManagement() {
   const canImport = hasPermission('user', 'import')
   const canExport = hasPermission('user', 'export')
 
+  const orgSelectOptions = useMemo(() => {
+    const seen = new Set()
+    const options = []
+    const add = (id, name) => {
+      if (!id || seen.has(id)) return
+      seen.add(id)
+      options.push({ value: String(id), label: name || `节点 #${id}` })
+    }
+    orgNodes.forEach((node) => add(node.id, node.name))
+    if (editing?.org_node_id) add(editing.org_node_id, editing.org_node_name)
+    orgGrants.forEach((grant) => add(grant.org_node_id, grant.org_node_name))
+    return [{ value: '', label: '请选择组织节点' }, ...options]
+  }, [orgNodes, editing, orgGrants])
+
   const load = useCallback(async () => {
     if (!canView) {
       setError('您没有查看用户列表的权限')
@@ -494,19 +517,24 @@ function UserManagement() {
       return
     }
     try {
-      const [userData, roleData] = await Promise.all([
+      const orgPromise = canEdit
+        ? orgNodesApi.options().catch(() => ({ items: [] }))
+        : Promise.resolve({ items: [] })
+      const [userData, roleData, orgData] = await Promise.all([
         usersApi.list(),
         rolesApi.list(),
+        orgPromise,
       ])
       setRows(Array.isArray(userData) ? userData : [])
       setRoles(Array.isArray(roleData) ? roleData : [])
+      setOrgNodes(Array.isArray(orgData?.items) ? orgData.items : [])
       setError('')
     } catch (err) {
       setError(err.message || '加载失败')
     } finally {
       setLoading(false)
     }
-  }, [canView])
+  }, [canView, canEdit])
 
   useEffect(() => {
     load()
@@ -583,7 +611,12 @@ function UserManagement() {
       is_active: true,
       force_change_password: false,
       allowed_login_methods: ['password', 'otp', 'sso'],
+      org_node_id: orgNodes[0]?.id ?? null,
+      org_include_descendants: false,
+      data_scope_all: false,
     })
+    setOrgGrants([])
+    setOrgGrantsLoaded(true)
     setFormErrors({})
     setEditOpen(true)
   }
@@ -600,9 +633,62 @@ function UserManagement() {
       is_active: !!row.is_active,
       force_change_password: false,
       allowed_login_methods: row.allowed_login_methods || ['password', 'otp', 'sso'],
+      org_node_id: row.org_node_id ?? null,
+      org_include_descendants: !!row.org_include_descendants,
+      data_scope_all: !!row.data_scope_all,
     })
+    setOrgGrants([])
+    setOrgGrantsLoaded(!canManageSensitive)
+    if (canManageSensitive) {
+      usersApi.getOrgGrants(row.id)
+        .then((res) => {
+          // expires_at 统一转成 YYYY-MM-DD 供日期控件使用；空值表示永久
+          setOrgGrants((Array.isArray(res?.items) ? res.items : []).map((grant) => ({
+            ...grant,
+            expires_at: grant.expires_at ? String(grant.expires_at).slice(0, 10) : '',
+          })))
+          setOrgGrantsLoaded(true)
+        })
+        .catch(() => {
+          setOrgGrants([])
+          setOrgGrantsLoaded(false)
+        })
+    }
     setFormErrors({})
     setEditOpen(true)
+  }
+
+  const addOrgGrant = () => {
+    setOrgGrants((prev) => [
+      ...prev,
+      { org_node_id: orgNodes[0]?.id ?? null, include_descendants: false, can_view: true, can_maintain: false, expires_at: '' },
+    ])
+  }
+
+  // 额外授权提交前序列化：未选节点的行丢弃；有效期留空=永久（null），
+  // 填写日期则当天 23:59:59 前有效。
+  const serializeOrgGrants = (grants) =>
+    (grants || [])
+      .filter((grant) => grant.org_node_id)
+      .map((grant) => ({
+        org_node_id: grant.org_node_id,
+        include_descendants: !!grant.include_descendants,
+        can_view: !!grant.can_view,
+        can_maintain: !!grant.can_maintain,
+        reason: grant.reason || null,
+        expires_at: grant.expires_at
+          ? `${String(grant.expires_at).slice(0, 10)}T23:59:59`
+          : null,
+      }))
+
+  const updateOrgGrant = (index, patch) => {
+    setOrgGrants((prev) => prev.map((item, idx) => (
+      idx === index ? { ...item, ...patch } : item
+    )))
+  }
+
+  const removeOrgGrant = (index) => {
+    setOrgGrants((prev) => prev.filter((_, idx) => idx !== index))
   }
 
   const setField = (field) => (value) =>
@@ -615,6 +701,7 @@ function UserManagement() {
     else if (username.length < 2 || username.length > 64) errs.username = '用户名长度需为 2-64 个字符'
     if (!editing && !form.password) errs.password = '请填写初始密码'
     if (!editing && form.password.length > 0 && form.password.length < (pwdPolicy.min_length || 8)) errs.password = `密码至少 ${pwdPolicy.min_length || 8} 位`
+    if (!editing && !form.org_node_id) errs.org_node_id = '请选择所属组织节点'
     if (form.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(form.email)) errs.email = '邮箱格式不正确'
     setFormErrors(errs)
     return Object.keys(errs).length === 0
@@ -624,34 +711,44 @@ function UserManagement() {
     if (!validateForm()) return
     setSaving(true)
     try {
+      const baseBody = {
+        username: form.username.trim(),
+        display_name: form.display_name || null,
+        email: form.email || null,
+        allowed_login_methods: form.allowed_login_methods,
+        ...(canManageSensitive
+          ? {
+              role: form.role,
+              role_id: form.role_id,
+              is_active: form.is_active,
+              org_node_id: form.org_node_id,
+              org_include_descendants: !!form.org_include_descendants,
+            }
+          : {}),
+      }
       if (editing) {
-        // 非管理员只提交基础资料，避免后端对 role/is_active 变更直接返回 403
-        const body = {
-          username: form.username.trim(),
-          display_name: form.display_name || null,
-          email: form.email || null,
-          allowed_login_methods: form.allowed_login_methods,
-          ...(canManageSensitive
-            ? { role: form.role, role_id: form.role_id, is_active: form.is_active }
-            : {}),
+        await usersApi.update(editing.id, baseBody)
+        if (canManageSensitive && orgGrantsLoaded) {
+          await usersApi.updateOrgGrants(editing.id, serializeOrgGrants(orgGrants))
         }
-        await usersApi.update(editing.id, body)
+        const targetIsAdmin = editing.role === 'admin' || editing.role_name === 'admin'
+        if (canManageSensitive && targetIsAdmin) {
+          await usersApi.setDataScopeAll(editing.id, !!form.data_scope_all)
+        }
         // 改自己的用户名后刷新本地缓存，避免顶栏/头像仍显示旧用户名
         if (currentUser?.id === editing.id) {
           await useAuthStore.getState().refreshUser?.()
         }
       } else {
-        const body = {
-          username: form.username.trim(),
+        const created = await usersApi.create({
+          ...baseBody,
           password: form.password,
-          display_name: form.display_name || null,
-          email: form.email || null,
-          allowed_login_methods: form.allowed_login_methods,
-          ...(canManageSensitive
-            ? { role: form.role, role_id: form.role_id, is_active: form.is_active }
-            : {}),
+          org_node_id: form.org_node_id,
+          org_include_descendants: !!form.org_include_descendants,
+        })
+        if (canManageSensitive && orgGrantsLoaded && orgGrants.length > 0) {
+          await usersApi.updateOrgGrants(created.id, serializeOrgGrants(orgGrants))
         }
-        await usersApi.create(body)
       }
       setEditOpen(false)
       await load()
@@ -945,6 +1042,12 @@ function UserManagement() {
       },
     },
     {
+      key: 'org_node_name', header: '组织节点', width: '140px',
+      render: (r) => r.org_node_name
+        ? <span className="truncate text-muted-foreground" title={r.org_node_name}>{r.org_node_name}</span>
+        : <span className="rounded bg-secondary px-2 py-0.5 text-xs text-muted-foreground">未分配</span>,
+    },
+    {
       key: 'is_active', header: '状态', width: '110px',
       render: (r) => (
         <div className="flex flex-col items-start gap-0.5">
@@ -1223,6 +1326,109 @@ function UserManagement() {
           </div>
           {formErrors.email && <p className="mt-1 text-xs text-destructive">{formErrors.email}</p>}
         </Section>
+
+        <Section title="组织归属">
+          <SelectInput
+            label="所属节点"
+            value={form.org_node_id ? String(form.org_node_id) : ''}
+            onChange={(v) => setField('org_node_id')(v ? Number(v) : null)}
+            options={orgSelectOptions}
+            disabled={Boolean(editing) && !canManageSensitive}
+          />
+          {formErrors.org_node_id && <p className="mt-1 text-xs text-destructive">{formErrors.org_node_id}</p>}
+          <div className="flex items-center justify-between gap-4">
+            <div>
+              <div className="text-sm text-foreground">包含下级节点数据</div>
+              <p className="text-xs text-muted-foreground">勾选后可见所属节点及全部下级；不勾选仅看本节点</p>
+            </div>
+            <Switch
+              checked={form.org_include_descendants}
+              onChange={setField('org_include_descendants')}
+              disabled={!canManageSensitive}
+            />
+          </div>
+          {canManageSensitive && editing && (editing.role === 'admin' || editing.role_name === 'admin') && (
+            <div className="flex items-center justify-between gap-4">
+              <div>
+                <div className="text-sm text-foreground">查看全部已挂节点数据</div>
+                <p className="text-xs text-muted-foreground">关闭后只按所属节点和额外授权查看数据</p>
+              </div>
+              <Switch checked={form.data_scope_all} onChange={setField('data_scope_all')} />
+            </div>
+          )}
+        </Section>
+
+        {canManageSensitive && (
+          <Section title="节点授权">
+            <p className="mb-2 text-xs text-muted-foreground">
+              仅超级管理员可配置。每条授权可独立勾选「查看数据」「维护节点」，「含下级」按当前组织树实时展开；有效期为选填，留空表示永久有效。
+            </p>
+            <div className="space-y-2">
+              {orgGrants.map((grant, index) => (
+                <div key={`${grant.org_node_id}-${index}`} className="flex flex-wrap items-end gap-2 rounded-lg border border-border bg-muted p-2">
+                  <div className="min-w-[220px] flex-1">
+                    <SelectInput
+                      label="节点"
+                      value={grant.org_node_id ? String(grant.org_node_id) : ''}
+                      onChange={(v) => updateOrgGrant(index, { org_node_id: v ? Number(v) : null })}
+                      options={orgSelectOptions}
+                    />
+                  </div>
+                  <div className="w-[168px]">
+                    <label className={labelCls}>有效期（留空即永久）</label>
+                    <input
+                      type="date"
+                      className={inputCls}
+                      value={grant.expires_at || ''}
+                      onChange={(e) => updateOrgGrant(index, { expires_at: e.target.value })}
+                    />
+                  </div>
+                  <label className="flex items-center gap-1 pb-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-border"
+                      checked={!!grant.can_view}
+                      onChange={(e) => updateOrgGrant(index, { can_view: e.target.checked })}
+                    />
+                    查看数据
+                  </label>
+                  <label className="flex items-center gap-1 pb-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-border"
+                      checked={!!grant.can_maintain}
+                      onChange={(e) => updateOrgGrant(index, { can_maintain: e.target.checked })}
+                    />
+                    维护节点
+                  </label>
+                  <label className="flex items-center gap-1 pb-2 text-xs text-muted-foreground">
+                    <input
+                      type="checkbox"
+                      className="h-4 w-4 rounded border-border"
+                      checked={!!grant.include_descendants}
+                      onChange={(e) => updateOrgGrant(index, { include_descendants: e.target.checked })}
+                    />
+                    含下级
+                  </label>
+                  <button type="button" onClick={() => removeOrgGrant(index)} className="btn-secondary btn-sm mb-0.5">
+                    移除
+                  </button>
+                </div>
+              ))}
+              <div className="flex items-center gap-3">
+                <button
+                  type="button"
+                  onClick={addOrgGrant}
+                  className="btn-secondary btn-sm"
+                  disabled={orgSelectOptions.length <= 1}
+                >
+                  + 添加节点授权
+                </button>
+                {!orgGrantsLoaded && <span className="text-xs text-muted-foreground">授权加载中…</span>}
+              </div>
+            </div>
+          </Section>
+        )}
 
         <Section title="角色与状态">
           {roleOptions.length > 0 ? (

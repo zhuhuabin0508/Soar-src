@@ -1,5 +1,8 @@
 import { useEffect, useState, useCallback } from 'react'
-import { History, Inbox, Loader2, RotateCcw, Eye, GitCompareArrows, CheckCircle2, GitBranch, FlaskConical } from 'lucide-react'
+import {
+  History, Inbox, Loader2, RotateCcw, Eye, GitCompareArrows, CheckCircle2,
+  GitBranch, FlaskConical, Tag, Clock, User, MessageSquareText, GitCommitHorizontal,
+} from 'lucide-react'
 import { tools as toolsApi, request as apiRequest } from '../api/client'
 import { Modal } from '../components/Dialog'
 import { toast } from '../store/toastStore'
@@ -17,6 +20,22 @@ const DIFF_FIELDS = [
   { key: 'http_config', label: 'HTTP 配置' },
   { key: 'code', label: '代码' },
 ]
+
+// 相对时间：刚刚 / N 分钟前 / N 小时前 / N 天前 / 具体时间
+function timeAgo(iso) {
+  if (!iso) return ''
+  const t = new Date(iso).getTime()
+  if (Number.isNaN(t)) return fmtTime(iso)
+  const diff = Date.now() - t
+  const m = Math.floor(diff / 60000)
+  if (m < 1) return '刚刚'
+  if (m < 60) return `${m} 分钟前`
+  const h = Math.floor(m / 60)
+  if (h < 24) return `${h} 小时前`
+  const d = Math.floor(h / 24)
+  if (d < 30) return `${d} 天前`
+  return fmtTime(iso)
+}
 
 export default function ToolVersions() {
   const [loading, setLoading] = useState(false)
@@ -153,15 +172,32 @@ export default function ToolVersions() {
   const columns = [
     {
       key: 'name', header: '名称', width: '220px',
-      render: (r) => <span className="font-medium">{r.name}</span>,
+      render: (r) => (
+        <span className="flex items-center gap-2 font-medium">
+          {r.name}
+          {r.gray_config?.enabled && (
+            <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/10 px-1 py-0.5 text-[10px] font-medium text-violet-600">
+              <FlaskConical className="h-2.5 w-2.5" /> 灰度
+            </span>
+          )}
+        </span>
+      ),
     },
     {
       key: 'tool_type', header: '类型', width: '100px',
       render: (r) => <span className="text-muted-foreground">{r.tool_type}</span>,
     },
     {
-      key: 'latest_version', header: '版本', width: '80px',
-      render: (r) => <span className="tabular-nums">{r.latest_version || 0}</span>,
+      key: 'latest_version', header: '版本', width: '90px',
+      render: (r) => (
+         r.latest_version ? (
+          <span className="inline-flex h-5 min-w-8 items-center justify-center rounded-md bg-primary/10 px-1.5 font-mono text-[11px] font-semibold text-primary">
+            v{r.latest_version}
+          </span>
+        ) : (
+          <span className="text-[11px] text-muted-foreground">—</span>
+        )
+      ),
     },
     {
       key: '__actions', header: '操作', width: '180px',
@@ -190,7 +226,7 @@ export default function ToolVersions() {
 
       <Modal
         open={histOpen}
-        title={`版本历史：${histTool?.name || ''}`}
+        title={`版本历史 · ${histTool?.name || ''}`}
         onClose={() => setHistOpen(false)}
         maxWidth="max-w-3xl"
         footer={
@@ -209,45 +245,138 @@ export default function ToolVersions() {
         ) : versions.length === 0 ? (
           <p className="py-8 text-center text-sm text-muted-foreground">暂无版本记录（每次编辑保存会自动生成版本快照）</p>
         ) : (
-          <div className="flex flex-col gap-2">
-            {versions.map((v) => (
-              <div key={v.version} className={`flex items-center justify-between rounded-md border px-3 py-2 ${v.version === currentVersion ? 'border-primary/40 bg-primary/5' : 'border-border bg-card'}`}>
-                <div className="flex items-center gap-2">
-                  <input type="checkbox" checked={checked.includes(v.version)} onChange={() => toggleCheck(v.version)} title="勾选用于对比" />
-                  <div>
-                    <div className="flex flex-wrap items-center gap-1.5 text-sm font-medium">
-                      v{v.version}
-                      {v.version === currentVersion && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-primary/15 px-1.5 py-0.5 text-[10px] text-primary">
-                          <CheckCircle2 className="h-3 w-3" /> 当前
+          <>
+            {/* 顶部统计条 */}
+            <div className="mb-4 flex flex-wrap items-center gap-2 rounded-lg border border-border bg-muted/40 px-3 py-2 text-xs">
+              <span className="inline-flex items-center gap-1 font-medium text-primary">
+                <Tag className="h-3.5 w-3.5" /> 当前 v{currentVersion}
+              </span>
+              <span className="inline-flex items-center gap-1 text-muted-foreground">
+                <GitCommitHorizontal className="h-3.5 w-3.5" /> 共 {versions.length} 个版本
+              </span>
+              {grayConfig?.enabled && (
+                <span className="inline-flex items-center gap-1 text-violet-600">
+                  <FlaskConical className="h-3.5 w-3.5" /> 灰度放量中 {grayConfig.percent}%
+                </span>
+              )}
+              {!grayConfig?.enabled && (
+                <span className="inline-flex items-center gap-1 text-muted-foreground">
+                  <GitBranch className="h-3.5 w-3.5" /> 未灰度
+                </span>
+              )}
+            </div>
+
+            {/* 时间线 */}
+            <div className="relative">
+              <div className="absolute bottom-4 left-[15px] top-1 w-px bg-gradient-to-b from-primary/40 via-border to-transparent" />
+              <div className="flex flex-col gap-3">
+                {versions.map((v) => {
+                  const isCurrent = v.version === currentVersion
+                  const isBaseline = grayConfig?.enabled && grayConfig.baseline_version === v.version
+                  const isGrayActive = grayConfig?.enabled && v.version === currentVersion
+                  return (
+                    <div key={v.version} className="relative flex gap-3">
+                      {/* 时间线圆点 */}
+                      <div className="relative z-10 flex w-8 shrink-0 flex-col items-center pt-3">
+                        <span className={`flex h-4 w-4 items-center justify-center rounded-full transition ${
+                          isCurrent
+                            ? 'bg-primary ring-4 ring-primary/20'
+                            : isBaseline
+                              ? 'bg-amber-500 ring-4 ring-amber-500/20'
+                              : 'bg-muted-foreground/40 ring-4 ring-border'
+                        }`}>
+                          {isCurrent && <span className="h-1.5 w-1.5 rounded-full bg-white" />}
                         </span>
-                      )}
-                      {grayConfig?.enabled && grayConfig.baseline_version === v.version && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-600">
-                          <GitBranch className="h-3 w-3" /> 灰度基线
-                        </span>
-                      )}
-                      {grayConfig?.enabled && v.version === currentVersion && (
-                        <span className="inline-flex items-center gap-0.5 rounded bg-violet-500/15 px-1.5 py-0.5 text-[10px] text-violet-600">
-                          <FlaskConical className="h-3 w-3" /> 灰度放量
-                        </span>
-                      )}
+                      </div>
+                      {/* 版本卡片 */}
+                      <div className={`group flex-1 rounded-lg border p-3 transition-all duration-150 ${
+                        isCurrent
+                          ? 'border-primary/50 bg-gradient-to-br from-primary/[0.07] via-transparent to-transparent shadow-[0_1px_8px_rgba(99,102,241,0.10)]'
+                          : 'border-border bg-card hover:border-primary/30 hover:shadow-sm'
+                      }`}>
+                        <div className="flex items-start justify-between gap-2">
+                          <div className="flex items-center gap-2">
+                            {/* 版本对比勾选框 */}
+                            <input
+                              type="checkbox"
+                              checked={checked.includes(v.version)}
+                              onChange={() => toggleCheck(v.version)}
+                              className="mt-0.5 h-4 w-4 shrink-0 accent-primary"
+                              title="勾选用于版本对比"
+                            />
+                            {/* 版本号徽章 */}
+                            <span className={`inline-flex h-7 min-w-[2.6rem] items-center justify-center rounded-lg px-2 font-mono text-sm font-bold ${
+                              isCurrent
+                                ? 'bg-gradient-to-br from-primary to-primary/75 text-white shadow-sm'
+                                : isBaseline
+                                  ? 'bg-amber-500/15 text-amber-600'
+                                  : 'bg-muted text-muted-foreground'
+                            }`}>
+                              v{v.version}
+                            </span>
+                            <div className="flex flex-wrap items-center gap-1.5">
+                              {isCurrent && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-primary/15 px-2 py-0.5 text-[10px] font-medium text-primary">
+                                  <CheckCircle2 className="h-3 w-3" /> 当前
+                                </span>
+                              )}
+                              {isBaseline && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-medium text-amber-600">
+                                  <GitBranch className="h-3 w-3" /> 灰度基线
+                                </span>
+                              )}
+                              {isGrayActive && (
+                                <span className="inline-flex items-center gap-0.5 rounded-full bg-violet-500/15 px-2 py-0.5 text-[10px] font-medium text-violet-600">
+                                  <FlaskConical className="h-3 w-3" /> 灰度放量
+                                </span>
+                              )}
+                            </div>
+                          </div>
+                          {/* 操作按钮 */}
+                          <div className="flex shrink-0 items-center gap-1 opacity-60 transition group-hover:opacity-100">
+                            <button
+                              type="button"
+                              onClick={() => viewDetail(v)}
+                              className="rounded-md p-1.5 text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
+                              title="查看该版本完整内容"
+                            >
+                              <Eye className="h-4 w-4" />
+                            </button>
+                            <button
+                              type="button"
+                              onClick={() => rollback(v)}
+                              disabled={rolling}
+                              className="rounded-md p-1.5 text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
+                              title="回滚到该版本（覆盖当前内容）"
+                            >
+                              <RotateCcw className="h-4 w-4" />
+                            </button>
+                          </div>
+                        </div>
+                        {/* 备注 */}
+                        {v.comment && (
+                          <div className="mt-2 flex items-start gap-1.5 rounded-md bg-muted/40 px-2 py-1.5 text-xs text-foreground/80">
+                            <MessageSquareText className="mt-0.5 h-3 w-3 shrink-0 text-muted-foreground" />
+                            {v.comment}
+                          </div>
+                        )}
+                        {/* 元信息 */}
+                        <div className="mt-2 flex items-center gap-3 text-[11px] text-muted-foreground">
+                          <span className="inline-flex items-center gap-1">
+                            <Clock className="h-3 w-3" /> {timeAgo(v.created_at)}
+                          </span>
+                          <span className="inline-flex items-center gap-1">
+                            <User className="h-3 w-3" /> {v.created_by || '系统'}
+                          </span>
+                          <span className="ml-auto text-[10px] text-muted-foreground/60">{fmtTime(v.created_at)}</span>
+                        </div>
+                      </div>
                     </div>
-                    <div className="text-[11px] text-muted-foreground">{fmtTime(v.created_at)} · {v.created_by || '系统'}</div>
-                    {v.comment && <div className="mt-0.5 text-[11px] text-muted-foreground">💬 {v.comment}</div>}
-                  </div>
-                </div>
-                <div className="flex items-center gap-1.5">
-                  <button type="button" onClick={() => viewDetail(v)} className="btn-secondary btn-sm" title="查看该版本的完整内容">
-                    <Eye className="h-3.5 w-3.5" /> 查看
-                  </button>
-                  <button type="button" onClick={() => rollback(v)} disabled={rolling} className="btn-secondary btn-sm" title="回滚到该版本（覆盖当前内容）">
-                    <RotateCcw className="h-3.5 w-3.5" /> 回滚
-                  </button>
-                </div>
+                  )
+                })}
               </div>
-            ))}
-          </div>
+            </div>
+          </>
         )}
       </Modal>
 
@@ -286,10 +415,16 @@ export default function ToolVersions() {
         footer={<button type="button" onClick={() => setCmpOpen(false)} className="btn-secondary btn-sm">关闭</button>}
       >
         <div className="mb-3 flex items-center gap-2 text-sm">
+          <span className="inline-flex h-6 min-w-8 items-center justify-center rounded-md bg-primary/10 px-1.5 font-mono text-xs font-bold text-primary">
+            v{cmpA ?? ''}
+          </span>
           <select value={cmpA ?? ''} onChange={(e) => setCmpA(Number(e.target.value))} className="rounded border border-border bg-background px-2 py-1 text-xs">
             {versions.map((v) => <option key={v.version} value={v.version}>v{v.version}</option>)}
           </select>
           <span className="text-muted-foreground">vs</span>
+          <span className="inline-flex h-6 min-w-8 items-center justify-center rounded-md bg-primary/10 px-1.5 font-mono text-xs font-bold text-primary">
+            v{cmpB ?? ''}
+          </span>
           <select value={cmpB ?? ''} onChange={(e) => setCmpB(Number(e.target.value))} className="rounded border border-border bg-background px-2 py-1 text-xs">
             {versions.map((v) => <option key={v.version} value={v.version}>v{v.version}</option>)}
           </select>
