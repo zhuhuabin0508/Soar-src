@@ -315,3 +315,78 @@ def test_user_directory_follows_assignable_org_scope():
     workbook = load_workbook(io.BytesIO(exported.content))
     usernames = [row[0] for row in workbook.active.iter_rows(min_row=2, values_only=True)]
     assert usernames == ["manager"]
+
+
+def test_view_only_grant_can_select_but_not_manage_users():
+    """仅 can_view 授权可供协作选择器使用，但不授予用户管理能力。"""
+    _, manager, _, _, _, node_b = _setup_users()
+    db = _db()
+    try:
+        role = db.query(Role).filter(Role.id == manager.role_id).one()
+        outsider = _user(db, "outsider", role, node_b.id)
+        db.add(UserOrgGrant(
+            user_id=manager.id,
+            org_node_id=node_b.id,
+            can_view=True,
+            can_maintain=False,
+        ))
+        db.commit()
+    finally:
+        db.close()
+
+    listed = _client(manager).get("/users")
+    assert listed.status_code == 200, listed.text
+    assert {item["username"] for item in listed.json()} == {"manager", "target"}
+
+    denied = _client(manager).put(f"/users/{outsider.id}", json={"display_name": "越权"})
+    assert denied.status_code == 404
+
+    options = _client(manager).get("/users/options")
+    assert options.status_code == 200, options.text
+    assert {item["username"] for item in options.json()} == {"manager", "target", "outsider"}
+
+
+def test_user_import_rejects_disabled_operator_node(monkeypatch):
+    """导入新用户时，操作人所属节点须为启用状态。"""
+    import io
+
+    from openpyxl import Workbook
+
+    import app.core.security_policy as security_policy
+
+    _, manager, *_ = _setup_users()
+    db = _db()
+    try:
+        role = db.query(Role).filter(Role.id == manager.role_id).one()
+        role.permissions = {"user": ["view", "edit", "import"]}
+        node = db.query(OrgNode).filter(OrgNode.id == manager.org_node_id).one()
+        node.status = "disabled"
+        db.commit()
+    finally:
+        db.close()
+
+    monkeypatch.setattr(users_module, "hash_password", lambda _pw: "x")
+    monkeypatch.setattr(security_policy, "validate_password_complexity", lambda _pw, _policy: [])
+
+    workbook = Workbook()
+    sheet = workbook.active
+    sheet.append(["用户名", "初始密码", "显示名", "邮箱", "角色", "状态", "允许登录方式", "手机", "部门"])
+    sheet.append(["new_user", "Abc12345", "新用户", "", "", "", "", "", ""])
+    buffer = io.BytesIO()
+    workbook.save(buffer)
+
+    res = _client(manager).post(
+        "/users/import",
+        files={
+            "file": (
+                "users.xlsx",
+                buffer.getvalue(),
+                "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+            )
+        },
+    )
+    assert res.status_code == 200, res.text
+    body = res.json()
+    assert body["inserted"] == 0
+    assert body["skipped"] == 1
+    assert body["errors"][0]["msg"] == "所属组织节点已停用"

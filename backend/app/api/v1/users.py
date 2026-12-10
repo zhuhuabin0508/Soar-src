@@ -17,7 +17,11 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
-from app.core.data_scope import resolve_org_maintain_scope, resolve_org_scope
+from app.core.data_scope import (
+    expand_descendants,
+    resolve_org_maintain_scope,
+    resolve_org_scope,
+)
 from app.core.timezone import BEIJING_TZ, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, is_admin, require_permission
@@ -38,6 +42,7 @@ from app.schemas.user import (
     OrgGrantUpdate,
     ResetPasswordRequest,
     UserCreate,
+    UserOptionOut,
     UserOut,
     UserUpdate,
 )
@@ -105,14 +110,25 @@ def _active_org_node(db: Session, node_id: int | None) -> OrgNode | None:
 
 
 def _allowed_org_node_ids(db: Session, current: User) -> set[int] | None:
-    """当前操作人可分配用户的节点集合；``None`` 表示不限制。"""
+    """当前操作人可管理/分配用户的节点集合；``None`` 表示不限制。
+
+    口径与“维护范围”一致：
+    - admin、``org:edit``（整棵树维护）不限制；
+    - 其余账号为本人所属节点（按含下级开关展开）+ 未过期的 ``can_maintain``
+      授权节点。仅 ``can_view`` 的授权不授予用户管理能力。
+    """
     if is_admin(current, db):
         return None
-    data_scope = resolve_org_scope(db, current)
     maintain_scope = resolve_org_maintain_scope(db, current)
-    if data_scope.all or maintain_scope.all:
+    if maintain_scope.all:
         return None
-    return set(data_scope.node_ids) | set(maintain_scope.node_ids)
+    allowed = set(maintain_scope.node_ids)
+    own_node_id = getattr(current, "org_node_id", None)
+    if own_node_id is not None:
+        allowed.add(int(own_node_id))
+        if bool(getattr(current, "org_include_descendants", False)):
+            allowed.update(expand_descendants(db, [own_node_id]))
+    return allowed
 
 
 def _scope_user_query(db: Session, current: User):
@@ -229,6 +245,28 @@ def list_users(
         data.is_locked = is_account_locked(u, policy)[0]
         result.append(data)
     return result
+
+
+@router.get("/options", response_model=list[UserOptionOut])
+def list_user_options(
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("user", "view")),
+) -> list[UserOptionOut]:
+    """协作用户选择器：返回当前操作人可见范围内的账号。
+
+    与用户管理列表区分：这里按“数据查看范围”过滤（含 ``can_view`` 授权），
+    供资源共享、工单分组成员、通知对象、告警处理人等选择场景使用，
+    仅用于选择，不授予对用户账号的修改权限。包含停用账号（带 ``is_active``），
+    由各选择器按需过滤；既有共享关系也能解析出用户名。
+    """
+    scope = resolve_org_scope(db, current)
+    query = db.query(User)
+    if not scope.all:
+        query = query.filter(User.org_node_id.in_(scope.node_ids))
+    return [
+        UserOptionOut.model_validate(user)
+        for user in query.order_by(User.id).all()
+    ]
 
 
 @router.post("", response_model=UserOut, status_code=201)
@@ -467,6 +505,19 @@ async def import_users(
     strategy = conflict_strategy if conflict_strategy in ("skip", "overwrite") else "skip"
     admin_op = is_admin(current, db)
     operator_allowed = _allowed_org_node_ids(db, current)
+    # 有节点范围的操作人：新用户统一落到自己的所属节点（须启用且仍在范围内），
+    # 避免出现导入后自己看不到、或数据落到停用节点的情况。
+    import_org_id: int | None = None
+    import_org_error: str | None = None
+    if operator_allowed is not None:
+        try:
+            import_org_id = _validate_org_node_for_current(
+                db, current, current.org_node_id, required=True
+            ).id
+        except HTTPException as exc:
+            import_org_error = (
+                exc.detail if isinstance(exc.detail, str) else "当前账号没有可归属的组织节点"
+            )
 
     def _user_visible(user: User) -> bool:
         if operator_allowed is None:
@@ -595,13 +646,9 @@ async def import_users(
                 fail("；".join(pwd_errors))
                 continue
             final_role = role_name or "analyst"
-            # 有节点范围的操作人导入的新用户落到自己的所属节点，否则导入后自己看不到
-            import_org_id = None
-            if operator_allowed is not None:
-                if current.org_node_id is None or int(current.org_node_id) not in operator_allowed:
-                    fail("当前账号没有可归属的组织节点，不能导入用户")
-                    continue
-                import_org_id = int(current.org_node_id)
+            if operator_allowed is not None and import_org_error:
+                fail(import_org_error)
+                continue
             user = User(
                 username=username,
                 password_hash=hash_password(password),
@@ -1107,7 +1154,6 @@ def toggle_active(
             r.id for r in db.query(_Role.id).filter(_Role.name == "admin").all()
         ]
         if admin_role_ids:
-            from sqlalchemy import or_
             conds.append(User.role_id.in_(admin_role_ids))
         from sqlalchemy import or_ as _or
         admin_count = db.query(User).filter(_or(*conds)).count()

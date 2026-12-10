@@ -27,8 +27,10 @@ async function _downloadBlob(path, fallbackName) {
 }
 
 export const usersApi = {
-  // 用户列表
+  // 用户列表（用户管理页，按可管理范围过滤）
   list: () => request('/users'),
+  // 协作用户选择器（按数据查看范围过滤，供共享/工单/通知/告警处理人选择）
+  options: () => request('/users/options'),
   // 新建用户
   create: (body) => request('/users', { method: 'POST', body }),
   // 更新用户资料（不含密码）

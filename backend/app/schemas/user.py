@@ -92,6 +92,19 @@ class UserOut(BaseModel):
     model_config = {"from_attributes": True}
 
 
+class UserOptionOut(BaseModel):
+    """协作选择器用的轻量用户信息（不含邮箱、锁定状态等无关字段）。"""
+
+    id: int
+    username: str
+    display_name: Optional[str] = None
+    role: str
+    department: Optional[str] = None
+    is_active: bool
+
+    model_config = {"from_attributes": True}
+
+
 class ResetPasswordRequest(BaseModel):
     """管理员重置密码请求体。"""
 
