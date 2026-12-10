@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useState, useCallback } from 'react'
-import { FlaskConical, ShieldCheck, Inbox, Loader2, Trash2, ListChecks } from 'lucide-react'
+import { FlaskConical, ShieldCheck, Inbox, Loader2, Trash2, ListChecks, Search, Wrench, Boxes, GitCommitHorizontal } from 'lucide-react'
 import { tools as toolsApi, request as apiRequest } from '../api/client'
 import { Modal } from '../components/Dialog'
 import { toast } from '../store/toastStore'
@@ -8,6 +8,8 @@ import { DataTable } from '../components/ui'
 export default function ToolEval() {
   const [loading, setLoading] = useState(false)
   const [rows, setRows] = useState([])
+  const [search, setSearch] = useState('')
+  const [filter, setFilter] = useState('all') // all | cases | evaluated
   const [evalOpen, setEvalOpen] = useState(false)
   const [evalInfo, setEvalInfo] = useState(null)
   const [evalRunning, setEvalRunning] = useState(false)
@@ -93,18 +95,19 @@ export default function ToolEval() {
 
   async function runEval(t) {
     setEvalRunning(true)
+    // 立即打开弹窗显示"评测中"，避免评测跑完（10-20秒）才弹窗，让用户以为点不开
+    setEvalInfo({ tool: t.name, has_run: true, running: true, message: '评测中' })
+    setEvalOpen(true)
     try {
       const res = await apiRequest(`/tools/${t.id}/eval`, { method: 'POST' })
       if (res && res.error) {
         setEvalInfo({ tool: t.name, has_run: false, no_cases: true, message: res.error })
-        setEvalOpen(true)
         return
       }
       const r = await apiRequest(`/tools/${t.id}/eval/report`)
       setEvalInfo({ ...r, justRun: true })
-      setEvalOpen(true)
     } catch (e) {
-      toast.error('评测失败: ' + (e.message || e))
+      setEvalInfo({ tool: t.name, has_run: false, running: false, message: '评测失败: ' + (e.message || e) })
     } finally {
       setEvalRunning(false)
     }
@@ -124,14 +127,65 @@ export default function ToolEval() {
     }
   }
 
+  const TYPE_LABEL = {
+    code: ['代码', 'text-blue-600 bg-blue-500/10'],
+    http: ['HTTP', 'text-emerald-600 bg-emerald-500/10'],
+    openapi: ['OpenAPI', 'text-violet-600 bg-violet-500/10'],
+  }
+  // 主列表统计
+  const casesToolCount = rows.filter((r) => r.eval_case_count > 0).length
+  const evalToolCount = rows.filter((r) => r.eval_pass_rate != null).length
+  const filteredRows = (() => {
+    let list = rows
+    if (filter === 'cases') list = list.filter((r) => r.eval_case_count > 0)
+    if (filter === 'evaluated') list = list.filter((r) => r.eval_pass_rate != null)
+    if (search) list = list.filter((r) => r.name.toLowerCase().includes(search.toLowerCase()))
+    return list
+  })()
+
   const columns = [
     {
-      key: 'name', header: '名称', width: '220px',
-      render: (r) => <span className="font-medium">{r.name}</span>,
+      key: 'name', header: '名称', width: '240px',
+      render: (r) => (
+        <span className="flex items-center gap-2 font-medium">
+          <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+            <Wrench className="h-3.5 w-3.5" />
+          </span>
+          <span className="truncate">{r.name}</span>
+        </span>
+      ),
     },
     {
-      key: 'tool_type', header: '类型', width: '100px',
-      render: (r) => <span className="text-muted-foreground">{r.tool_type}</span>,
+      key: 'tool_type', header: '类型', width: '90px',
+      render: (r) => {
+        const t = TYPE_LABEL[r.tool_type] || [r.tool_type || '—', 'text-muted-foreground bg-muted']
+        return (
+          <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-medium ${t[1]}`}>
+            {t[0]}
+          </span>
+        )
+      },
+    },
+    {
+      key: 'eval_pass_rate', header: '评测状态', width: '110px',
+      render: (r) => {
+        if (r.eval_pass_rate == null) {
+          return <span className="text-[11px] text-muted-foreground">未评测</span>
+        }
+        const color = r.eval_pass_rate >= 90
+          ? 'text-emerald-600 bg-emerald-500/10'
+          : r.eval_pass_rate >= 70
+            ? 'text-amber-600 bg-amber-500/10'
+            : 'text-destructive bg-destructive/10'
+        return (
+          <span className="inline-flex items-center gap-1.5">
+            <span className={`inline-flex items-center rounded-md px-1.5 py-0.5 text-[11px] font-semibold ${color}`}>
+              {r.eval_pass_rate}%
+            </span>
+            <span className="text-[10px] text-muted-foreground">{r.eval_case_count} 用例</span>
+          </span>
+        )
+      },
     },
     {
       key: '__actions', header: '操作', width: '280px',
@@ -157,17 +211,88 @@ export default function ToolEval() {
 
   return (
     <div>
+      {/* 顶部统计卡（可点击筛选） */}
+      <div className="mb-4 grid grid-cols-3 gap-3">
+        <button
+          type="button"
+          onClick={() => setFilter('all')}
+          className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition hover:shadow-md ${
+            filter === 'all' ? 'border-primary/50 bg-primary/5' : 'border-border bg-card'
+          }`}
+          title="显示全部工具"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-blue-500/10 text-blue-500">
+            <Boxes className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-[11px] text-muted-foreground">工具总数</div>
+            <div className="text-2xl font-bold tabular-nums">{rows.length}</div>
+          </div>
+          <span className="ml-auto text-[10px] text-muted-foreground">{filter === 'all' ? '全部' : '点击查看全部'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilter(filter === 'cases' ? 'all' : 'cases')}
+          className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition hover:shadow-md ${
+            filter === 'cases' ? 'border-violet-500/50 bg-violet-500/5' : 'border-border bg-card'
+          }`}
+          title="查看已配置用例的工具"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-violet-500/10 text-violet-500">
+            <ListChecks className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-[11px] text-muted-foreground">已配置用例</div>
+            <div className="text-2xl font-bold tabular-nums">{casesToolCount}</div>
+          </div>
+          <span className="ml-auto text-[10px] text-muted-foreground">{filter === 'cases' ? '已筛选' : '点击查看'}</span>
+        </button>
+        <button
+          type="button"
+          onClick={() => setFilter(filter === 'evaluated' ? 'all' : 'evaluated')}
+          className={`flex items-center gap-3 rounded-xl border p-3.5 text-left transition hover:shadow-md ${
+            filter === 'evaluated' ? 'border-emerald-500/50 bg-emerald-500/5' : 'border-border bg-card'
+          }`}
+          title="查看已跑过评测的工具"
+        >
+          <span className="flex h-9 w-9 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-500">
+            <GitCommitHorizontal className="h-4 w-4" />
+          </span>
+          <div>
+            <div className="text-[11px] text-muted-foreground">有评测记录</div>
+            <div className="text-2xl font-bold tabular-nums">{evalToolCount}</div>
+          </div>
+          <span className="ml-auto text-[10px] text-muted-foreground">{filter === 'evaluated' ? '已筛选' : '点击查看'}</span>
+        </button>
+      </div>
+
+      {/* 搜索框 */}
+      <div className="mb-3 flex items-center gap-2 rounded-lg border border-border bg-card px-3 py-2">
+        <Search className="h-4 w-4 shrink-0 text-muted-foreground" />
+        <input
+          value={search}
+          onChange={(e) => setSearch(e.target.value)}
+          placeholder="搜索工具名称..."
+          className="w-full bg-transparent text-sm outline-none placeholder:text-muted-foreground"
+        />
+        {search && (
+          <button type="button" onClick={() => setSearch('')} className="text-xs text-muted-foreground hover:text-foreground">
+            清除
+          </button>
+        )}
+      </div>
+
       {loading ? (
         <div className="flex items-center justify-center py-10 text-muted-foreground">
           <Loader2 className="mr-2 h-4 w-4 animate-spin" /> 加载中...
         </div>
-      ) : rows.length === 0 ? (
+      ) : filteredRows.length === 0 ? (
         <div className="flex flex-col items-center gap-2 py-16 text-muted-foreground">
           <Inbox className="h-8 w-8" />
-          <span>暂无工具</span>
+          <span>{search ? `没有匹配「${search}」的工具` : '暂无工具'}</span>
         </div>
       ) : (
-        <DataTable columns={columns} data={rows} rowKey="id" />
+        <DataTable columns={columns} data={filteredRows} rowKey="id" />
       )}
 
       <Modal
@@ -179,11 +304,15 @@ export default function ToolEval() {
           <button type="button" onClick={() => setEvalOpen(false)} className="btn-secondary btn-sm">关闭</button>
         </div>}
       >
-        {evalInfo && !evalInfo.has_run ? (
+        {evalInfo?.running ? (
+          <div className="flex items-center gap-2 py-8 text-sm text-muted-foreground">
+            <Loader2 className="h-4 w-4 animate-spin" /> 正在评测「{evalInfo.tool}」…（跑完所有用例需要一点时间，请稍候）
+          </div>
+        ) : evalInfo && !evalInfo.has_run ? (
           <p className="text-sm text-muted-foreground">
-            {evalInfo.no_cases
+            {evalInfo.message || (evalInfo.no_cases
               ? '该工具当前没有评测用例，先去「用例」里加一条（或点「生成骨架用例」）。'
-              : '该工具已配用例，但还没跑过评测，点「评测」跑一次。'}
+              : '该工具已配用例，但还没跑过评测，点「评测」跑一次。')}
           </p>
         ) : evalInfo ? (
           <div className="flex flex-col gap-3 text-sm">

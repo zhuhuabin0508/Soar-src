@@ -1835,6 +1835,11 @@ function ToolEditor() {
               <label className="mb-1 block text-xs text-muted-foreground">灰度比例：{grayPercent}%</label>
               <input type="range" min={1} max={100} value={grayPercent} onChange={(e) => setGrayPercent(Number(e.target.value))} className="w-full" />
               <p className="mt-1 text-xs text-muted-foreground">按智能体确定性分流，灰度外的智能体用旧版代码执行。需先保存工具产生版本快照。</p>
+              {grayPercent >= 100 && (
+                <p className="mt-1.5 rounded bg-amber-500/10 px-2 py-1 text-[11px] text-amber-600">
+                  灰度到 100% 将自动转成正式发布（关闭灰度状态），版本快照保留可回滚。
+                </p>
+              )}
             </div>
           )}
         </div>

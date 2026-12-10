@@ -403,6 +403,24 @@ def list_tools(
         .all()
     )
     latest_version_map = {tid: ver for tid, ver in version_rows}
+    # 评测用例数 + 最近一次评测结果（按 tool_name 分组，供评测页展示）
+    from app.models.tool_eval import ToolEvalCase, ToolEvalRun
+
+    case_count_rows = (
+        db.query(ToolEvalCase.tool_name, func.count(ToolEvalCase.id))
+        .group_by(ToolEvalCase.tool_name)
+        .all()
+    )
+    eval_case_counts = {name: cnt for name, cnt in case_count_rows}
+    latest_run_rows = (
+        db.query(ToolEvalRun.tool_name, ToolEvalRun)
+        .order_by(ToolEvalRun.created_at.desc())
+        .all()
+    )
+    latest_run_map = {}
+    for name, run in latest_run_rows:
+        if name not in latest_run_map:
+            latest_run_map[name] = run
     # 资源级 owner 控制：批量查共享授权集合，admin 在调用处直接判 True
     shared_ids = compute_can_edit_ids(db, current_user, "tool", [t.id for t in tools])
     for item, tool in zip(result, tools):
@@ -413,6 +431,14 @@ def list_tools(
         item["can_edit"] = resource_can_edit(current_user, db, tool, shared_ids)
         item["latest_version"] = latest_version_map.get(tool.id, 0)
         item["gray_config"] = tool.gray_config
+        item["eval_case_count"] = eval_case_counts.get(name, 0)
+        _run_row = latest_run_map.get(name)
+        if _run_row:
+            item["eval_pass_rate"] = round(_run_row.passed / _run_row.total * 100) if _run_row.total else None
+            item["eval_run_at"] = _run_row.created_at.isoformat() if _run_row.created_at else None
+        else:
+            item["eval_pass_rate"] = None
+            item["eval_run_at"] = None
         stats = calls_map.get(name, {})
         last = stats.get("last_called_at")
         item["stats"] = {
@@ -773,19 +799,26 @@ def set_tool_gray(
         raise HTTPException(status_code=404, detail="Tool not found")
     check_resource_ownership(current_user, db, "tool", tool_id, tool)
     if body.enabled:
-        latest = (
-            db.query(func.max(ToolVersion.version))
-            .filter(ToolVersion.tool_id == tool_id)
-            .scalar()
-        ) or 0
-        if latest == 0:
-            raise HTTPException(
-                status_code=400,
-                detail="该工具还没有历史版本快照（baseline）。先编辑一次工具产生快照，再开启灰度",
-            )
-        tool.gray_config = {
-            "enabled": True, "percent": body.percent, "baseline_version": latest,
-        }
+        if body.percent >= 100:
+            # 100% = 全量：自动转正式发布，关闭灰度状态（版本快照保留，可回滚）
+            tool.gray_config = {
+                "enabled": False, "percent": 100, "baseline_version": None,
+            }
+            logger.info("灰度发布设置: tool=%s 灰度100%%自动转全量(关闭灰度)", tool.name)
+        else:
+            latest = (
+                db.query(func.max(ToolVersion.version))
+                .filter(ToolVersion.tool_id == tool_id)
+                .scalar()
+            ) or 0
+            if latest == 0:
+                raise HTTPException(
+                    status_code=400,
+                    detail="该工具还没有历史版本快照（baseline）。先编辑一次工具产生快照，再开启灰度",
+                )
+            tool.gray_config = {
+                "enabled": True, "percent": body.percent, "baseline_version": latest,
+            }
     else:
         tool.gray_config = {"enabled": False, "percent": 100, "baseline_version": None}
     db.commit()
