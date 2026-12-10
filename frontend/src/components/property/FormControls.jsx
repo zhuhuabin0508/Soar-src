@@ -16,8 +16,8 @@ export const inputBaseCls =
 // 完整样式：基础 + w-full，用于独立占满父容器宽度的输入框
 export const inputCls = `${inputBaseCls} w-full`
 export const textareaCls = `${inputCls} resize-y font-mono`
-export const labelCls = 'mb-1 block text-xs font-medium text-muted-foreground'
-export const hintCls = 'mt-1 text-xs leading-relaxed text-muted-foreground'
+export const labelCls = 'mb-1 block min-h-[18px] text-xs font-medium text-muted-foreground'
+export const hintCls = 'mt-1 text-[11px] leading-relaxed text-muted-foreground'
 
 // 带可选 InfoTip 的 label 渲染辅助函数
 // 将原来的 label 下方小字 hint 改为 label 右侧圆圈感叹号 tooltip
@@ -157,15 +157,15 @@ export function VariableRefButton({ currentNodeId, onPick }) {
   )
 }
 
-// 带标题的分区块容器
+// 带标题的分区块容器（轻量化：去卡片边框，改细分隔线 + 紧凑内边距）
 export function Section({ title, children, hint }) {
   return (
-    <div className="rounded-md border border-border bg-muted p-3">
-      <div className="mb-2 flex items-center gap-1.5 text-xs font-semibold uppercase tracking-wide text-foreground">
+    <div className="border-b border-border pb-3 last:border-0">
+      <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
         {title}
         {hint && <InfoTip text={hint} />}
       </div>
-      <div className="flex flex-col gap-2.5">{children}</div>
+      <div className="flex flex-col gap-2">{children}</div>
     </div>
   )
 }
@@ -256,6 +256,42 @@ export function TextArea({ label, value, onChange, rows = 4, placeholder, hint, 
           {len}/{maxLength}
         </div>
       )}
+    </div>
+  )
+}
+
+// label 行右侧带按钮的通用容器（单行输入 + 变量按钮用）
+// children 传入不含 label 的控件（如 TextInput 不传 label），label 由本组件渲染
+export function FieldWithPicker({ label, hint, children, picker }) {
+  return (
+    <div>
+      <div className="mb-1 flex items-center gap-1.5">
+        <LabelWithTip label={label} hint={hint} />
+        {picker && <div className="ml-auto">{picker}</div>}
+      </div>
+      {children}
+    </div>
+  )
+}
+
+// 带右上角变量按钮的多行文本（提示词模板用）
+// picker: 右侧按钮 ReactNode（如变量引用选择器），与 label 同行、靠右对齐
+export function PromptTextArea({ label, value, onChange, rows = 4, placeholder, hint, picker }) {
+  const len = (value ?? '').length
+  return (
+    <div>
+      <div className="mb-1 flex items-center gap-1.5">
+        <LabelWithTip label={label} hint={hint} />
+        {picker && <div className="ml-auto">{picker}</div>}
+      </div>
+      <textarea
+        className={textareaCls}
+        rows={rows}
+        placeholder={placeholder}
+        value={value ?? ''}
+        onChange={(e) => onChange(e.target.value)}
+      />
+      <div className="mt-1 text-right text-[11px] text-muted-foreground">{len} 字符</div>
     </div>
   )
 }

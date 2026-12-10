@@ -9,6 +9,7 @@ import {
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
 import { getNodeDefinition } from '../constants/nodeCatalog'
+import { getNodeSchema } from '../constants/nodeSchemas'
 import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi } from '../api/client'
 import {
   Section,
@@ -16,6 +17,8 @@ import {
   NumberInput,
   SelectInput,
   TextArea,
+  PromptTextArea,
+  FieldWithPicker,
   CheckRow,
   CheckboxGroup,
   KeyValueEditor,
@@ -29,7 +32,7 @@ import {
 import { JsonInputDialog, Modal } from './Dialog'
 import { VariablePicker, VariableField } from './VariablePicker'
 import ExpressionEditor from './ExpressionEditor'
-import {CompactSelect, AutoGrowTextarea } from './ui'
+import { CompactSelect } from './ui'
 
 // 节点图标名 → lucide 组件映射（nodeCatalog.icon 存的是组件名字符串）
 const ICON_MAP = {
@@ -114,7 +117,7 @@ function OutputVarList({ vars, hint }) {
       {items.map((v, idx) => (
         <div
           key={idx}
-          className="rounded-md border border-border bg-muted px-2.5 py-1.5 font-mono text-xs"
+          className="rounded-md border border-border bg-muted px-2.5 py-1.5 font-mono text-[11px]"
         >
           <span className="text-primary">{v.name}</span>
           {v.desc && (
@@ -125,7 +128,7 @@ function OutputVarList({ vars, hint }) {
           )}
         </div>
       ))}
-      {hint && <div className="text-xs text-muted-foreground">{hint}</div>}
+      {hint && <div className="text-[11px] text-muted-foreground">{hint}</div>}
     </div>
   )
 }
@@ -145,7 +148,7 @@ function CollapsibleSection({ title, children, defaultOpen = false, hint }) {
           className={`h-3.5 w-3.5 shrink-0 text-muted-foreground transition-transform ${open ? 'rotate-0' : '-rotate-90'}`}
         />
         <span>{title}</span>
-        {hint && <span className="ml-auto text-xs font-normal normal-case text-muted-foreground">{hint}</span>}
+        {hint && <span className="ml-auto text-[10px] font-normal normal-case text-muted-foreground">{hint}</span>}
       </button>
       {open && <div className="flex flex-col gap-2.5 border-t border-border p-3">{children}</div>}
     </div>
@@ -184,7 +187,7 @@ function ErrorHandlingSection({ data, update }) {
       </div>
       <SelectInput
         label="失败时"
-        value={data.on_failure ?? 'continue'}
+        value={data.on_failure ?? 'stop'}
         onChange={setField('on_failure')}
         options={[
           { value: 'continue', label: '继续 (continue)' },
@@ -261,7 +264,7 @@ function NodeOutputPicker({ currentNodeId, onPick }) {
       </button>
       {open && (
         <div className="absolute right-0 top-full z-dropdown mt-1 max-h-[300px] w-64 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
-          <div className="border-b border-border px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
+          <div className="border-b border-border px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
             选择上游节点输出
           </div>
           {upstreamNodes.map((n) => {
@@ -269,7 +272,7 @@ function NodeOutputPicker({ currentNodeId, onPick }) {
             const label = n.data.label || n.data.name || NODE_TYPE_LABELS[n.type] || n.type
             return (
               <div key={n.id} className="border-b border-border last:border-0">
-                <div className="truncate px-3 py-1.5 text-xs font-medium text-muted-foreground">
+                <div className="truncate px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
                   {label} <span className="text-muted-foreground">({n.id})</span>
                 </div>
                 {fields.map((f) => (
@@ -280,7 +283,7 @@ function NodeOutputPicker({ currentNodeId, onPick }) {
                       onPick(`\${${n.id}.${f.field}}`)
                       setOpen(false)
                     }}
-                    className="block w-full truncate px-4 py-1.5 text-left text-xs text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
+                    className="block w-full truncate px-4 py-1.5 text-left text-[11px] text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
                   >
                     {f.label}
                   </button>
@@ -346,7 +349,7 @@ function WebhookTriggerForm({ node, update, workflowId }) {
     <>
       <Section title="触发地址" hint="将此 URL 配置到外部系统，事件推送至此即可触发本工作流。">
         <div className="flex items-center gap-1.5">
-          <span className="rounded bg-primary/20 px-2 py-1 text-xs font-semibold text-primary">
+          <span className="rounded bg-primary/20 px-2 py-1 text-[11px] font-semibold text-primary">
             {node.data.method || 'POST'}
           </span>
           <input
@@ -473,7 +476,7 @@ function WebhookTriggerForm({ node, update, workflowId }) {
           {testing ? '测试中…' : '测试 Webhook'}
         </button>
         {testResult && (
-          <div className="rounded-md border border-border bg-muted p-2 text-xs">
+          <div className="rounded-md border border-border bg-muted p-2 text-[11px]">
             <div className="flex items-center gap-2">
               <span className="text-muted-foreground">状态：</span>
               {testResult.error ? (
@@ -599,13 +602,13 @@ function ConditionBranchForm({ node, update }) {
       <Section title="条件配置">
         {/* AND / OR 切换 */}
         <div className="mb-2 flex items-center gap-1.5">
-          <span className="text-xs text-muted-foreground">连接符：</span>
+          <span className="text-[11px] text-muted-foreground">连接符：</span>
           {['AND', 'OR'].map((l) => (
             <button
               key={l}
               type="button"
               onClick={() => setField('logic')(l)}
-              className={`rounded px-2 py-0.5 text-xs font-semibold transition ${
+              className={`rounded px-2 py-0.5 text-[11px] font-semibold transition ${
                 (node.data.logic || 'AND') === l
                   ? 'bg-primary text-primary-foreground'
                   : 'bg-secondary text-muted-foreground hover:text-foreground'
@@ -617,48 +620,58 @@ function ConditionBranchForm({ node, update }) {
         </div>
 
         {/* 条件规则积木列表 */}
-        <div className="flex flex-col gap-1.5">
+        <div className="flex flex-col gap-3">
           {conditions.length === 0 && (
-            <p className="text-xs text-muted-foreground">暂无条件，默认走「否」分支</p>
+            <p className="text-[11px] text-muted-foreground">暂无条件，默认走「否」分支</p>
           )}
           {conditions.map((item, idx) => (
             <div
               key={idx}
-              className="flex flex-col gap-1 rounded-md border border-border bg-muted p-1.5"
+              className="flex flex-col gap-3 rounded-lg border border-border bg-card p-3"
             >
-              {/* 变量选择器 + 操作符 + 删除 */}
-              <div className="flex items-center gap-1.5">
-                <div className="min-w-0 flex-1">
-                  <input
-                    className={`${inputBaseCls} w-full`}
-                    placeholder="变量名 如 severity 或 {{payload.severity}}"
-                    value={item.variable}
-                    onChange={(e) => updateCondition(idx, { variable: e.target.value })}
-                  />
-                </div>
-                <VariablePicker
-                  currentNodeId={node.id}
-                  onPick={(insert) =>
-                    updateCondition(idx, {
-                      variable: item.variable ? `${item.variable} ${insert}` : insert,
-                    })
-                  }
-                />
+              {/* 条件序号 + 删除 */}
+              <div className="flex items-center justify-between">
+                <span className="text-[11px] font-medium text-muted-foreground">
+                  条件 {idx + 1}
+                </span>
                 <button
                   type="button"
                   onClick={() => removeCondition(idx)}
-                  className="flex h-[34px] w-8 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground transition hover:border-destructive hover:text-destructive"
+                  className="flex h-6 w-6 items-center justify-center rounded-md text-muted-foreground transition hover:bg-destructive/10 hover:text-destructive"
                   title="删除条件"
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                 </button>
               </div>
-              {/* 操作符 + 值 */}
-              <div className="flex items-center gap-1.5">
+
+              {/* 变量 */}
+              <div>
+                <label className={labelCls}>变量</label>
+                <div className="flex items-center gap-1.5">
+                  <input
+                    className={`${inputBaseCls} min-w-0 flex-1`}
+                    placeholder="变量名 如 severity 或 {{payload.severity}}"
+                    value={item.variable}
+                    onChange={(e) => updateCondition(idx, { variable: e.target.value })}
+                  />
+                  <VariablePicker
+                    currentNodeId={node.id}
+                    onPick={(insert) =>
+                      updateCondition(idx, {
+                        variable: item.variable ? `${item.variable} ${insert}` : insert,
+                      })
+                    }
+                  />
+                </div>
+              </div>
+
+              {/* 操作符 */}
+              <div>
+                <label className={labelCls}>操作符</label>
                 <CompactSelect
                   size="lg"
                   block
-                  className="min-w-0 flex-1"
+                  className="w-full"
                   value={item.operator}
                   onChange={(e) => updateCondition(idx, { operator: e.target.value })}
                 >
@@ -668,15 +681,20 @@ function ConditionBranchForm({ node, update }) {
                     </option>
                   ))}
                 </CompactSelect>
-                {!['is_empty', 'is_not_empty'].includes(item.operator) && (
+              </div>
+
+              {/* 值 */}
+              {!['is_empty', 'is_not_empty'].includes(item.operator) && (
+                <div>
+                  <label className={labelCls}>比较值</label>
                   <input
-                    className={`${inputBaseCls} min-w-0 flex-1`}
+                    className={`${inputBaseCls} w-full`}
                     placeholder="比较值"
                     value={item.value}
                     onChange={(e) => updateCondition(idx, { value: e.target.value })}
                   />
-                )}
-              </div>
+                </div>
+              )}
             </div>
           ))}
         </div>
@@ -694,7 +712,7 @@ function ConditionBranchForm({ node, update }) {
 
       {/* 条件预览 */}
       <Section title="条件预览" hint="组装后的表达式（只读）">
-        <pre className="overflow-auto rounded-md border border-border bg-background p-2 font-mono text-xs text-foreground">
+        <pre className="overflow-auto rounded-md border border-border bg-background p-2 font-mono text-[11px] text-foreground">
           {expressionPreview}
         </pre>
       </Section>
@@ -705,7 +723,7 @@ function ConditionBranchForm({ node, update }) {
           <TextInput label="真分支标签" value={node.data.true_label} onChange={setField('true_label')} />
           <TextInput label="假分支标签" value={node.data.false_label} onChange={setField('false_label')} />
         </div>
-        <div className="rounded-md border border-border bg-muted p-2 text-xs leading-relaxed text-muted-foreground">
+        <div className="rounded-md border border-border bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
           满足条件时走「{node.data.true_label || '是'}」分支，否则走「{node.data.false_label || '否'}」分支。
         </div>
       </Section>
@@ -800,7 +818,7 @@ function CodeExecuteForm({ node, update }) {
           <div className="flex">
             {/* 行号列 */}
             <div
-              className="select-none overflow-hidden border-r border-border bg-muted px-2 py-2 text-right font-mono text-xs leading-[1.5] text-muted-foreground"
+              className="select-none overflow-hidden border-r border-border bg-muted px-2 py-2 text-right font-mono text-[11px] leading-[1.5] text-muted-foreground"
               style={{ minWidth: '2.5rem' }}
             >
               {lines.map((n) => (
@@ -811,7 +829,7 @@ function CodeExecuteForm({ node, update }) {
             <div className="relative min-w-0 flex-1">
               <pre
                 aria-hidden="true"
-                className="pointer-events-none absolute inset-0 overflow-auto whitespace-pre px-2.5 py-2 font-mono text-xs leading-[1.5]"
+                className="pointer-events-none absolute inset-0 overflow-auto whitespace-pre px-2.5 py-2 font-mono text-[11px] leading-[1.5]"
                 style={{ transform: `translate(${-codeScroll.left}px, ${-codeScroll.top}px)` }}
               >
                 {tokens.map((t, idx) => (
@@ -821,10 +839,10 @@ function CodeExecuteForm({ node, update }) {
                 ))}
                 {'\n'}
               </pre>
-              <AutoGrowTextarea
+              <textarea
                 ref={codeRef}
                 onScroll={handleScroll}
-                className="relative w-full resize-y bg-transparent px-2.5 py-2 font-mono text-xs leading-[1.5] text-transparent caret-foreground outline-none"
+                className="relative w-full resize-y bg-transparent px-2.5 py-2 font-mono text-[11px] leading-[1.5] text-transparent caret-foreground outline-none"
                 style={{ caretColor: 'var(--foreground)', minHeight: '200px' }}
                 rows={12}
                 value={node.data.code}
@@ -842,7 +860,7 @@ function CodeExecuteForm({ node, update }) {
       </Section>
 
       <Section title="可用模块" hint="已内置以下模块，可直接 import 使用。">
-        <div className="rounded-md border border-border bg-muted p-2 font-mono text-xs text-muted-foreground">
+        <div className="rounded-md border border-border bg-muted p-2 font-mono text-[11px] text-muted-foreground">
           {node.data.language === 'javascript'
             ? 'JSON · Math · Date · Object · Array · String · Number · Boolean'
             : 'json · re · math · datetime · hashlib · base64'}
@@ -868,6 +886,44 @@ function CodeExecuteForm({ node, update }) {
 // toolsList：完整工具对象列表（含 id），供 tool 节点查找 id 并推断 schema
 // agentOptions：动态加载的智能体列表 {value:id, label}，供 ai_agent 节点选择
 // workflowId：当前工作流 ID（webhook URL 用）
+
+// 通用 Schema 渲染器：根据字段类型自动生成表单控件（第 1 项 Schema 化）
+function renderSchemaFields(schema, node, setField) {
+  if (!schema || !schema.fields || schema.fields.length === 0) {
+    return <p className="text-sm text-muted-foreground">该节点暂无字段</p>
+  }
+  return (
+    <>
+      {schema.fields.map((f) => {
+        // 顶部节点概要已处理名称/描述，跳过
+        if (f.name === 'label' || f.name === 'description') return null
+        // 空值防护：节点 data 可能为 null/undefined（如手工构造的节点），不能崩
+        const data = node.data || {}
+        const value = data[f.name]
+        switch (f.type) {
+          case 'number':
+            return <NumberInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} hint={f.hint} />
+          case 'boolean':
+            return <CheckRow key={f.name} label={f.label} checked={value} onChange={setField(f.name)} hint={f.hint} />
+          case 'textarea':
+            return <TextArea key={f.name} label={f.label} value={value} onChange={setField(f.name)} rows={4} hint={f.hint} />
+          case 'select':
+            return <SelectInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} options={f.options || []} hint={f.hint} />
+          case 'array':
+          case 'object':
+            return (
+              <div key={f.name} className="rounded-md border border-border bg-muted px-3 py-2 text-[11px] text-muted-foreground">
+                {f.label}：该字段为复杂结构，暂不支持可视化编辑
+              </div>
+            )
+          default:
+            return <TextInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} hint={f.hint} />
+        }
+      })}
+    </>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -887,20 +943,18 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
       return (
         <>
           <Section title="请求设置">
-            <div className="grid grid-cols-[110px_1fr] gap-2">
-              <SelectInput
-                label="Method"
-                value={node.data.method}
-                onChange={setField('method')}
-                options={['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']}
-              />
-              <TextInput
-                label="URL"
-                value={node.data.url}
-                onChange={setField('url')}
-                placeholder="https://api.example.com/endpoint"
-              />
-            </div>
+            <SelectInput
+              label="Method"
+              value={node.data.method}
+              onChange={setField('method')}
+              options={['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']}
+            />
+            <TextInput
+              label="URL"
+              value={node.data.url}
+              onChange={setField('url')}
+              placeholder="https://api.example.com/endpoint"
+            />
           </Section>
 
           <Section title="认证 Authentication">
@@ -1014,7 +1068,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             {selectedAgentOpt && (
               <div className="rounded-md border border-border bg-card px-3 py-2 text-xs text-muted-foreground">
                 已选：{selectedAgentOpt.label}
-                <div className="mt-1 text-xs text-muted-foreground">
+                <div className="mt-1 text-[11px] text-muted-foreground">
                   该智能体的模型 / 提示词 / 工具 / 知识库配置将被原样复用。
                 </div>
               </div>
@@ -1031,24 +1085,20 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             title="输入 Prompt"
             hint="作为所选智能体的用户输入。支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮选择变量。留空则用上游节点的原始输入。"
           >
-            <div className="flex items-start gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextArea
-                  label="User Prompt"
-                  value={node.data.user_prompt}
-                  onChange={setField('user_prompt')}
-                  rows={5}
-                  placeholder="例如：请分析以下告警数据并给出处置建议：${webhook_xxx.payload}"
-                  hint="支持 ${node_id.field} 引用上游节点输出；留空则透传上游输入。"
-                />
-              </div>
-              <div className="pt-[22px]">
+            <PromptTextArea
+              label="User Prompt"
+              value={node.data.user_prompt}
+              onChange={setField('user_prompt')}
+              rows={5}
+              placeholder="例如：请分析以下告警数据并给出处置建议：${webhook_xxx.payload}"
+              hint="支持 ${node_id.field} 引用上游节点输出；留空则透传上游输入。"
+              picker={
                 <NodeOutputPicker
                   currentNodeId={node.id}
                   onPick={(ref) => setField('user_prompt')(node.data.user_prompt ? `${node.data.user_prompt} ${ref}` : ref)}
                 />
-              </div>
-            </div>
+              }
+            />
           </Section>
 
           <Section title="输出变量" hint="智能体执行后输出以下变量，可供下游节点通过 ${本节点ID.变量名} 引用。">
@@ -1082,38 +1132,38 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               onChange={setField('model')}
               placeholder="留空则用 LLM 配置中的模型名"
             />
-            <div className="grid grid-cols-2 gap-2">
-              <NumberInput label="温度 Temperature" value={node.data.temperature} onChange={setField('temperature')} min={0} max={2} step={0.1} hint="0=确定，2=发散" />
-              <NumberInput label="Max Tokens" value={node.data.max_tokens} onChange={setField('max_tokens')} min={1} max={8192} />
-            </div>
+            <CollapsibleSection title="高级设置" defaultOpen={false}>
+              <div className="grid grid-cols-2 gap-2">
+                <NumberInput label="温度 Temperature" value={node.data.temperature} onChange={setField('temperature')} min={0} max={2} step={0.1} hint="0=确定，2=发散" />
+                <NumberInput label="Max Tokens" value={node.data.max_tokens} onChange={setField('max_tokens')} min={1} max={8192} />
+              </div>
+            </CollapsibleSection>
           </Section>
 
-          <Section title="提示词 Prompt" hint="支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮选择变量。">
-            <TextArea
-              label="System Prompt"
-              value={node.data.system_prompt}
-              onChange={setField('system_prompt')}
-              rows={4}
-              placeholder="例如：你是一名翻译专家，请将输入文本翻译为英文。"
-            />
-            <div className="flex items-start gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextArea
-                  label="User Prompt"
-                  value={node.data.user_prompt}
-                  onChange={setField('user_prompt')}
-                  rows={6}
-                  placeholder="输入需要处理的文本：${node_xxx.output}"
-                  hint="支持用 ${node_id.field} 引用上游节点输出"
-                />
-              </div>
-              <div className="pt-[22px]">
+          <Section title="提示词 Prompt" hint="支持用 ${node_id.field} 引用上游节点输出，点击右上角按钮选择变量。">
+            <PromptTextArea
+              label="提示词模板"
+              value={node.data.user_prompt}
+              onChange={setField('user_prompt')}
+              rows={6}
+              placeholder="输入需要处理的文本：${node_xxx.output}"
+              hint="支持用 ${node_id.field} 引用上游节点输出"
+              picker={
                 <NodeOutputPicker
                   currentNodeId={node.id}
                   onPick={(ref) => setField('user_prompt')(node.data.user_prompt ? `${node.data.user_prompt} ${ref}` : ref)}
                 />
-              </div>
-            </div>
+              }
+            />
+            <CollapsibleSection title="System Prompt" defaultOpen={false}>
+              <TextArea
+                label="系统提示词"
+                value={node.data.system_prompt}
+                onChange={setField('system_prompt')}
+                rows={4}
+                placeholder="例如：你是一名翻译专家，请将输入文本翻译为英文。"
+              />
+            </CollapsibleSection>
           </Section>
 
           <Section title="输出变量">
@@ -1332,33 +1382,31 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           )}
 
           <Section title="通知内容">
-            <div className="flex items-end gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextInput label="主题" value={node.data.subject} onChange={setField('subject')} placeholder="【安全告警】检测到恶意 IP 活动" />
-              </div>
-              <NodeOutputPicker
-                currentNodeId={node.id}
-                onPick={(ref) => setField('subject')(node.data.subject ? `${node.data.subject}${ref}` : ref)}
-              />
-            </div>
-            <div className="flex items-start gap-1.5">
-              <div className="min-w-0 flex-1">
-                <TextArea
-                  label="正文"
-                  value={node.data.body}
-                  onChange={setField('body')}
-                  rows={6}
-                  placeholder={'检测到来自 ${node_xxx.output} 的攻击行为，已自动封禁。\n点击右侧按钮可选择上游节点输出。'}
-                  hint="支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮快速选择。"
+            <FieldWithPicker
+              label="主题"
+              picker={
+                <NodeOutputPicker
+                  currentNodeId={node.id}
+                  onPick={(ref) => setField('subject')(node.data.subject ? `${node.data.subject}${ref}` : ref)}
                 />
-              </div>
-              <div className="pt-[22px]">
+              }
+            >
+              <TextInput value={node.data.subject} onChange={setField('subject')} placeholder="【安全告警】检测到恶意 IP 活动" />
+            </FieldWithPicker>
+            <PromptTextArea
+              label="正文"
+              value={node.data.body}
+              onChange={setField('body')}
+              rows={6}
+              placeholder={'检测到来自 ${node_xxx.output} 的攻击行为，已自动封禁。\n点击右上角按钮可选择上游节点输出。'}
+              hint="支持用 ${node_id.field} 引用上游节点输出，点击右上角按钮快速选择。"
+              picker={
                 <NodeOutputPicker
                   currentNodeId={node.id}
                   onPick={(ref) => setField('body')(node.data.body ? `${node.data.body}\n${ref}` : ref)}
                 />
-              </div>
-            </div>
+              }
+            />
             <TextInput label="附件（可选）" value={node.data.attachments} onChange={setField('attachments')} placeholder="附件URL，多个用逗号分隔" />
           </Section>
 
@@ -1412,7 +1460,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           </Section>
 
           <Section title="行为说明">
-            <div className="rounded-md border border-border bg-muted p-3 text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-md border border-border bg-muted p-3 text-[11px] leading-relaxed text-muted-foreground">
               <div className="mb-1 text-muted-foreground">运行时行为：</div>
               <div>· 线上 Celery 执行时走到此节点会生成工单并阻塞等待</div>
               <div>· 工作人员在「工作台」选择「同意」或「忽略」</div>
@@ -1566,7 +1614,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           </Section>
 
           <Section title="行为说明">
-            <div className="rounded-md border border-border bg-muted p-3 text-xs leading-relaxed text-muted-foreground">
+            <div className="rounded-md border border-border bg-muted p-3 text-[11px] leading-relaxed text-muted-foreground">
               <div className="mb-1 text-muted-foreground">运行时行为：</div>
               <div>· 结束节点无出口，工作流走到此节点即终止</div>
               <div>· 用于显式标识流程终点，便于可视化与执行追溯</div>
@@ -1576,10 +1624,18 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
       )
     }
 
-    default:
+    default: {
+      // Schema 化：无手写表单的节点由 Schema 自动生成表单（第 1 项）
+      const schema = getNodeSchema(node.type)
+      if (!schema) return null
       return (
-        <p className="text-sm text-muted-foreground">未识别的节点类型：{node.type}</p>
+        <>
+          <Section title="参数配置">
+            {renderSchemaFields(schema, node, setField)}
+          </Section>
+        </>
       )
+    }
   }
 }
 
@@ -1650,19 +1706,19 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
           ]}
         />
         {toolName && toolId == null && (
-          <p className="text-xs text-warning">
+          <p className="text-[11px] text-warning">
             未在工具列表中找到该工具的 id，无法推断参数 schema。
           </p>
         )}
       </Section>
 
       {loading && (
-        <div className="rounded-md border border-border bg-card p-3 text-center text-xs text-muted-foreground">
+        <div className="rounded-md border border-border bg-card p-3 text-center text-[11px] text-muted-foreground">
           正在拉取工具参数…
         </div>
       )}
       {err && (
-        <div className="rounded-md border border-danger-700/40 bg-danger-900/20 p-3 text-xs text-destructive">
+        <div className="rounded-md border border-danger-700/40 bg-danger-900/20 p-3 text-[11px] text-destructive">
           {err}
         </div>
       )}
@@ -1764,7 +1820,7 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
             )
           })}
           {inputs.some((i) => i.description) && (
-            <div className="rounded-md border border-border bg-muted p-2 text-xs text-muted-foreground">
+            <div className="rounded-md border border-border bg-muted p-2 text-[11px] text-muted-foreground">
               {inputs
                 .filter((i) => i.description)
                 .map((i) => (
@@ -1780,7 +1836,7 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
       {/* 输出（只读） */}
       {!loading && !err && outputs.length > 0 && (
         <Section title="输出（只读）" hint="工具执行后下游节点可通过这些字段引用结果。">
-          <div className="rounded-md border border-border bg-muted p-2 font-mono text-xs text-muted-foreground">
+          <div className="rounded-md border border-border bg-muted p-2 font-mono text-[11px] text-muted-foreground">
             {outputs.map((o, idx) => (
               <div key={idx}>
                 <span className="text-primary">{o.name}</span>
@@ -1792,7 +1848,7 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
       )}
 
       {!loading && !err && toolId != null && inputs.length === 0 && outputs.length === 0 && (
-        <div className="rounded-md border border-border bg-card p-3 text-center text-xs text-muted-foreground">
+        <div className="rounded-md border border-border bg-card p-3 text-center text-[11px] text-muted-foreground">
           该工具未提供参数 schema。
         </div>
       )}
@@ -1887,11 +1943,11 @@ function DeviceActionForm({ node, update }) {
         hint="从「设备对接」页面已配置的设备中选择。仅展示已启用的设备。"
       >
         {loadingDevices ? (
-          <div className="rounded-md border border-border bg-card p-3 text-center text-xs text-muted-foreground">
+          <div className="rounded-md border border-border bg-card p-3 text-center text-[11px] text-muted-foreground">
             加载设备列表…
           </div>
         ) : devicesList.length === 0 ? (
-          <div className="rounded-md border border-warning-700/40 bg-warning-900/10 p-3 text-xs text-warning">
+          <div className="rounded-md border border-warning-700/40 bg-warning-900/10 p-3 text-[11px] text-warning">
             暂无可用设备，请先到「设备对接」页面添加设备并配置动作。
           </div>
         ) : (
@@ -1921,15 +1977,15 @@ function DeviceActionForm({ node, update }) {
           hint="选择设备已配置的动作。动作类型对应 SOAR 处置动作（封禁/解封/隔离/IOC 等）。"
         >
           {loadingActions ? (
-            <div className="rounded-md border border-border bg-card p-3 text-center text-xs text-muted-foreground">
+            <div className="rounded-md border border-border bg-card p-3 text-center text-[11px] text-muted-foreground">
               加载动作列表…
             </div>
           ) : actionsErr ? (
-            <div className="rounded-md border border-danger-700/40 bg-danger-900/20 p-3 text-xs text-destructive">
+            <div className="rounded-md border border-danger-700/40 bg-danger-900/20 p-3 text-[11px] text-destructive">
               {actionsErr}
             </div>
           ) : actionsList.length === 0 ? (
-            <div className="rounded-md border border-warning-700/40 bg-warning-900/10 p-3 text-xs text-warning">
+            <div className="rounded-md border border-warning-700/40 bg-warning-900/10 p-3 text-[11px] text-warning">
               该设备暂无动作配置，请到「设备对接」页面为该设备添加动作。
             </div>
           ) : (
@@ -1952,7 +2008,7 @@ function DeviceActionForm({ node, update }) {
             />
           )}
           {selectedAction && (
-            <div className="rounded-md border border-border bg-muted p-2 text-xs text-muted-foreground">
+            <div className="rounded-md border border-border bg-muted p-2 text-[11px] text-muted-foreground">
               <div>
                 <span className="text-muted-foreground">HTTP 方法：</span>
                 <span className="font-mono text-primary">
@@ -2086,7 +2142,7 @@ function DeviceActionForm({ node, update }) {
             )
           })}
           {paramSchema.some((i) => i.description) && (
-            <div className="rounded-md border border-border bg-muted p-2 text-xs text-muted-foreground">
+            <div className="rounded-md border border-border bg-muted p-2 text-[11px] text-muted-foreground">
               {paramSchema
                 .filter((i) => i.description)
                 .map((i) => (
@@ -2379,44 +2435,35 @@ function PropertyPanel() {
           </div>
         ) : (
           <div className="flex flex-col gap-3">
-            {/* 节点概要 */}
+            {/* 节点概要：节点名称直接显示（无框，点击可编辑），描述跟随下方（Dify 风格） */}
             <div className="rounded-md border border-border bg-muted p-3">
               <div className="flex items-center gap-2.5">
                 <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground">
                   {renderNodeIcon(getNodeDefinition(selectedNode.type)?.icon)}
                 </span>
                 <div className="min-w-0 flex-1">
-                  <div className="truncate text-sm font-semibold text-foreground">
-                    {selectedNode.data?.label ||
-                      getNodeDefinition(selectedNode.type)?.label}
-                  </div>
-                  <div className="truncate text-xs text-muted-foreground">
+                  <input
+                    className="w-full bg-transparent text-sm font-semibold text-foreground outline-none placeholder:text-muted-foreground"
+                    value={selectedNode.data?.label || ''}
+                    onChange={(e) => updateNodeData(selectedNode.id, { label: e.target.value })}
+                    placeholder={getNodeDefinition(selectedNode.type)?.label || ''}
+                  />
+                  <div className="mt-0.5 truncate text-[11px] text-muted-foreground">
                     ID: {selectedNode.id} · {selectedNode.type}
                   </div>
                 </div>
               </div>
+              <div className="mt-2">
+                <TextInput
+                  label="节点描述"
+                  value={selectedNode.data?.description || ''}
+                  onChange={(v) =>
+                    updateNodeData(selectedNode.id, { description: v })
+                  }
+                  placeholder="可选，备注此节点的用途"
+                />
+              </div>
             </div>
-
-            {/* 节点名称与描述（统一编辑区，位于表单顶部） */}
-            <Section
-              title="节点名称与描述"
-              hint="双击节点也可快速改名"
-            >
-              <TextInput
-                label="节点名称"
-                value={selectedNode.data?.label || ''}
-                onChange={(v) => updateNodeData(selectedNode.id, { label: v })}
-                placeholder={`默认：${getNodeDefinition(selectedNode.type)?.label || ''}`}
-              />
-              <TextInput
-                label="节点描述"
-                value={selectedNode.data?.description || ''}
-                onChange={(v) =>
-                  updateNodeData(selectedNode.id, { description: v })
-                }
-                placeholder="可选，备注此节点的用途"
-              />
-            </Section>
 
             {/* 类型对应表单（含各节点专属的输入/输出变量说明） */}
             {renderForm(selectedNode, updateNodeData, toolOptions, toolsList, llmOptions, agentOptions, workflowId)}
@@ -2456,7 +2503,7 @@ function PropertyPanel() {
                   />
                   <span>试运行结果</span>
                   <span
-                    className={`ml-auto rounded px-1.5 py-0.5 text-xs font-semibold ${
+                    className={`ml-auto rounded px-1.5 py-0.5 text-[10px] font-semibold ${
                       inlineResult.status === 'success'
                         ? 'bg-success/15 text-success'
                         : 'bg-destructive/15 text-destructive'
@@ -2464,7 +2511,7 @@ function PropertyPanel() {
                   >
                     {inlineResult.status === 'success' ? '成功' : '失败'}
                   </span>
-                  <span className="text-xs text-muted-foreground">
+                  <span className="text-[10px] text-muted-foreground">
                     {inlineResult.duration_ms}ms
                   </span>
                 </button>
@@ -2472,20 +2519,20 @@ function PropertyPanel() {
                   <div className="flex flex-col gap-2 border-t border-border p-3">
                     {/* 输入 */}
                     <div>
-                      <div className="mb-1 text-xs font-medium text-muted-foreground">输入</div>
-                      <pre className="max-h-32 w-full overflow-auto rounded-md bg-background p-2 font-mono text-xs text-foreground ring-1 ring-border">
+                      <div className="mb-1 text-[11px] font-medium text-muted-foreground">输入</div>
+                      <pre className="max-h-32 w-full overflow-auto rounded-md bg-background p-2 font-mono text-[11px] text-foreground ring-1 ring-border">
                         {JSON.stringify(inlineResult.input, null, 2)}
                       </pre>
                     </div>
                     {/* 输出 */}
                     <div>
-                      <div className="mb-1 text-xs font-medium text-muted-foreground">输出</div>
+                      <div className="mb-1 text-[11px] font-medium text-muted-foreground">输出</div>
                       {inlineResult.error ? (
-                        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-xs text-destructive">
+                        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-2 text-[11px] text-destructive">
                           {inlineResult.error}
                         </div>
                       ) : (
-                        <pre className="max-h-48 w-full overflow-auto rounded-md bg-background p-2 font-mono text-xs text-foreground ring-1 ring-border">
+                        <pre className="max-h-48 w-full overflow-auto rounded-md bg-background p-2 font-mono text-[11px] text-foreground ring-1 ring-border">
                           {inlineResult.output == null
                             ? '(空)'
                             : typeof inlineResult.output === 'string'
@@ -2497,12 +2544,12 @@ function PropertyPanel() {
                     {/* 日志 */}
                     {inlineResult.logs && inlineResult.logs.length > 0 && (
                       <div>
-                        <div className="mb-1 text-xs font-medium text-muted-foreground">
+                        <div className="mb-1 text-[11px] font-medium text-muted-foreground">
                           日志（{inlineResult.logs.length} 条）
                         </div>
                         <div className="max-h-32 w-full overflow-auto rounded-md bg-background p-2 ring-1 ring-border">
                           {inlineResult.logs.map((log, idx) => (
-                            <div key={idx} className="font-mono text-xs">
+                            <div key={idx} className="font-mono text-[11px]">
                               <span className={`mr-2 ${logLevelColor(log.level)}`}>
                                 [{(log.level || 'info').toUpperCase()}]
                               </span>

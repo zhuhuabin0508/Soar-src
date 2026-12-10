@@ -1,7 +1,11 @@
+// 节点库面板：顶部 Tab + 按分类罗列（Dify 式）
+// 顶部 Tab 只有 4 个：节点 / 工具 / 开始 / 收藏
+// 「节点」Tab 下按分类分组罗列（分类小标题 + 两列网格），点 Tab 切换
+// 搜索框与 Tab 行 sticky 固定在顶部，滚动时不动
+
 import { useEffect, useMemo, useState } from 'react'
 import {
   Star,
-  ChevronRight,
   Search,
   PlusCircle,
   Wrench,
@@ -43,9 +47,7 @@ import { useWorkflowStore } from '../store/workflowStore'
 import { inputCls } from '../components/property/FormControls'
 
 // 图标名 → lucide 组件映射
-// nodeCatalog.icon 与 NODE_CATEGORIES.icon 均存组件名字符串，统一在此映射
 const ICON_MAP = {
-  // 分类图标
   Zap,
   GitBranch,
   Bot,
@@ -55,7 +57,6 @@ const ICON_MAP = {
   UserCheck,
   StickyNote,
   Wrench,
-  // 节点图标
   Webhook,
   Clock,
   Radio,
@@ -85,36 +86,12 @@ function renderIcon(iconName, className = 'h-5 w-5') {
   return <Icon className={className} />
 }
 
-// 工具节点卡片的固定展示色（与 nodeCatalog 中 tool 节点一致）
+// 工具节点卡片的固定展示色
 const TOOL_COLOR = '#14b8a6'
-
-// 收藏星标的金色（amber-400）
+// 收藏星标的金色
 const FAV_COLOR = '#fbbf24'
 
-// 分组折叠状态本地存储 key
-const EXPANDED_KEY = 'soar_nodelib_expanded_v1'
-
-// 读取折叠状态：优先 localStorage，否则取 NODE_CATEGORIES 的 expanded 默认值
-function loadExpanded() {
-  try {
-    const raw = localStorage.getItem(EXPANDED_KEY)
-    if (raw) {
-      const parsed = JSON.parse(raw)
-      if (parsed && typeof parsed === 'object') return parsed
-    }
-  } catch {
-    /* ignore */
-  }
-  const init = {}
-  NODE_CATEGORIES.forEach((c) => {
-    init[c.key] = c.expanded
-  })
-  // 自定义工具分组默认展开
-  init['custom_tools'] = true
-  return init
-}
-
-// 节点卡片：图标徽章 + 名称 + 描述 + 右上角收藏星标
+// 节点卡片：图标徽章 + 名称 + 右上角收藏星标
 function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart }) {
   const backendReady = isNodeBackendReady(node.type)
   return (
@@ -126,19 +103,19 @@ function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart }) {
           ? node.description || node.label
           : `${node.label}（后端执行器尚未实现，暂不可拖入画布）`
       }
-      className={`group relative flex w-full items-center gap-2 rounded-md border border-transparent px-2 py-1.5 transition ${
+      className={`group relative flex w-full items-center gap-1.5 rounded-md border border-transparent px-1.5 py-1.5 transition ${
         backendReady
           ? 'cursor-grab bg-secondary hover:border-border hover:bg-secondary active:cursor-grabbing'
           : 'cursor-not-allowed bg-secondary opacity-50'
       }`}
     >
       <div
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded"
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded"
         style={{ background: `${node.color}22`, color: node.color }}
       >
-        {renderIcon(node.icon, 'h-3.5 w-3.5')}
+        {renderIcon(node.icon, 'h-3 w-3')}
       </div>
-      <div className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+      <div className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground">
         {node.label}
       </div>
       <button
@@ -154,7 +131,7 @@ function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart }) {
         }`}
       >
         <Star
-          className="h-3 w-3"
+          className="h-2.5 w-2.5"
           fill={isFavorite ? FAV_COLOR : 'none'}
           color={isFavorite ? FAV_COLOR : 'currentColor'}
         />
@@ -163,22 +140,22 @@ function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart }) {
   )
 }
 
-// 工具节点卡片：固定 Wrench 图标 + 工具名 + 描述
+// 工具节点卡片
 function ToolCard({ tool, onDragStart }) {
   return (
     <div
       draggable
       onDragStart={onDragStart}
       title={tool.description || tool.name}
-      className="flex w-full cursor-grab items-center gap-2 rounded-md border border-transparent bg-secondary px-2 py-1.5 transition hover:border-border hover:bg-secondary active:cursor-grabbing"
+      className="flex w-full cursor-grab items-center gap-1.5 rounded-md border border-transparent bg-secondary px-1.5 py-1.5 transition hover:border-border hover:bg-secondary active:cursor-grabbing"
     >
       <div
-        className="flex h-6 w-6 shrink-0 items-center justify-center rounded"
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded"
         style={{ background: `${TOOL_COLOR}22`, color: TOOL_COLOR }}
       >
-        <Wrench className="h-3.5 w-3.5" />
+        <Wrench className="h-3 w-3" />
       </div>
-      <div className="min-w-0 flex-1 truncate text-xs font-medium text-foreground">
+      <div className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground">
         {tool.name || `工具 ${tool.id}`}
         {tool.enabled === false && (
           <span className="ml-1 text-[10px] text-muted-foreground">（已禁用）</span>
@@ -188,52 +165,75 @@ function ToolCard({ tool, onDragStart }) {
   )
 }
 
-// 分组标题行：图标 + 分组名 + 节点数量 + 展开箭头（展开时旋转 90°）
-function CategoryHeader({ icon, label, count, isOpen, onToggle }) {
+// 顶部 Tab 按钮：文字 + 数量
+function TabButton({ active, label, count, onClick }) {
   return (
     <button
       type="button"
-      onClick={onToggle}
-      className="flex w-full items-center gap-2 rounded-md px-1.5 py-1.5 text-left transition hover:bg-accent"
+      onClick={onClick}
+      className={`flex shrink-0 items-center gap-1 rounded-md px-2 py-1 text-[11px] font-medium transition ${
+        active
+          ? 'bg-primary text-primary-foreground'
+          : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+      }`}
     >
-      {renderIcon(icon, 'h-4 w-4 shrink-0 text-muted-foreground')}
-      <span className="flex-1 text-xs font-medium text-muted-foreground">
-        {label}
-      </span>
-      <span className="text-[11px] tabular-nums text-muted-foreground">
-        {count}
-      </span>
-      <ChevronRight
-        className={`h-4 w-4 shrink-0 text-muted-foreground transition-transform duration-200 ${
-          isOpen ? 'rotate-90' : ''
-        }`}
-      />
+      <span>{label}</span>
+      {count !== undefined && (
+        <span
+          className={`text-[10px] tabular-nums ${
+            active ? 'text-primary-foreground/70' : 'text-muted-foreground'
+          }`}
+        >
+          {count}
+        </span>
+      )}
     </button>
   )
 }
 
-// 左侧节点库面板：搜索 + 收藏 + 分类折叠 + 自定义工具 + 注册入口
+// 分类小标题（Dify 风格：小字灰色 + 数量）
+function CategoryLabel({ label, count }) {
+  return (
+    <div className="mb-1 flex items-center justify-between px-0.5">
+      <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
+        {label}
+      </span>
+      <span className="text-[10px] tabular-nums text-muted-foreground">{count}</span>
+    </div>
+  )
+}
+
+// 空态占位
+function EmptyTip({ text }) {
+  return (
+    <div className="rounded-md border border-border bg-muted p-3 text-center text-[11px] text-muted-foreground">
+      {text}
+    </div>
+  )
+}
+
+// 节点库面板：搜索 + 顶部 Tab + 分类分组网格 + 收藏 + 工具 + 注册入口
 function NodeLibrary() {
   const favoriteNodes = useWorkflowStore((s) => s.favoriteNodes)
   const toggleFavoriteNode = useWorkflowStore((s) => s.toggleFavoriteNode)
 
-  // 搜索关键词（同时过滤静态节点与工具节点）
+  // 搜索关键词
   const [keyword, setKeyword] = useState('')
-  // 分组折叠状态
-  const [expanded, setExpanded] = useState(loadExpanded)
+  // 当前 Tab：nodes（全部节点，按分类分组）/ tools（工具）/ start（触发器）/ favorites（收藏）
+  const [activeTab, setActiveTab] = useState('nodes')
 
   // 动态拉取后端工具列表
   const [toolList, setToolList] = useState([])
   const [loadingTools, setLoadingTools] = useState(true)
   const [toolErr, setToolErr] = useState('')
 
-  // 静态节点拖拽：dataTransfer 仅设节点 type
+  // 静态节点拖拽
   const onDragStart = (e, type) => {
     e.dataTransfer.setData('application/reactflow', type)
     e.dataTransfer.effectAllowed = 'move'
   }
 
-  // 工具节点拖拽：额外携带工具名，供 FlowCanvas 注入到节点 data
+  // 工具节点拖拽
   const onToolDragStart = (e, toolName) => {
     e.dataTransfer.setData('application/reactflow', 'tool')
     e.dataTransfer.setData('application/reactflow-tool-name', toolName)
@@ -261,20 +261,7 @@ function NodeLibrary() {
     }
   }, [])
 
-  // 切换分组折叠，并持久化到 localStorage
-  const toggleExpanded = (key) => {
-    setExpanded((prev) => {
-      const next = { ...prev, [key]: !prev[key] }
-      try {
-        localStorage.setItem(EXPANDED_KEY, JSON.stringify(next))
-      } catch {
-        /* ignore */
-      }
-      return next
-    })
-  }
-
-  // 按关键词过滤静态节点（匹配 label / type / description）
+  // 按关键词过滤静态节点
   const filteredNodes = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
     if (!kw) return nodeCatalog
@@ -286,7 +273,7 @@ function NodeLibrary() {
     )
   }, [keyword])
 
-  // 按关键词过滤工具节点（匹配 name / description）
+  // 按关键词过滤工具节点
   const filteredTools = useMemo(() => {
     const kw = keyword.trim().toLowerCase()
     if (!kw) return toolList
@@ -311,7 +298,7 @@ function NodeLibrary() {
     return groups
   }, [filteredNodes])
 
-  // 收藏节点定义列表（按 favoriteNodes 顺序查找 nodeCatalog）
+  // 收藏节点定义列表
   const favoriteNodeDefs = useMemo(
     () =>
       favoriteNodes
@@ -321,48 +308,75 @@ function NodeLibrary() {
   )
 
   const hasKeyword = keyword.trim().length > 0
+  const triggerNodes = groupedNodes['trigger'] || []
+
+  // 渲染一组节点卡片（单列，名称完整显示）
+  const renderNodeGrid = (list) => (
+    <div className="grid grid-cols-1 gap-1.5">
+      {list.map((n) => (
+        <NodeCard
+          key={n.type}
+          node={n}
+          isFavorite={favoriteNodes.includes(n.type)}
+          onToggleFavorite={() => toggleFavoriteNode(n.type)}
+          onDragStart={(e) => onDragStart(e, n.type)}
+        />
+      ))}
+    </div>
+  )
 
   return (
     <div className="flex flex-col gap-2 p-2">
-      <div className="relative">
-        <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
-        <input
-          className={`${inputCls} pl-8`}
-          placeholder="搜索节点 / 工具…"
-          value={keyword}
-          onChange={(e) => setKeyword(e.target.value)}
-        />
+      {/* 固定头部：搜索框 + Tab 行（sticky，滚动时不动） */}
+      <div className="sticky top-0 z-10 -mx-2 bg-background px-2 pb-1.5 pt-2">
+        <div className="relative">
+          <Search className="pointer-events-none absolute left-2.5 top-1/2 h-4 w-4 -translate-y-1/2 text-muted-foreground" />
+          <input
+            className={`${inputCls} pl-8`}
+            placeholder="搜索节点 / 工具…"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+          />
+        </div>
+
+        {/* Tab 行：仅非搜索状态显示 */}
+        {!hasKeyword && (
+          <div className="mt-1.5 flex flex-wrap items-center gap-1 border-b border-border pb-1.5">
+            <TabButton
+              active={activeTab === 'nodes'}
+              label="节点"
+              count={nodeCatalog.length - triggerNodes.length}
+              onClick={() => setActiveTab('nodes')}
+            />
+            <TabButton
+              active={activeTab === 'tools'}
+              label="工具"
+              count={toolList.length}
+              onClick={() => setActiveTab('tools')}
+            />
+            <TabButton
+              active={activeTab === 'start'}
+              label="开始"
+              count={triggerNodes.length}
+              onClick={() => setActiveTab('start')}
+            />
+            {favoriteNodeDefs.length > 0 && (
+              <TabButton
+                active={activeTab === 'favorites'}
+                label="收藏"
+                count={favoriteNodeDefs.length}
+                onClick={() => setActiveTab('favorites')}
+              />
+            )}
+          </div>
+        )}
       </div>
 
-      {/* 收藏区：仅有收藏且未在搜索时显示 */}
-      {!hasKeyword && favoriteNodeDefs.length > 0 && (
-        <section className="flex flex-col gap-1.5">
-          <div className="flex items-center gap-1.5 px-1">
-            <Star className="h-3.5 w-3.5" fill={FAV_COLOR} color={FAV_COLOR} />
-            <span className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
-              收藏
-            </span>
-            <span className="text-[11px] tabular-nums text-muted-foreground">
-              {favoriteNodeDefs.length}
-            </span>
-          </div>
-          {favoriteNodeDefs.map((n) => (
-            <NodeCard
-              key={`fav-${n.type}`}
-              node={n}
-              isFavorite
-              onToggleFavorite={() => toggleFavoriteNode(n.type)}
-              onDragStart={(e) => onDragStart(e, n.type)}
-            />
-          ))}
-        </section>
-      )}
-
       {hasKeyword ? (
-        /* 搜索结果：忽略分组折叠，平铺显示匹配的节点与工具 */
-        <div className="flex flex-col gap-2">
+        /* 搜索结果：平铺节点 + 工具 */
+        <div className="flex flex-col gap-1.5">
           {filteredNodes.length === 0 && filteredTools.length === 0 ? (
-            <p className="px-1 text-[11px] text-muted-foreground">无匹配的节点</p>
+            <EmptyTip text="无匹配的节点" />
           ) : (
             <>
               {filteredNodes.map((n) => (
@@ -384,90 +398,69 @@ function NodeLibrary() {
             </>
           )}
         </div>
-      ) : (
-        /* 分类折叠展示 */
-        <>
-          {NODE_CATEGORIES.map((cat) => {
-            const nodes = groupedNodes[cat.key] || []
-            // 空分组不渲染，减少视觉噪音
-            if (nodes.length === 0) return null
-            const isOpen = !!expanded[cat.key]
+      ) : activeTab === 'nodes' ? (
+        /* 节点 Tab：按分类分组罗列（Dify 式） */
+        <div className="flex flex-col gap-2.5">
+          {NODE_CATEGORIES.filter((cat) => cat.key !== 'trigger').map((cat) => {
+            const list = groupedNodes[cat.key] || []
+            if (list.length === 0) return null
             return (
-              <section key={cat.key} className="flex flex-col gap-1.5">
-                <CategoryHeader
-                  icon={cat.icon}
-                  label={cat.label}
-                  count={nodes.length}
-                  isOpen={isOpen}
-                  onToggle={() => toggleExpanded(cat.key)}
-                />
-                {isOpen &&
-                  nodes.map((n) => (
-                    <NodeCard
-                      key={n.type}
-                      node={n}
-                      isFavorite={favoriteNodes.includes(n.type)}
-                      onToggleFavorite={() => toggleFavoriteNode(n.type)}
-                      onDragStart={(e) => onDragStart(e, n.type)}
-                    />
-                  ))}
-              </section>
+              <div key={cat.key}>
+                <CategoryLabel label={cat.label} count={list.length} />
+                {renderNodeGrid(list)}
+              </div>
             )
           })}
-
-          {/* 自定义工具分组（动态拉取已注册工具） */}
-          <section className="mt-1 flex flex-col gap-1.5 border-t border-border pt-2">
-            <CategoryHeader
-              icon="Wrench"
-              label="自定义工具"
-              count={toolList.length}
-              isOpen={!!expanded['custom_tools']}
-              onToggle={() => toggleExpanded('custom_tools')}
-            />
-            {expanded['custom_tools'] && (
-              <div className="flex flex-col gap-2">
-                {loadingTools ? (
-                  <div className="rounded-md border border-border bg-muted p-3 text-center text-[11px] text-muted-foreground">
-                    加载中…
-                  </div>
-                ) : toolErr ? (
-                  <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-center text-[11px] text-destructive">
-                    {toolErr}
-                  </div>
-                ) : toolList.length === 0 ? (
-                  <div className="rounded-md border border-border bg-muted p-3 text-center text-[11px] text-muted-foreground">
-                    暂无已注册工具
-                  </div>
-                ) : (
-                  toolList.map((t) => (
-                    <ToolCard
-                      key={t.id ?? t.name}
-                      tool={t}
-                      onDragStart={(e) => onToolDragStart(e, t.name)}
-                    />
-                  ))
-                )}
-              </div>
-            )}
-          </section>
-        </>
+        </div>
+      ) : activeTab === 'start' ? (
+        /* 开始 Tab：触发器节点 */
+        triggerNodes.length === 0 ? (
+          <EmptyTip text="暂无开始节点" />
+        ) : (
+          renderNodeGrid(triggerNodes)
+        )
+      ) : activeTab === 'tools' ? (
+        /* 工具 Tab */
+        loadingTools ? (
+          <EmptyTip text="加载中…" />
+        ) : toolErr ? (
+          <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-center text-[11px] text-destructive">
+            {toolErr}
+          </div>
+        ) : toolList.length === 0 ? (
+          <EmptyTip text="暂无已注册工具" />
+        ) : (
+          <div className="grid grid-cols-1 gap-1.5">
+            {toolList.map((t) => (
+              <ToolCard
+                key={t.id ?? t.name}
+                tool={t}
+                onDragStart={(e) => onToolDragStart(e, t.name)}
+              />
+            ))}
+          </div>
+        )
+      ) : (
+        /* 收藏 Tab */
+        favoriteNodeDefs.length === 0 ? (
+          <EmptyTip text="暂无收藏" />
+        ) : (
+          renderNodeGrid(favoriteNodeDefs)
+        )
       )}
 
       {/* 注册自定义节点入口 */}
-      <div className="mt-1 border-t border-border pt-3">
+      <div className="border-t border-border pt-2.5">
         <button
           type="button"
           onClick={() => {
             window.location.href = '/tools'
           }}
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-secondary px-3 py-2.5 text-sm font-medium text-foreground transition hover:border-primary hover:bg-accent hover:text-primary"
+          className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-secondary px-3 py-2 text-[11px] font-medium text-foreground transition hover:border-primary hover:bg-accent hover:text-primary"
         >
-          <PlusCircle className="h-4 w-4" />
+          <PlusCircle className="h-3.5 w-3.5" />
           注册自定义节点
         </button>
-        <p className="mt-1.5 text-center text-[11px] leading-relaxed text-muted-foreground">
-          扩展节点能力，前往工具管理
-        </p>
       </div>
     </div>
   )

@@ -81,7 +81,7 @@ function getSummary(type, data) {
     case 'human_review':
       return `${data?.title || '人工审批工单'}`
     case 'ticket_create':
-      return `${data?.priority || 'normal'} · ${data?.title || '未命名工单'}`
+      return `${data?.priority || 'medium'} · ${data?.title || '未命名工单'}`
     case 'code_execute':
       return `${data?.language || 'python'} · ${data?.code ? data.code.split('\n')[0].slice(0, 40) : '未配置代码'}`
     case 'annotation':

@@ -256,8 +256,12 @@ async def run_workflow(
         ctx[node_id] = output
 
         if node_status == "failed":
-            status = "failed"
-            break
+            on_failure = node_data.get("on_failure", "stop")
+            if on_failure == "continue":
+                log(node_id, "warning", f"节点执行失败，但 on_failure=continue，继续执行下游")
+            else:
+                status = "failed"
+                break
 
         if node_type == "human_review" and isinstance(output, dict):
             if output.get("status") == "waiting_for_approval":

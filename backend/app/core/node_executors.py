@@ -1552,7 +1552,7 @@ async def execute_ticket_create(
     return {
         "ticket_id": ticket_id,
         "title": title,
-        "priority": node_data.get("priority") or "normal",
+        "priority": node_data.get("priority") or "medium",
         "assignee": node_data.get("assignee") or "",
         "description": node_data.get("description_content") or "",
         "status": "open",
@@ -1602,6 +1602,31 @@ NODE_EXECUTORS: dict[str, Callable] = {
 }
 
 
+# ============ 节点字段硬校验（宽松：只记警告，不阻断执行） ============
+# 与前端 constants/nodeSchemas.js 的 REQUIRED_FIELDS 保持一致。
+# 缺失这些字段会明显导致执行失败；校验只记 warning，绝不阻断执行（校验异常也不影响）。
+HARD_REQUIRED_FIELDS: dict[str, list[str]] = {
+    "http_request": ["url"],
+    "send_notification": ["recipients"],
+    "tool": ["tool_name"],
+    "device_action": ["device_id", "action_id"],
+    "webhook_trigger": ["method"],
+    "block_ip": ["target_ip"],
+    "llm": ["user_prompt"],
+    "ai_agent": ["user_prompt"],
+}
+
+
+def validate_node_fields(node_type: str, node_data: dict) -> list[str]:
+    """硬校验：返回缺失的必填字段列表（宽松，仅用于日志提示，不阻断执行）。"""
+    missing = []
+    for f in HARD_REQUIRED_FIELDS.get(node_type, []):
+        v = node_data.get(f)
+        if v is None or (isinstance(v, str) and not v.strip()):
+            missing.append(f)
+    return missing
+
+
 async def execute_node(
     node_type: str,
     node_data: dict,
@@ -1610,6 +1635,17 @@ async def execute_node(
     log: Callable[[str, str, str], None],
 ) -> dict:
     """根据节点类型分发到对应执行器；未知类型透传返回。"""
+    # 宽松硬校验：缺失必填字段只记警告，绝不阻断执行（校验异常也不影响）
+    try:
+        missing = validate_node_fields(node_type, node_data)
+        if missing:
+            log(
+                _node_id(node_data),
+                _WARN,
+                f"节点 {node_type} 缺少必填字段: {', '.join(missing)}（已按默认值继续执行）",
+            )
+    except Exception:  # noqa: BLE001
+        pass
     executor = NODE_EXECUTORS.get(node_type)
     if executor is None:
         nid = _node_id(node_data)

@@ -8,10 +8,92 @@
 - 多入口、入口类型非 webhook_trigger、悬空节点、条件分支出口缺失为警告。
 """
 import logging
+import re
 
 from app.core.dag import topological_sort
 
 logger = logging.getLogger(__name__)
+
+
+
+# ============ 变量静态校验（第2项优化）============
+# 保存/发布时校验节点字段里的变量引用（${...}），只提示警告，不阻断保存。
+_VAR_PATTERN = re.compile(r"\$\{([^}]+)\}")
+
+
+def _iter_strings(obj, prefix=""):
+    """递归遍历对象，产出 (路径, 字符串值) 用于扫描变量引用。"""
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            yield from _iter_strings(v, f"{prefix}.{k}" if prefix else str(k))
+    elif isinstance(obj, list):
+        for i, v in enumerate(obj):
+            yield from _iter_strings(v, f"{prefix}[{i}]")
+    elif isinstance(obj, str):
+        yield prefix, obj
+
+
+def _validate_variables(graph_config: dict, warnings: list[str]) -> None:
+    """变量引用静态校验：节点存在性 / 变量存在性 / payload 字段 / 内置变量。
+
+    只做数据源齐全的 4 类校验；字段存在性、类型匹配因信息不足跳过（避免误报）。
+    发现引用问题只加 warning，不阻断保存。
+    """
+    nodes = (graph_config or {}).get("nodes", []) or []
+    node_ids = {n.get("id") for n in nodes if n.get("id")}
+
+    # 变量定义：graph_config.variables = [{ name, description, default_value }]
+    var_names = set()
+    for v in (graph_config or {}).get("variables", []) or []:
+        if isinstance(v, dict) and v.get("name"):
+            var_names.add(v["name"])
+
+    # payload 字段：从 webhook 入口节点的 body_params 推断（其他入口未知，跳过）
+    payload_fields = set()
+    for n in nodes:
+        if n.get("type") == "webhook_trigger":
+            data = n.get("data") or {}
+            for bp in data.get("body_params") or []:
+                if isinstance(bp, dict) and bp.get("name"):
+                    payload_fields.add(bp["name"])
+
+    # 内置变量
+    builtin = {"execution_id", "workflow_id", "timestamp"}
+
+    for node in nodes:
+        nid = node.get("id")
+        ntype = node.get("type", "unknown")
+        data = node.get("data") or {}
+        for field_path, value in _iter_strings(data):
+            for m in _VAR_PATTERN.finditer(value):
+                path = m.group(1).strip()
+                if not path:
+                    continue
+                parts = path.split(".")
+                root = parts[0]
+                if root == "payload":
+                    # 仅当能确定 payload 结构（webhook 定义了 body_params）时才校验
+                    if len(parts) > 1 and payload_fields and parts[1] not in payload_fields:
+                        warnings.append(
+                            f"节点 {nid}({ntype}) 的 {field_path} 引用了不存在的 payload 字段: {path}"
+                        )
+                elif root == "variables":
+                    if len(parts) > 1 and parts[1] not in var_names:
+                        warnings.append(
+                            f"节点 {nid}({ntype}) 的 {field_path} 引用了未定义的变量: {path}"
+                        )
+                elif root == "env":
+                    # 环境变量由运行环境注入，跳过
+                    pass
+                elif root in builtin:
+                    # 内置变量合法
+                    pass
+                else:
+                    # 视为节点引用 ${node_id.field}
+                    if root not in node_ids:
+                        warnings.append(
+                            f"节点 {nid}({ntype}) 的 {field_path} 引用了不存在的节点: {path}"
+                        )
 
 
 def validate_workflow(graph_config: dict) -> dict:
@@ -91,7 +173,10 @@ def validate_workflow(graph_config: dict) -> dict:
                 ntype = node.get("type", "unknown")
                 warnings.append(f"节点 {nid}({ntype}) 未连接到任何其它节点")
 
-    # 6. condition_branch 出口完整性检查
+    # 6. 变量静态校验（第2项优化，只警告不阻断）
+    _validate_variables(graph_config, warnings)
+
+    # 7. condition_branch 出口完整性检查
     for node in nodes:
         nid = node.get("id")
         if nid is None:
