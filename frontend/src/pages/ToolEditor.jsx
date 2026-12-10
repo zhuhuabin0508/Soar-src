@@ -830,6 +830,8 @@ function ToolEditor() {
   const [saving, setSaving] = useState(false)
   const [error, setError] = useState('')
   const [dirty, setDirty] = useState(false)
+  const [noteOpen, setNoteOpen] = useState(false)
+  const [noteText, setNoteText] = useState('')
   // 资源级 owner 控制：已加载详情的 can_edit / created_by（新建时默认可编辑）
   const [toolMeta, setToolMeta] = useState({ can_edit: true, created_by: null })
 
@@ -1009,6 +1011,16 @@ function ToolEditor() {
       if (!silent) toast.warning('请填写工具名称')
       return null
     }
+    // 编辑已有工具时，弹「版本说明」填写框（可选，留空则不带备注）
+    if (!silent && isEdit) {
+      setNoteText(form.note || '')
+      setNoteOpen(true)
+      return null
+    }
+    return doSave(silent, form.note || '')
+  }
+
+  const doSave = async (silent, note) => {
     setSaving(true)
     try {
       const body = {
@@ -1022,6 +1034,7 @@ function ToolEditor() {
         http_config: form.tool_type === 'http' ? form.http_config : null,
         category: form.category === '_custom' ? null : form.category,
         tags: form.tags,
+        note: note || null,
         // 治理配置：限流 + 沙箱出站白名单
         rate_limit_per_minute: Number(form.rate_limit_per_minute) || 0,
         rate_limit_burst: Number(form.rate_limit_burst) || 0,
@@ -1921,6 +1934,29 @@ function ToolEditor() {
           </div>
         </div>
       )}
+
+      {/* 版本说明（编辑保存时可选填） */}
+      <Modal
+        open={noteOpen}
+        title="版本说明（可选）"
+        onClose={() => setNoteOpen(false)}
+        maxWidth="max-w-md"
+        footer={
+          <div className="flex items-center gap-2">
+            <button type="button" onClick={() => setNoteOpen(false)} className="btn-secondary btn-sm">取消</button>
+            <button type="button" className="btn-primary btn-sm" onClick={async () => {
+              setNoteOpen(false)
+              const res = await doSave(false, noteText)
+              if (res) { setNoteText(''); setForm((f) => ({ ...f, note: noteText })) }
+            }}>保存</button>
+          </div>
+        }
+      >
+        <p className="mb-2 text-sm text-muted-foreground">填写这版改了什么，会记录在版本历史里（留空则不记备注）。</p>
+        <textarea className="w-full rounded border border-border bg-background px-2 py-1 text-xs" rows={3}
+          value={noteText} onChange={(e) => setNoteText(e.target.value)}
+          placeholder="如：修复了 IP 参数校验，新增超时处理" />
+      </Modal>
     </div>
   )
 }

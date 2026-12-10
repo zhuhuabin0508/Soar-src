@@ -24,6 +24,7 @@ class ToolVersion(Base):
     version = Column(Integer, nullable=False)
     snapshot = Column(JSON, nullable=False)
     created_by = Column(String(100), nullable=True)
+    comment = Column(String(500), nullable=True, comment="版本说明(编辑保存时填写的备注)")
     created_at = Column(DateTime, server_default=func.now())
 
     def __repr__(self) -> str:

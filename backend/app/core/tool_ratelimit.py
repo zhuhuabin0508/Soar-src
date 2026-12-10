@@ -83,6 +83,7 @@ def record_circuit_failure(tool_name: str) -> None:
         if cnt >= CIRCUIT_BREAK_THRESHOLD:
             r.setex(key, _CIRCUIT_WINDOW_SEC, "1")
             logger.warning("工具 %s 连续失败 %d 次，触发熔断 %ss", tool_name, cnt, _CIRCUIT_WINDOW_SEC)
+            _write_circuit_log(tool_name, cnt, _CIRCUIT_WINDOW_SEC)
     except Exception as exc:  # noqa: BLE001
         logger.warning("熔断记录异常: %s", exc)
 
@@ -99,3 +100,20 @@ def record_circuit_success(tool_name: str) -> None:
         r.delete(f"{_KEY_CIRCUIT}{tool_name}:fail")
     except Exception as exc:  # noqa: BLE001
         logger.warning("熔断清零异常: %s", exc)
+
+
+def _write_circuit_log(tool_name: str, fail_count: int, break_seconds: int) -> None:
+    """熔断触发时落库一条记录（供顶部状态卡展示明细）。"""
+    try:
+        from app.database import SessionLocal
+        from app.models.tool_circuit_log import ToolCircuitLog
+
+        db = SessionLocal()
+        try:
+            db.add(ToolCircuitLog(tool_name=tool_name, fail_count=fail_count,
+                                  break_seconds=break_seconds))
+            db.commit()
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("熔断日志落库失败: %s", exc)

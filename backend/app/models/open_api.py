@@ -44,6 +44,9 @@ class OpenApiApp(Base):
     # 累计调用数 / 最近调用时间（调用日志中间件异步维护）
     total_calls = Column(Integer, default=0)
     last_call_at = Column(DateTime, nullable=True)
+    # 数据权限绑定：该应用对应的调用主体用户（用于组织数据范围过滤）
+    # 留空 = 系统账号（数据权限按系统账号算，不隔离）
+    user_id = Column(Integer, nullable=True, index=True, comment="绑定的调用主体用户 id")
     # 创建管理员 user.id
     created_by = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=beijing_now)

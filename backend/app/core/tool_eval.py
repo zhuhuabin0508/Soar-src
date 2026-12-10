@@ -36,6 +36,10 @@ def _check_rule(output: Any, rule: dict) -> tuple[bool, str]:
             field = rule.get("field", "")
             ok = isinstance(output, dict) and output.get(field) == value
             detail = f"字段 [{field}]=={value}"
+        elif rtype == "no_error":
+            low = str(output).lower()
+            ok = ("traceback" not in low) and ("exception" not in low) and ('"error"' not in low) and ("'error'" not in low)
+            detail = "无 error/traceback/exception 标记" if ok else f"输出含 error/traceback/exception 标记: {str(output)[:120]}"
         else:
             ok = False
             detail = f"未知规则 {rtype}"

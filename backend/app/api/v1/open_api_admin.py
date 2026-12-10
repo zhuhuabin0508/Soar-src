@@ -40,6 +40,7 @@ class AppCreateBody(BaseModel):
     rate_limit_per_minute: int = Field(60, ge=1, le=10000, description="每分钟调用配额")
     allowed_ips: list[str] = Field(default_factory=list, description="IP 白名单（空=不限）")
     expires_at: Optional[str] = Field(None, description="过期时间（可选，ISO/日期字符串）")
+    user_id: Optional[int] = Field(None, description="绑定的调用主体用户 id（数据权限隔离用，留空=系统账号）")
 
 
 class AppUpdateBody(BaseModel):
@@ -51,6 +52,7 @@ class AppUpdateBody(BaseModel):
     expires_at: Optional[str] = None
     resource_codes: Optional[list[str]] = None
     clear_expires: bool = Field(False, description="清除过期时间（expires_at 传空时配合使用）")
+    user_id: Optional[int] = Field(None, description="绑定/解绑定调用主体用户 id（传 null 解绑）")
 
 
 # ============ 工具 ============
@@ -125,6 +127,7 @@ def _app_dict(app: OpenApiApp, codes: list[str]) -> dict:
         "access_key": app.access_key,
         "status": app.status,
         "rate_limit_per_minute": app.rate_limit_per_minute,
+        "user_id": app.user_id,
         "allowed_ips": allowed_ips,
         "expires_at": to_beijing_iso(app.expires_at),
         "total_calls": app.total_calls,
@@ -206,6 +209,7 @@ def create_app(
         rate_limit_per_minute=body.rate_limit_per_minute,
         allowed_ips=json.dumps(_validate_ips(body.allowed_ips), ensure_ascii=False),
         expires_at=_parse_dt(body.expires_at),
+        user_id=body.user_id,
         created_by=user.id,
     )
     db.add(app)
@@ -260,6 +264,9 @@ def update_app(
     elif body.expires_at is not None:
         app.expires_at = _parse_dt(body.expires_at)
         changes["expires_at"] = to_beijing_iso(app.expires_at)
+    if body.user_id is not None:
+        changes["user_id"] = body.user_id
+        app.user_id = body.user_id
     if body.resource_codes is not None:
         _validate_resource_codes(body.resource_codes)
         current = set(_app_scopes(db, app_id))

@@ -14,6 +14,8 @@ from sqlalchemy.orm import Session
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
 from app.models.tool import Tool
+from app.models.open_api import OpenApiApp
+from app.core.timezone import beijing_now
 
 logger = logging.getLogger(__name__)
 
@@ -43,8 +45,13 @@ def list_mcp_tools(db: Session = Depends(get_db)) -> dict:
         .filter(Tool.mcp_exposed.is_(True))
         .all()
     )
+    # 开放平台密钥（外部接入真正用的凭证）：统计「活跃且未过期」的应用密钥数
+    _now = beijing_now()
+    _apps = db.query(OpenApiApp).filter(OpenApiApp.status == "active").all()
+    app_key_count = sum(1 for a in _apps if not a.expires_at or a.expires_at > _now)
     return {
         "auth_enabled": bool(os.getenv("MCP_API_KEY", "")),
+        "app_key_count": app_key_count,
         "endpoint": "/mcp",
         "total": len(tools),
         "tools": [
@@ -119,6 +126,37 @@ def get_mcp_stats(days: int = 90, db: Session = Depends(get_db)) -> dict:
     avg_ms = round(sum(durations) / len(durations)) if durations else 0
     p95 = _p95(durations)
 
+    # MCP 外部调用统计：mcp_call_logs 表记录外部平台通过 MCP 协议调用工具的次数
+    from app.models.mcp_call_log import MCPCallLog
+
+    since_dt = datetime.now() - timedelta(days=days)
+    mcp_external_calls = db.query(MCPCallLog).filter(
+        MCPCallLog.created_at >= since_dt
+    ).count()
+    mcp_external_failed = db.query(MCPCallLog).filter(
+        MCPCallLog.created_at >= since_dt,
+        MCPCallLog.status == "error",
+    ).count()
+
+    # 灰度发布中工具数（治理：gray_config.enabled=true）
+    from app.models.tool import Tool
+
+    gray_count = (
+        db.query(Tool)
+        .filter(
+            Tool.gray_config.isnot(None),
+            Tool.gray_config["enabled"].astext == "true",
+        )
+        .count()
+    )
+
+    # 熔断次数（治理：工具连续失败触发自动熔断）
+    from app.models.tool_circuit_log import ToolCircuitLog
+
+    circuit_count = db.query(ToolCircuitLog).filter(
+        ToolCircuitLog.created_at >= since_dt
+    ).count()
+
     return {
         "days": days,
         "total_calls": total_calls,
@@ -128,7 +166,118 @@ def get_mcp_stats(days: int = 90, db: Session = Depends(get_db)) -> dict:
         "avg_duration_ms": avg_ms,
         "p95_duration_ms": p95,
         "dangerous_ops": dangerous,
+        "mcp_external_calls": mcp_external_calls,
+        "mcp_external_failed": mcp_external_failed,
+        "gray_count": gray_count,
+        "circuit_count": circuit_count,
     }
+
+
+@router.get(
+    "/stats/mcp-external",
+    dependencies=[Depends(require_permission("tool", "view"))],
+)
+def get_mcp_external(days: int = 90, db: Session = Depends(get_db)) -> dict:
+    """MCP 外部调用明细：外部平台通过 MCP 协议调用工具的记录（mcp_call_logs 表）。"""
+    from datetime import datetime, timedelta
+
+    from app.models.mcp_call_log import MCPCallLog
+
+    since_dt = datetime.now() - timedelta(days=days)
+    rows = (
+        db.query(MCPCallLog)
+        .filter(MCPCallLog.created_at >= since_dt)
+        .order_by(MCPCallLog.id.desc())
+        .limit(200)
+        .all()
+    )
+    return {
+        "days": days,
+        "total": len(rows),
+        "calls": [
+            {
+                "tool": r.tool_name,
+                "status": r.status,
+                "error": r.error,
+                "duration_ms": r.duration_ms,
+                "client_ip": r.client_ip,
+                "client_name": r.client_name,
+                "caller": r.caller,
+                "time": r.created_at.isoformat() + "Z" if r.created_at else None,
+            }
+            for r in rows
+        ],
+    }
+
+
+@router.get(
+    "/stats/gray",
+    dependencies=[Depends(require_permission("tool", "view"))],
+)
+def get_gray_tools(db: Session = Depends(get_db)) -> dict:
+    """灰度发布中的工具明细：工具名/放量比例/基线版本/当前版本。"""
+    from sqlalchemy import func
+
+    from app.models.tool import Tool
+    from app.models.tool_version import ToolVersion
+
+    tools = (
+        db.query(Tool)
+        .filter(
+            Tool.gray_config.isnot(None),
+            Tool.gray_config["enabled"].astext == "true",
+        )
+        .all()
+    )
+    items = []
+    for t in tools:
+        cfg = t.gray_config or {}
+        latest = (
+            db.query(func.max(ToolVersion.version))
+            .filter(ToolVersion.tool_id == t.id)
+            .scalar()
+        ) or 0
+        items.append(
+            {
+                "id": t.id,
+                "name": t.name,
+                "percent": cfg.get("percent", 0),
+                "baseline_version": cfg.get("baseline_version"),
+                "current_version": latest,
+            }
+        )
+    return {"total": len(items), "tools": items}
+
+
+@router.get(
+    "/stats/circuit",
+    dependencies=[Depends(require_permission("tool", "view"))],
+)
+def get_circuit_logs(days: int = 7, db: Session = Depends(get_db)) -> dict:
+    """熔断记录明细：哪个工具/连续失败几次/熔断时长/何时触发。"""
+    from datetime import datetime, timedelta
+
+    from app.models.tool_circuit_log import ToolCircuitLog
+
+    since = datetime.now() - timedelta(days=days)
+    logs = (
+        db.query(ToolCircuitLog)
+        .filter(ToolCircuitLog.created_at >= since)
+        .order_by(ToolCircuitLog.id.desc())
+        .limit(200)
+        .all()
+    )
+    items = [
+        {
+            "id": lg.id,
+            "tool_name": lg.tool_name,
+            "fail_count": lg.fail_count,
+            "break_seconds": lg.break_seconds,
+            "created_at": lg.created_at.isoformat() + "Z",
+        }
+        for lg in logs
+    ]
+    return {"total": len(items), "logs": items}
 
 
 @router.get(
@@ -169,7 +318,7 @@ def get_mcp_failures(days: int = 90, db: Session = Depends(get_db)) -> dict:
             failures.append({
                 "tool": tc.get("name", ""),
                 "exec_id": exec_id,
-                "time": tc.get("started_at") or (created_at.isoformat() if created_at else ""),
+                "time": tc.get("started_at") or (created_at.isoformat() + "Z" if created_at else ""),
                 "status": status,
                 "error": err or (str(_tc_result)[:500] if _tc_result else "未知错误"),
             })
@@ -217,7 +366,7 @@ def get_mcp_dangerous(days: int = 90, db: Session = Depends(get_db)) -> dict:
                 ops.append({
                     "tool": tc.get("name", ""),
                     "exec_id": exec_id,
-                    "time": tc.get("started_at") or (created_at.isoformat() if created_at else ""),
+                    "time": tc.get("started_at") or (created_at.isoformat() + "Z" if created_at else ""),
                     "args": tc.get("args") or {},
                     "status": tc.get("status", ""),
                 })

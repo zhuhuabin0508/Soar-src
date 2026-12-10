@@ -28,9 +28,6 @@ import { usePersistedFilters } from '../hooks/usePersistedFilters'
 import { hasPermission, canEditResource, canManageShare } from '../utils/permissions'
 import ShareDialog from '../components/ShareDialog'
 import BatchShareDialog from '../components/BatchShareDialog'
-import ToolRequests from './ToolRequests'
-import IntentScope from './IntentScope'
-
 // 工具分类 lucide 图标映射
 const CATEGORY_ICON_MAP = {
   FileText, Shield, ClipboardList, Clock, Brain, Monitor,
@@ -327,11 +324,23 @@ function ToolList() {
   const [dangerOpen, setDangerOpen] = useState(false)
   const [dangerOps, setDangerOps] = useState([])
   const [dangerLoading, setDangerLoading] = useState(false)
+  const [mcpExtOpen, setMcpExtOpen] = useState(false)
+  const [mcpExtCalls, setMcpExtCalls] = useState([])
+  const [mcpExtLoading, setMcpExtLoading] = useState(false)
+  const [grayOpen, setGrayOpen] = useState(false)
+  const [grayTools, setGrayTools] = useState([])
+  const [grayLoading, setGrayLoading] = useState(false)
+  const [circuitOpen, setCircuitOpen] = useState(false)
+  const [circuitLogs, setCircuitLogs] = useState([])
+  const [circuitLoading, setCircuitLoading] = useState(false)
+  const [keyOpen, setKeyOpen] = useState(false)
+  const [keyApps, setKeyApps] = useState([])
+  const [keyLoading, setKeyLoading] = useState(false)
   const { selectedKeys, setSelectedKeys, clear } = useSelection()
   const [deleting, setDeleting] = useState(false)
   const [toggling, setToggling] = useState(false)
   const [togglingId, setTogglingId] = useState(null)
-  const [pageTab, setPageTab] = useState('tools') // tools | requests | intent
+  const [pageTab, setPageTab] = useState('tools') // tools | versions | eval
   // 关联智能体筛选选项：从所有工具的 referenced_by 聚合去重
   const agentOptions = useMemo(() => {
     const names = new Set()
@@ -434,6 +443,66 @@ function ToolList() {
       setDangerOps([])
     } finally {
       setDangerLoading(false)
+    }
+  }, [])
+
+  // MCP 外部调用明细：点 MCP 外部调用卡查看
+  const loadMcpExternal = useCallback(async () => {
+    setMcpExtLoading(true)
+    setMcpExtOpen(true)
+    try {
+      const r = await apiRequest('/mcp/stats/mcp-external?days=90')
+      setMcpExtCalls(Array.isArray(r?.calls) ? r.calls : [])
+    } catch (e) {
+      toast.error('加载 MCP 外部调用明细失败: ' + (e.message || e))
+      setMcpExtCalls([])
+    } finally {
+      setMcpExtLoading(false)
+    }
+  }, [])
+
+  // 灰度发布中工具明细：点灰度发布卡查看
+  const loadGray = useCallback(async () => {
+    setGrayLoading(true)
+    setGrayOpen(true)
+    try {
+      const r = await apiRequest('/mcp/stats/gray')
+      setGrayTools(Array.isArray(r?.tools) ? r.tools : [])
+    } catch (e) {
+      toast.error('加载灰度工具明细失败: ' + (e.message || e))
+      setGrayTools([])
+    } finally {
+      setGrayLoading(false)
+    }
+  }, [])
+
+  // 熔断记录明细：点熔断卡查看
+  const loadCircuit = useCallback(async () => {
+    setCircuitLoading(true)
+    setCircuitOpen(true)
+    try {
+      const r = await apiRequest('/mcp/stats/circuit?days=7')
+      setCircuitLogs(Array.isArray(r?.logs) ? r.logs : [])
+    } catch (e) {
+      toast.error('加载熔断记录失败: ' + (e.message || e))
+      setCircuitLogs([])
+    } finally {
+      setCircuitLoading(false)
+    }
+  }, [])
+
+  // 开放平台密钥明细：点「开放平台密钥」卡查看（外部接入 MCP 的凭证）
+  const loadKeyApps = useCallback(async () => {
+    setKeyLoading(true)
+    setKeyOpen(true)
+    try {
+      const r = await apiRequest('/open-admin/apps')
+      setKeyApps(Array.isArray(r?.data?.items) ? r.data.items : [])
+    } catch (e) {
+      toast.error('加载开放平台密钥失败: ' + (e.message || e))
+      setKeyApps([])
+    } finally {
+      setKeyLoading(false)
     }
   }, [])
 
@@ -922,7 +991,7 @@ function ToolList() {
           <button type="button" onClick={openTemplates} className="btn-secondary btn-sm" title="从模板快速创建工具">
             <Package className="mr-1 h-3.5 w-3.5" /> 从模板新建
           </button>
-          <button type="button" className="btn-primary btn-sm" title="MCP 接入 API Key 管理（X-API-Key 鉴权）">
+          <button type="button" onClick={() => navigate('/api-open')} className="btn-primary btn-sm" title="MCP 接入 API Key 管理（X-API-Key 鉴权）→ 跳转 API开放页面">
             <KeyRound className="mr-1 h-3.5 w-3.5" /> 管理 API Key
           </button>
           {canCreate && (
@@ -933,12 +1002,10 @@ function ToolList() {
         </div>
       </header>
 
-      {/* 页面 Tab：工具列表 / 工具申请单 / 意图解析 */}
+      {/* 页面 Tab：工具列表 / 版本管理 / 评测 */}
       <div className="flex items-center gap-1 border-b border-border bg-card px-6">
         {[
           { key: 'tools', label: '工具列表' },
-          { key: 'requests', label: '工具申请单' },
-          { key: 'intent', label: '意图解析' },
           { key: 'versions', label: '版本管理' },
           { key: 'eval', label: '评测' },
         ].map((t) => (
@@ -996,53 +1063,69 @@ function ToolList() {
 
         {/* MCP 状态与指标（合并自 MCP 页）：状态卡 + 90 天调用指标 */}
         <div className="mb-4 grid grid-cols-4 gap-3">
-          <div className="rounded-lg border border-border bg-card p-3.5">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground"><Network size={13} /> MCP 连接状态</div>
-            <div className="mt-1 flex items-center gap-2 text-lg font-semibold">
-              <span className="h-2 w-2 rounded-full bg-success shadow-[0_0_8px_rgba(16,185,129,0.5)]" /> UP
+          <div className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-emerald-500/40 hover:shadow-lg hover:shadow-emerald-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-500"><Network size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">MCP 连接状态</span>
             </div>
-            <div className="mt-0.5 font-mono text-[11px] text-muted-foreground">/mcp · 同一服务</div>
+            <div className="mt-3 flex items-center gap-2 text-2xl font-bold text-emerald-500">
+              <span className="h-2.5 w-2.5 rounded-full bg-emerald-500 shadow-[0_0_10px_rgba(16,185,129,0.6)]" />
+              UP
+            </div>
+            <div className="mt-1 font-mono text-[11px] text-muted-foreground">/mcp · 同一服务</div>
           </div>
-          <div className="rounded-lg border border-border bg-card p-3.5">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              {mcpStatus?.auth_enabled ? <ShieldCheck size={13} className="text-success" /> : <ShieldOff size={13} className="text-destructive" />}
-              X-API-Key 鉴权
+
+          <button type="button" onClick={loadKeyApps} title="点击查看开放平台密钥明细"
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-violet-500/40 hover:shadow-lg hover:shadow-violet-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-violet-500/10 text-violet-500">
+                {(mcpStatus?.app_key_count ?? 0) > 0 ? <ShieldCheck size={15} /> : <ShieldOff size={15} />}
+              </span>
+              <span className="text-xs font-medium text-muted-foreground">开放平台密钥</span>
             </div>
-            <div className={`mt-1 text-lg font-semibold ${mcpStatus?.auth_enabled ? 'text-success' : 'text-destructive'}`}>
-              {mcpStatus?.auth_enabled ? '已启用' : '未启用'}
+            <div className={`mt-3 text-2xl font-bold ${(mcpStatus?.app_key_count ?? 0) > 0 ? 'text-violet-500' : 'text-muted-foreground'}`}>
+              {mcpStatus?.app_key_count ?? 0}
+              <span className="ml-1.5 text-xs font-normal text-muted-foreground">活跃密钥</span>
             </div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">接入方需携带密钥</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">接入方需携带密钥 · 点击查看</div>
+          </button>
+
+          <div className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-500/40 hover:shadow-lg hover:shadow-blue-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-500"><Package size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">MCP 暴露</span>
+            </div>
+            <div className="mt-3 text-2xl font-bold">
+              {mcpStatus?.total ?? 0}
+              <span className="ml-1 text-sm font-normal text-muted-foreground">/ {rows.length}</span>
+            </div>
+            <div className="mt-1 text-[11px] text-muted-foreground">{listStats.framework} 个内置工具不对外</div>
           </div>
-          <div className="rounded-lg border border-border bg-card p-3.5">
-            <div className="text-xs text-muted-foreground">MCP 暴露</div>
-            <div className="mt-1 text-lg font-semibold">
-              {(mcpStatus?.total ?? 0)} <span className="text-sm font-normal text-muted-foreground">/ {rows.length}</span>
+
+          <div className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-emerald-500/40 hover:shadow-lg hover:shadow-emerald-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-emerald-500/10 text-emerald-500"><Activity size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">健康状态</span>
+              <span className="ml-auto text-[10px] text-muted-foreground">上次 {healthStats.lastCheckAt ? fmtTime(healthStats.lastCheckAt) : '--'}</span>
             </div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">{listStats.framework} 个内置工具不对外</div>
-          </div>
-          <div className="rounded-lg border border-border bg-card p-3.5">
-            <div className="flex items-center gap-1.5 text-xs text-muted-foreground">
-              <Activity size={13} /> 健康状态
-              <span className="ml-auto text-[10px]">上次检查 {healthStats.lastCheckAt ? fmtTime(healthStats.lastCheckAt) : '--'}</span>
-            </div>
-            <div className="mt-1 grid grid-cols-4 gap-1 text-center">
+            <div className="mt-3 grid grid-cols-4 gap-1 text-center">
               <button type="button" onClick={() => { setHealthFilter(healthFilter === 'healthy' ? '' : 'healthy'); setPage(1) }}
-                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'healthy' ? 'bg-success/15 ring-1 ring-success' : 'hover:bg-muted'}`}>
+                className={`rounded-md px-1 py-1 transition-colors ${healthFilter === 'healthy' ? 'bg-success/15 ring-1 ring-success' : 'hover:bg-muted'}`}>
                 <div className="text-lg font-semibold tabular-nums text-success">{healthStats.healthy}</div>
                 <div className="text-[10px] text-muted-foreground">正常</div>
               </button>
               <button type="button" onClick={() => { setHealthFilter(healthFilter === 'half_open' ? '' : 'half_open'); setPage(1) }}
-                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'half_open' ? 'bg-amber-500/15 ring-1 ring-amber-500' : 'hover:bg-muted'}`}>
+                className={`rounded-md px-1 py-1 transition-colors ${healthFilter === 'half_open' ? 'bg-amber-500/15 ring-1 ring-amber-500' : 'hover:bg-muted'}`}>
                 <div className="text-lg font-semibold tabular-nums text-amber-500">{healthStats.half_open}</div>
                 <div className="text-[10px] text-muted-foreground">半开</div>
               </button>
               <button type="button" onClick={() => { setHealthFilter(healthFilter === 'auto_disabled' ? '' : 'auto_disabled'); setPage(1) }}
-                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'auto_disabled' ? 'bg-red-500/15 ring-1 ring-red-500' : 'hover:bg-muted'}`}>
+                className={`rounded-md px-1 py-1 transition-colors ${healthFilter === 'auto_disabled' ? 'bg-red-500/15 ring-1 ring-red-500' : 'hover:bg-muted'}`}>
                 <div className="text-lg font-semibold tabular-nums text-destructive">{healthStats.auto_disabled}</div>
                 <div className="text-[10px] text-muted-foreground">已下线</div>
               </button>
               <button type="button" onClick={() => { setHealthFilter(healthFilter === 'unhealthy' ? '' : 'unhealthy'); setPage(1) }}
-                className={`rounded px-1 py-0.5 transition-colors ${healthFilter === 'unhealthy' ? 'bg-muted ring-1 ring-foreground' : 'hover:bg-muted'}`}>
+                className={`rounded-md px-1 py-1 transition-colors ${healthFilter === 'unhealthy' ? 'bg-muted ring-1 ring-foreground' : 'hover:bg-muted'}`}>
                 <div className="text-lg font-semibold tabular-nums text-muted-foreground">{healthStats.unhealthy}</div>
                 <div className="text-[10px] text-muted-foreground">异常</div>
               </button>
@@ -1052,32 +1135,54 @@ function ToolList() {
 
         {/* 90 天调用指标 */}
         <div className="mb-4 grid grid-cols-5 gap-3">
-          <div className="rounded-lg border border-border bg-card p-3">
-            <div className="text-[11px] text-muted-foreground">工具调用（90 天）</div>
-            <div className="mt-1 text-lg font-semibold">{(stats?.total_calls ?? 0).toLocaleString()}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">失败 {(stats?.failed_calls ?? 0).toLocaleString()} 次</div>
-          </div>
-          <button type="button" onClick={loadFailures} className={`rounded-lg border border-border bg-card p-3 text-left transition-colors ${stats?.failed_calls ? 'border-amber-500/40 hover:border-amber-500' : 'hover:border-primary'}`}
-            title={stats?.failed_calls ? `查看 ${stats.failed_calls} 次失败调用明细` : '点击查看失败调用明细'}>
-            <div className="text-[11px] text-muted-foreground">成功率</div>
-            <div className={`mt-1 text-lg font-semibold ${stats?.failed_calls ? 'text-amber-500' : 'text-success'}`}>{stats?.total_calls ? `${stats.success_rate}%` : '--'}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">{stats?.failed_calls ? `失败 ${stats.failed_calls} 次 · 点击查看` : '成功 / 总调用 · 点击查看'}</div>
+          <button type="button" onClick={loadMcpExternal} title={stats?.mcp_external_calls ? `查看 ${stats.mcp_external_calls} 次 MCP 外部调用明细` : '点击查看 MCP 外部调用明细'}
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-cyan-500/40 hover:shadow-lg hover:shadow-cyan-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-cyan-500/10 text-cyan-500"><Send size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">MCP 外部调用</span>
+            </div>
+            <div className={`mt-3 text-2xl font-bold ${stats?.mcp_external_failed ? 'text-amber-500' : ''}`}>{(stats?.mcp_external_calls ?? 0).toLocaleString()}</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">失败 {(stats?.mcp_external_failed ?? 0).toLocaleString()} 次 · 点击查看</div>
           </button>
-          <div className="rounded-lg border border-border bg-card p-3">
-            <div className="text-[11px] text-muted-foreground">平均延迟</div>
-            <div className="mt-1 text-lg font-semibold">{stats?.avg_duration_ms ? `${stats.avg_duration_ms}ms` : '--'}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">单次工具调用</div>
-          </div>
-          <div className="rounded-lg border border-border bg-card p-3">
-            <div className="text-[11px] text-muted-foreground">P95 延迟</div>
-            <div className="mt-1 text-lg font-semibold">{stats?.p95_duration_ms ? `${stats.p95_duration_ms}ms` : '--'}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">95% 调用在此内</div>
-          </div>
-          <button type="button" onClick={loadDangerous} className={`rounded-lg border border-border bg-card p-3 text-left transition-colors ${stats?.dangerous_ops ? 'border-destructive/40 hover:border-destructive' : 'hover:border-primary'}`}
-            title={stats?.dangerous_ops ? `查看 ${stats.dangerous_ops} 次危险操作明细` : '点击查看危险操作明细'}>
-            <div className="text-[11px] text-muted-foreground">危险操作</div>
-            <div className={`mt-1 text-lg font-semibold ${stats?.dangerous_ops ? 'text-destructive' : 'text-muted-foreground'}`}>{stats?.dangerous_ops ?? '--'}</div>
-            <div className="mt-0.5 text-[11px] text-muted-foreground">封禁/解封/隔离等 · 点击查看</div>
+
+          <button type="button" onClick={loadFailures} title={stats?.failed_calls ? `查看 ${stats.failed_calls} 次失败调用明细` : '点击查看失败调用明细'}
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-emerald-500/40 hover:shadow-lg hover:shadow-emerald-500/5">
+            <div className="flex items-center gap-2">
+              <span className={`flex h-7 w-7 items-center justify-center rounded-lg ${stats?.failed_calls ? 'bg-amber-500/10 text-amber-500' : 'bg-emerald-500/10 text-emerald-500'}`}><Check size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">成功率</span>
+            </div>
+            <div className={`mt-3 text-2xl font-bold ${stats?.failed_calls ? 'text-amber-500' : 'text-emerald-500'}`}>{stats?.total_calls ? `${stats.success_rate}%` : '--'}</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">{stats?.failed_calls ? `失败 ${stats.failed_calls} 次 · 点击查看` : '成功 / 总调用 · 点击查看'}</div>
+          </button>
+
+          <button type="button" onClick={loadCircuit} title={stats?.circuit_count ? `查看 ${stats.circuit_count} 次熔断记录` : '点击查看熔断记录'}
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-rose-500/40 hover:shadow-lg hover:shadow-rose-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-rose-500/10 text-rose-500"><Zap size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">熔断</span>
+            </div>
+            <div className={`mt-3 text-2xl font-bold ${stats?.circuit_count ? 'text-rose-500' : 'text-muted-foreground'}`}>{stats?.circuit_count ?? 0}</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">最近 7 天 · 点击查看</div>
+          </button>
+
+          <button type="button" onClick={loadGray} title={stats?.gray_count ? `查看 ${stats.gray_count} 个灰度发布中工具` : '点击查看灰度发布中工具'}
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-indigo-500/40 hover:shadow-lg hover:shadow-indigo-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-indigo-500/10 text-indigo-500"><Share2 size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">灰度发布</span>
+            </div>
+            <div className={`mt-3 text-2xl font-bold ${stats?.gray_count ? 'text-indigo-500' : 'text-muted-foreground'}`}>{stats?.gray_count ?? 0}</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">灰度中工具 · 点击查看</div>
+          </button>
+
+          <button type="button" onClick={loadDangerous} title={stats?.dangerous_ops ? `查看 ${stats.dangerous_ops} 次危险操作明细` : '点击查看危险操作明细'}
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-amber-500/40 hover:shadow-lg hover:shadow-amber-500/5">
+            <div className="flex items-center gap-2">
+              <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-amber-500/10 text-amber-500"><Shield size={15} /></span>
+              <span className="text-xs font-medium text-muted-foreground">危险操作</span>
+            </div>
+            <div className={`mt-3 text-2xl font-bold ${stats?.dangerous_ops ? 'text-amber-500' : 'text-muted-foreground'}`}>{stats?.dangerous_ops ?? 0}</div>
+            <div className="mt-1 text-[11px] text-muted-foreground">封禁/解封/隔离等 · 点击查看</div>
           </button>
         </div>
 
@@ -1220,15 +1325,11 @@ function ToolList() {
           ]}
         />
         </>
-        ) : pageTab === 'requests' ? (
-          <ToolRequests />
         ) : pageTab === 'versions' ? (
           <ToolVersions />
         ) : pageTab === 'eval' ? (
           <ToolEval />
-        ) : (
-          <IntentScope />
-        )}
+        ) : null}
       </div>
 
       {/* 测试参数弹窗 */}
@@ -1360,9 +1461,174 @@ function ToolList() {
                 {dangerOps.map((o, idx) => (
                   <tr key={idx} className="border-b border-border/50 align-top">
                     <td className="py-2 pr-3 font-mono text-xs">{o.tool}</td>
-                    <td className="py-2 pr-3 whitespace-nowrap text-xs text-muted-foreground">{o.time ? String(o.time).slice(0, 19).replace('T', ' ') : '--'}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap text-xs text-muted-foreground">{o.time ? fmtTime(o.time) : '--'}</td>
                     <td className="py-2 pr-3 text-xs break-all">{JSON.stringify(o.args || {})}</td>
                     <td className="py-2 text-xs">{o.status}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Modal>
+
+      {/* MCP 外部调用明细弹窗 */}
+      <Modal
+        open={mcpExtOpen}
+        title="MCP 外部调用明细（90 天）"
+        onClose={() => setMcpExtOpen(false)}
+        maxWidth="max-w-3xl"
+        footer={<button type="button" onClick={() => setMcpExtOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {mcpExtLoading ? (
+          <div className="text-sm text-muted-foreground">加载中...</div>
+        ) : mcpExtCalls.length === 0 ? (
+          <div className="text-sm text-muted-foreground">暂无 MCP 外部调用记录</div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto">
+            <div className="mb-2 text-xs text-muted-foreground">共 {mcpExtCalls.length} 次外部调用（最近 200 条）</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                  <th className="py-2 pr-3 font-medium">工具</th>
+                  <th className="py-2 pr-3 font-medium">时间</th>
+                  <th className="py-2 pr-3 font-medium">来源</th>
+                  <th className="py-2 pr-3 font-medium">耗时</th>
+                  <th className="py-2 pr-3 font-medium">状态</th>
+                  <th className="py-2 font-medium">错误</th>
+                </tr>
+              </thead>
+              <tbody>
+                {mcpExtCalls.map((o, idx) => (
+                  <tr key={idx} className="border-b border-border/50 align-top">
+                    <td className="py-2 pr-3 font-mono text-xs">{o.tool}</td>
+                    <td className="py-2 pr-3 whitespace-nowrap text-xs text-muted-foreground">{o.time ? fmtTime(o.time) : '--'}</td>
+                    <td className="py-2 pr-3 text-xs">
+                      <div>{o.caller || '--'}</div>
+                      <div className="text-[10px] text-muted-foreground">{o.client_ip || ''}</div>
+                    </td>
+                    <td className="py-2 pr-3 text-xs">{o.duration_ms} ms</td>
+                    <td className="py-2 pr-3 text-xs">{o.status === 'success' ? <span className="text-success">成功</span> : <span className="text-destructive">失败</span>}</td>
+                    <td className="py-2 text-xs break-all text-destructive">{o.error || '--'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Modal>
+
+      {/* 灰度发布明细弹窗 */}
+      <Modal
+        open={grayOpen}
+        title="灰度发布中工具"
+        onClose={() => setGrayOpen(false)}
+        maxWidth="max-w-2xl"
+        footer={<button type="button" onClick={() => setGrayOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {grayLoading ? (
+          <div className="text-sm text-muted-foreground">加载中...</div>
+        ) : grayTools.length === 0 ? (
+          <div className="text-sm text-muted-foreground">暂无灰度发布中的工具</div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto">
+            <div className="mb-2 text-xs text-muted-foreground">共 {grayTools.length} 个工具在灰度</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                  <th className="py-2 pr-3 font-medium">工具</th>
+                  <th className="py-2 pr-3 font-medium">放量比例</th>
+                  <th className="py-2 pr-3 font-medium">基线版本</th>
+                  <th className="py-2 font-medium">当前版本</th>
+                </tr>
+              </thead>
+              <tbody>
+                {grayTools.map((o, idx) => (
+                  <tr key={idx} className="border-b border-border/50 align-top">
+                    <td className="py-2 pr-3 font-mono text-xs">{o.name}</td>
+                    <td className="py-2 pr-3 text-xs">{o.percent}%</td>
+                    <td className="py-2 pr-3 text-xs">{o.baseline_version ?? '--'}</td>
+                    <td className="py-2 text-xs">{o.current_version ?? '--'}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Modal>
+
+      {/* 熔断记录明细弹窗 */}
+      <Modal
+        open={circuitOpen}
+        title="熔断记录"
+        onClose={() => setCircuitOpen(false)}
+        maxWidth="max-w-2xl"
+        footer={<button type="button" onClick={() => setCircuitOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {circuitLoading ? (
+          <div className="text-sm text-muted-foreground">加载中...</div>
+        ) : circuitLogs.length === 0 ? (
+          <div className="text-sm text-muted-foreground">最近 7 天无熔断记录（工具连续失败 5 次会自动熔断，这里会显示）</div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto">
+            <div className="mb-2 text-xs text-muted-foreground">共 {circuitLogs.length} 条熔断记录</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                  <th className="py-2 pr-3 font-medium">工具</th>
+                  <th className="py-2 pr-3 font-medium">时间</th>
+                  <th className="py-2 pr-3 font-medium">连续失败</th>
+                  <th className="py-2 font-medium">熔断时长</th>
+                </tr>
+              </thead>
+              <tbody>
+                {circuitLogs.map((o, idx) => (
+                  <tr key={idx} className="border-b border-border/50 align-top">
+                    <td className="py-2 pr-3 font-mono text-xs">{o.tool_name}</td>
+                    <td className="py-2 pr-3 text-xs">{fmtTime(o.created_at)}</td>
+                    <td className="py-2 pr-3 text-xs">{o.fail_count} 次</td>
+                    <td className="py-2 text-xs">{o.break_seconds} 秒</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+      </Modal>
+
+      {/* 开放平台密钥明细弹窗 */}
+      <Modal
+        open={keyOpen}
+        title="开放平台密钥（MCP 接入凭证）"
+        onClose={() => setKeyOpen(false)}
+        maxWidth="max-w-3xl"
+        footer={<button type="button" onClick={() => setKeyOpen(false)} className="btn-secondary btn-sm">关闭</button>}
+      >
+        {keyLoading ? (
+          <div className="text-sm text-muted-foreground">加载中...</div>
+        ) : keyApps.length === 0 ? (
+          <div className="text-sm text-muted-foreground">暂无开放平台密钥。去「API 开放平台」创建应用后，这里会显示密钥。</div>
+        ) : (
+          <div className="max-h-96 overflow-y-auto">
+            <div className="mb-2 text-xs text-muted-foreground">共 {keyApps.length} 把密钥 · 外部系统调 MCP 接口时需携带对应 Access Key</div>
+            <table className="w-full text-sm">
+              <thead>
+                <tr className="border-b border-border text-left text-xs text-muted-foreground">
+                  <th className="py-2 pr-3 font-medium">应用</th>
+                  <th className="py-2 pr-3 font-medium">Access Key</th>
+                  <th className="py-2 pr-3 font-medium">状态</th>
+                  <th className="py-2 pr-3 font-medium">调用次数</th>
+                  <th className="py-2 font-medium">最后调用</th>
+                </tr>
+              </thead>
+              <tbody>
+                {keyApps.map((a, idx) => (
+                  <tr key={idx} className="border-b border-border/50 align-top">
+                    <td className="py-2 pr-3 text-xs">{a.app_name}</td>
+                    <td className="py-2 pr-3 font-mono text-xs">{a.access_key}</td>
+                    <td className="py-2 pr-3 text-xs">{a.status === 'active' ? '启用' : (a.status || '--')}</td>
+                    <td className="py-2 pr-3 text-xs">{a.total_calls ?? 0}</td>
+                    <td className="py-2 text-xs">{a.last_call_at ? fmtTime(a.last_call_at) : '--'}</td>
                   </tr>
                 ))}
               </tbody>

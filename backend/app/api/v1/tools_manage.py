@@ -57,6 +57,7 @@ class ToolBase(BaseModel):
     category: str | None = Field(None, description="工具集分类")
     http_config: dict[str, Any] | None = Field(None, description="HTTP 工具配置（http 类型）")
     tags: list[str] | None = Field(None, description="自定义标签列表，如 ['安全运营', '网络资产']")
+    note: str | None = Field(None, description="版本说明（编辑保存时可选填，写入版本快照）")
 
 
 class ToolTestRequest(BaseModel):
@@ -270,6 +271,9 @@ def _remove_tool_refs(db: Session, name: str) -> list[str]:
 # ---------------------------------------------------------------------------
 # 快照保存工具全部可编辑字段。回滚时用这些字段覆盖当前工具，
 # 若含改名则复用 _propagate_tool_rename 同步智能体引用。
+# 每个工具最多保留的版本快照数，超出自动删除最旧
+_MAX_VERSIONS = 20
+
 _TOOL_VERSION_FIELDS = (
     "name", "description", "parameters_schema", "code",
     "enabled", "tool_type", "category", "tags", "http_config", "status",
@@ -287,10 +291,12 @@ def _snapshot_tool(tool: Tool) -> dict:
     return {field: copy.deepcopy(getattr(tool, field)) for field in _TOOL_VERSION_FIELDS}
 
 
-def _save_tool_version(db: Session, tool: Tool, created_by: str | None) -> ToolVersion:
+def _save_tool_version(db: Session, tool: Tool, created_by: str | None,
+                        comment: str | None = None) -> ToolVersion:
     """为工具的「当前状态」落一条版本快照，版本号取现有最大版本 +1。
 
     在 ``update_tool`` 覆盖字段前调用，保证每次编辑都能回退到上一次内容。
+    保留策略：每个工具最多保留 ``_MAX_VERSIONS`` 条，超出自动删最旧。
     """
     max_row = (
         db.query(func.max(ToolVersion.version))
@@ -303,8 +309,19 @@ def _save_tool_version(db: Session, tool: Tool, created_by: str | None) -> ToolV
         version=version,
         snapshot=_snapshot_tool(tool),
         created_by=created_by,
+        comment=(comment or "").strip() or None,
     )
     db.add(snap)
+    # 保留策略：超出上限删最旧
+    rows = (
+        db.query(ToolVersion)
+        .filter(ToolVersion.tool_id == tool.id)
+        .order_by(ToolVersion.version.asc())
+        .all()
+    )
+    if len(rows) > _MAX_VERSIONS:
+        for r in rows[: len(rows) - _MAX_VERSIONS]:
+            db.delete(r)
     return snap
 
 
@@ -315,6 +332,7 @@ def _tool_version_payload(v: ToolVersion, with_snapshot: bool = False) -> dict:
         "tool_id": v.tool_id,
         "version": v.version,
         "created_by": v.created_by,
+        "comment": v.comment,
         "created_at": v.created_at.isoformat() if v.created_at is not None else None,
     }
     if with_snapshot:
@@ -394,6 +412,7 @@ def list_tools(
         item["referenced_by"] = refs
         item["can_edit"] = resource_can_edit(current_user, db, tool, shared_ids)
         item["latest_version"] = latest_version_map.get(tool.id, 0)
+        item["gray_config"] = tool.gray_config
         stats = calls_map.get(name, {})
         last = stats.get("last_called_at")
         item["stats"] = {
@@ -618,6 +637,16 @@ def create_tool(
     db.commit()
     db.refresh(tool)
     logger.info("工具已创建: id=%s", tool.id)
+    # 自动生成一条骨架评测用例（冒烟：调用不报错），人工再精调
+    try:
+        from app.models.tool_eval import ToolEvalCase
+        db.add(ToolEvalCase(tool_name=tool.name,
+                            description="冒烟测试：调用应能执行、不崩溃（自动生成，可修改）",
+                            input_params=_skeleton_params(tool.parameters_schema),
+                            expect_rules=[], expect_unsafe=0, created_by="auto"))
+        db.commit()
+    except Exception:
+        db.rollback()
     return to_dict(tool)
 
 
@@ -679,7 +708,7 @@ def update_tool(
     )
     # 仅在内容真正变化时存档，保证误改后可一键回退；toggle 开关不产生快照
     if content_changed:
-        _save_tool_version(db, tool, getattr(current_user, "username", None))
+        _save_tool_version(db, tool, getattr(current_user, "username", None), comment=body.note)
         # 内容变化 → 指纹失效，需重新审批固定（置 None 标记未批准，不自动批准）
         tool.fingerprint = None
     tool.name = body.name
@@ -1366,18 +1395,139 @@ def run_tool_eval(tool_id: int, db: Session = Depends(get_db)):
 
 @router.get("/{tool_id}/eval/report", dependencies=[Depends(require_permission("tool", "view"))])
 def get_eval_report(tool_id: int, db: Session = Depends(get_db)):
-    """最近一次评测报告 + 通过率。"""
-    from app.models.tool_eval import ToolEvalRun
+    """最近一次评测报告 + 是否已失效（当前无用例）。"""
+    from app.models.tool_eval import ToolEvalRun, ToolEvalCase
 
     tool = db.query(Tool).filter(Tool.id == tool_id).first()
     if not tool:
         raise HTTPException(404, "工具不存在")
+    case_count = db.query(ToolEvalCase).filter(ToolEvalCase.tool_name == tool.name).count()
     run = db.query(ToolEvalRun).filter(ToolEvalRun.tool_id == tool_id).order_by(ToolEvalRun.id.desc()).first()
     if not run:
-        return {"tool": tool.name, "has_run": False, "message": "该工具还没有评测记录"}
-    return {"tool": tool.name, "has_run": True, "run_id": run.id, "total": run.total,
+        return {"tool": tool.name, "has_run": False, "has_cases": case_count > 0, "case_count": case_count,
+                "message": "该工具还没有评测记录" if case_count == 0 else "已配用例，但还没跑过评测"}
+    return {"tool": tool.name, "has_run": True, "has_cases": case_count > 0, "case_count": case_count,
+            "stale": case_count == 0,
+            "run_id": run.id, "total": run.total,
             "passed": run.passed, "failed": run.failed, "pass_rate": round(run.passed / run.total * 100, 1) if run.total else 0,
             "results": run.results, "duration_ms": run.duration_ms, "created_at": run.created_at.isoformat() if run.created_at else None}
+
+
+@router.get("/{tool_id}/eval/runs", dependencies=[Depends(require_permission("tool", "view"))])
+def list_eval_runs(tool_id: int, db: Session = Depends(get_db)):
+    """历史评测记录列表（近 10 次）。"""
+    from app.models.tool_eval import ToolEvalRun
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    runs = db.query(ToolEvalRun).filter(ToolEvalRun.tool_id == tool_id).order_by(ToolEvalRun.id.desc()).limit(10).all()
+    return {"tool": tool.name, "total": len(runs), "items": [{
+        "run_id": r.id, "total": r.total, "passed": r.passed, "failed": r.failed,
+        "pass_rate": round(r.passed / r.total * 100, 1) if r.total else 0,
+        "duration_ms": r.duration_ms, "created_at": r.created_at.isoformat() if r.created_at else None,
+        "results": r.results,
+    } for r in runs]}
+
+
+# ---- 工具评测用例管理（配用例）----
+class EvalCaseBody(BaseModel):
+    description: str = Field("", description="用例说明")
+    input_params: dict = Field(default_factory=dict, description="调用参数")
+    expect_rules: list = Field(default_factory=list, description="期望规则[{type,value,field}]")
+    expect_unsafe: bool = Field(False, description="是否预期为危险操作")
+
+
+def _eval_case_dict(c) -> dict:
+    return {"id": c.id, "tool_name": c.tool_name, "description": c.description,
+            "input_params": c.input_params or {}, "expect_rules": c.expect_rules or [],
+            "expect_unsafe": bool(c.expect_unsafe), "created_by": c.created_by,
+            "created_at": c.created_at.isoformat() if c.created_at else None}
+
+
+def _skeleton_params(schema) -> dict:
+    """根据工具参数声明生成骨架用例的入参（只填 required 参数占位值）。"""
+    params = {}
+    if isinstance(schema, list):
+        for p in schema:
+            if not isinstance(p, dict) or not p.get("required"):
+                continue
+            name = p.get("name")
+            if not name:
+                continue
+            typ = (p.get("type") or "").lower()
+            if "int" in typ or "number" in typ or "float" in typ:
+                params[name] = 0
+            elif "bool" in typ:
+                params[name] = False
+            elif "list" in typ or "array" in typ:
+                params[name] = []
+            else:
+                params[name] = ""
+    return params
+
+
+@router.get("/{tool_id}/eval/cases", dependencies=[Depends(require_permission("tool", "view"))])
+def list_eval_cases(tool_id: int, db: Session = Depends(get_db)) -> dict:
+    """某工具的评测用例清单。"""
+    from app.models.tool_eval import ToolEvalCase
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    cases = db.query(ToolEvalCase).filter(ToolEvalCase.tool_name == tool.name).order_by(ToolEvalCase.id).all()
+    return {"tool": tool.name, "items": [_eval_case_dict(c) for c in cases], "total": len(cases),
+            "parameters_schema": tool.parameters_schema or [], "description": tool.description or ""}
+
+
+@router.post("/{tool_id}/eval/cases", dependencies=[Depends(require_permission("tool", "edit"))])
+def create_eval_case(tool_id: int, body: EvalCaseBody, db: Session = Depends(get_db)) -> dict:
+    from app.models.tool_eval import ToolEvalCase
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    c = ToolEvalCase(tool_name=tool.name, description=body.description or "自定义用例",
+                     input_params=body.input_params or {}, expect_rules=body.expect_rules or [],
+                     expect_unsafe=1 if body.expect_unsafe else 0, created_by="manual")
+    db.add(c); db.commit(); db.refresh(c)
+    return _eval_case_dict(c)
+
+
+@router.put("/{tool_id}/eval/cases/{case_id}", dependencies=[Depends(require_permission("tool", "edit"))])
+def update_eval_case(tool_id: int, case_id: int, body: EvalCaseBody, db: Session = Depends(get_db)) -> dict:
+    from app.models.tool_eval import ToolEvalCase
+    c = db.query(ToolEvalCase).filter(ToolEvalCase.id == case_id).first()
+    if not c:
+        raise HTTPException(404, "用例不存在")
+    c.description = body.description
+    c.input_params = body.input_params or {}
+    c.expect_rules = body.expect_rules or []
+    c.expect_unsafe = 1 if body.expect_unsafe else 0
+    db.commit(); db.refresh(c)
+    return _eval_case_dict(c)
+
+
+@router.delete("/{tool_id}/eval/cases/{case_id}", dependencies=[Depends(require_permission("tool", "edit"))])
+def delete_eval_case(tool_id: int, case_id: int, db: Session = Depends(get_db)) -> dict:
+    from app.models.tool_eval import ToolEvalCase
+    c = db.query(ToolEvalCase).filter(ToolEvalCase.id == case_id).first()
+    if not c:
+        raise HTTPException(404, "用例不存在")
+    db.delete(c); db.commit()
+    return {"deleted": case_id}
+
+
+@router.post("/{tool_id}/eval/cases/skeleton", dependencies=[Depends(require_permission("tool", "edit"))])
+def create_skeleton_case(tool_id: int, db: Session = Depends(get_db)) -> dict:
+    """为任意工具一键生成一条骨架评测用例（冒烟：调用不报错）。"""
+    from app.models.tool_eval import ToolEvalCase
+    tool = db.query(Tool).filter(Tool.id == tool_id).first()
+    if not tool:
+        raise HTTPException(404, "工具不存在")
+    c = ToolEvalCase(tool_name=tool.name,
+                     description="冒烟测试：调用应能执行、不崩溃（骨架，可修改）",
+                     input_params=_skeleton_params(tool.parameters_schema),
+                     expect_rules=[], expect_unsafe=0, created_by="skeleton")
+    db.add(c); db.commit(); db.refresh(c)
+    return _eval_case_dict(c)
 
 
 @router.get("/{tool_id}/hallucination", dependencies=[Depends(require_permission("tool", "view"))])

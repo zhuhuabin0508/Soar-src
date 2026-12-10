@@ -1429,6 +1429,8 @@ export default function ChatPage() {
         llmConfigs={llmConfigs}
         onClearHistory={clearAllHistory}
         conversationKey={activeSid}
+        onApprove={handleApprove}
+        onReject={handleReject}
       />
     </div>
   )
@@ -2166,6 +2168,8 @@ function ChatMain({
   llmConfigs,
   onClearHistory,
   conversationKey = '',
+  onApprove,
+  onReject,
 }) {
   const messagesEndRef = useRef(null)
   const scrollContainerRef = useRef(null)
@@ -2411,8 +2415,8 @@ function ChatMain({
                     onAnswerClarify={(clarifyIndex, choice) =>
                       onAnswerClarify(msg.id, clarifyIndex, choice)
                     }
-                    onApprove={handleApprove}
-                    onReject={handleReject}
+                    onApprove={onApprove}
+                    onReject={onReject}
                     isLast={msg.id === messages[messages.length - 1]?.id}
                   />
                 )

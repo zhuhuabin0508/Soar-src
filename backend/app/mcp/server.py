@@ -23,96 +23,107 @@ from mcp.server.lowlevel import Server
 
 logger = logging.getLogger(__name__)
 
-_engine = None
-_engine_lock = threading.Lock()
+_engines: dict[int, Any] = {}
+_engines_lock = threading.Lock()
 
 
 def reset_engine():
     """清除 MCP 引擎缓存（切换暴露开关后调用，使下次 tools/list 生效）。"""
-    global _engine
-    with _engine_lock:
-        _engine = None
+    global _engines
+    with _engines_lock:
+        _engines.clear()
 
 
-def _get_engine():
-    """惰性初始化 MCP HermesToolEngine（复用平台执行路径，与智能体同一套）。
+def _build_engine(user):
+    """构建一个 MCP HermesToolEngine（复用平台执行路径，与智能体同一套）。
 
     安全策略：危险工具先不对外。用 ToolRegistryBuilder 构建工具清单，
     过滤掉 danger_level=high 的工具（会改数据的写工具），只暴露安全工具
     给 MCP 外部系统调用。
     """
-    global _engine
-    if _engine is None:
-        with _engine_lock:
-            if _engine is None:
-                from app.agent.hermes.tool_engine import HermesToolEngine
-                from app.core.tools.registry_builder import ToolRegistryBuilder
-                from app.database import SessionLocal
-                from app.models.tool import Tool
-                from sqlalchemy import or_
+    from app.agent.hermes.tool_engine import HermesToolEngine
+    from app.core.tools.registry_builder import ToolRegistryBuilder
+    from app.database import SessionLocal
+    from app.models.tool import Tool
+    from sqlalchemy import or_
 
-                db = SessionLocal()
-                tools = (
-                    db.query(Tool)
-                    .filter(
-                        Tool.enabled.is_(True),
-                        or_(Tool.status.is_(None), Tool.status == "active"),
-                        Tool.mcp_exposed.is_(True),
-                    )
-                    .all()
-                )
-                names = [t.name for t in tools]
-                # MCP 通用入口：暴露全部资产类型，使资产查询工具 search_assets 注册
-                from app.models.asset import AssetTypeTemplate
+    db = SessionLocal()
+    tools = (
+        db.query(Tool)
+        .filter(
+            Tool.enabled.is_(True),
+            or_(Tool.status.is_(None), Tool.status == "active"),
+            Tool.mcp_exposed.is_(True),
+        )
+        .all()
+    )
+    names = [t.name for t in tools]
+    # MCP 通用入口：暴露全部资产类型，使资产查询工具 search_assets 注册
+    from app.models.asset import AssetTypeTemplate
 
-                asset_types = [
-                    t.code
-                    for t in db.query(AssetTypeTemplate)
-                    .order_by(AssetTypeTemplate.code)
-                    .all()
-                ]
-                # 全量 agent：仅用于构建工具注册表，不落库、不参与业务
-                agent = SimpleNamespace(
-                    id=0,
-                    enabled_tools=names,
-                    enabled_kbs=[],
-                    enabled_asset_types=asset_types,
-                    enabled_workflows=[],
-                    enabled_devices=[],
-                    tool_configs=None,
-                )
-                # 用 Builder 构建描述符，按危险等级过滤：high 不对外
-                builder = ToolRegistryBuilder(db, agent)
-                descriptors = builder.build()
-                safe_names = [
-                    n
-                    for n, d in descriptors.items()
-                    if (d.danger_level or "low").lower() != "high"
-                ]
-                logger.info(
-                    "MCP 工具过滤: 全部=%s, 安全暴露=%s, 危险不对外=%s",
-                    len(descriptors),
-                    len(safe_names),
-                    len(descriptors) - len(safe_names),
-                )
-                # 用安全名单构造 agent（enabled_tools 白名单过滤）
-                safe_agent = SimpleNamespace(
-                    id=0,
-                    enabled_tools=safe_names,
-                    enabled_kbs=[],
-                    enabled_asset_types=asset_types,
-                    enabled_workflows=[],
-                    enabled_devices=[],
-                    tool_configs=None,
-                )
-                from app.platform.agent_runtime import resolve_runtime_user
+    asset_types = [
+        t.code
+        for t in db.query(AssetTypeTemplate)
+        .order_by(AssetTypeTemplate.code)
+        .all()
+    ]
+    # 全量 agent：仅用于构建工具注册表，不落库、不参与业务
+    agent = SimpleNamespace(
+        id=0,
+        enabled_tools=names,
+        enabled_kbs=[],
+        enabled_asset_types=asset_types,
+        enabled_workflows=[],
+        enabled_devices=[],
+        tool_configs=None,
+    )
+    # 用 Builder 构建描述符，按危险等级过滤：high 不对外
+    builder = ToolRegistryBuilder(db, agent, user=user, user_id=getattr(user, "id", None))
+    descriptors = builder.build()
+    safe_names = [
+        n
+        for n, d in descriptors.items()
+        if (d.danger_level or "low").lower() != "high"
+    ]
+    logger.info(
+        "MCP 工具过滤: 全部=%s, 安全暴露=%s, 危险不对外=%s",
+        len(descriptors),
+        len(safe_names),
+        len(descriptors) - len(safe_names),
+    )
+    # 用安全名单构造 agent（enabled_tools 白名单过滤）
+    safe_agent = SimpleNamespace(
+        id=0,
+        enabled_tools=safe_names,
+        enabled_kbs=[],
+        enabled_asset_types=asset_types,
+        enabled_workflows=[],
+        enabled_devices=[],
+        tool_configs=None,
+    )
+    engine = HermesToolEngine(db, safe_agent, user=user)
+    logger.info(
+        "MCP HermesToolEngine 初始化完成（安全模式, user=%s）: tools=%s",
+        getattr(user, "username", None) if user is not None else "none",
+        len(engine.list_tools()),
+    )
+    return engine
 
-                _engine = HermesToolEngine(db, safe_agent, user=resolve_runtime_user(db))
-                logger.info(
-                    "MCP HermesToolEngine 初始化完成（安全模式）: tools=%s",
-                    len(_engine.list_tools()),
-                )
-    return _engine
+
+def _get_engine(user=None):
+    """按用户取 MCP 引擎（按 user.id 缓存，同一用户复用同一引擎）。
+
+    user 为 None（tools/list 等无主体场景）时不过滤权限，返回全部安全工具；
+    tools/call 传入 X-API-Key 绑定的用户时按角色/组织过滤。
+    """
+    uid = getattr(user, "id", None) if user is not None else None
+    key = uid if uid is not None else 0
+    with _engines_lock:
+        engine = _engines.get(key)
+        if engine is None:
+            engine = _build_engine(user)
+            _engines[key] = engine
+    return engine
 
 
 async def _on_list_tools(ctx, params) -> types.ListToolsResult:
@@ -131,30 +142,86 @@ async def _on_list_tools(ctx, params) -> types.ListToolsResult:
     return types.ListToolsResult(tools=tools)
 
 
+def _log_mcp_call(name: str, error: str | None, duration_ms: int,
+                 client_ip: str | None = None, client_name: str | None = None,
+                 caller: str | None = None) -> None:
+    """记录一次 MCP 外部调用（失败不阻塞主流程）。"""
+    try:
+        from app.database import SessionLocal
+        from app.models.mcp_call_log import MCPCallLog
+
+        db = SessionLocal()
+        try:
+            db.add(
+                MCPCallLog(
+                    tool_name=name,
+                    status="error" if error else "success",
+                    error=error,
+                    duration_ms=duration_ms,
+                    client_ip=client_ip,
+                    client_name=client_name,
+                    caller=caller,
+                )
+            )
+            db.commit()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        logger.warning("MCP 调用记录失败: %s", name, exc_info=True)
+
+
 async def _on_call_tool(ctx, params) -> types.CallToolResult:
     """MCP tools/call：执行平台工具。"""
+    import time as _time
+
     from app.agent.hermes.types import ToolCall
 
     name = params.name
     arguments: dict[str, Any] = params.arguments or {}
-    engine = _get_engine()
-    results = await engine.execute_tool_calls(
-        [
-            ToolCall(
-                original_index=0,
-                id=f"mcp-{name}",
-                name=name,
-                arguments=arguments,
-            )
-        ]
-    )
-    if not results:
-        content = [types.TextContent(type="text", text="工具执行无返回")]
-    else:
-        r = results[0]
-        text = json.dumps(r.content, ensure_ascii=False, default=str)
-        content = [types.TextContent(type="text", text=text)]
-    return types.CallToolResult(content=content)
+    # 取当前请求的调用主体（X-API-Key 绑定用户），无则系统账号
+    user = None
+    req = getattr(ctx, "request", None)
+    client_ip = None
+    client_name = None
+    caller = None
+    if req is not None:
+        user = getattr(req.state, "mcp_user", None)
+        mcp_app = getattr(req.state, "mcp_app", None)
+        client_ip = req.client.host if req.client else None
+        client_name = (req.headers.get("User-Agent") or "")[:80] if req.headers else None
+        parts = []
+        if user is not None and getattr(user, "username", None):
+            parts.append(f"用户:{user.username}")
+        if mcp_app is not None and getattr(mcp_app, "name", None):
+            parts.append(f"应用:{mcp_app.name}")
+        caller = " / ".join(parts) if parts else None
+    engine = _get_engine(user)
+    _t0 = _time.time()
+    error: str | None = None
+    try:
+        results = await engine.execute_tool_calls(
+            [
+                ToolCall(
+                    original_index=0,
+                    id=f"mcp-{name}",
+                    name=name,
+                    arguments=arguments,
+                )
+            ]
+        )
+        if not results:
+            content = [types.TextContent(type="text", text="工具执行无返回")]
+        else:
+            r = results[0]
+            text = json.dumps(r.content, ensure_ascii=False, default=str)
+            content = [types.TextContent(type="text", text=text)]
+        return types.CallToolResult(content=content)
+    except Exception as exc:  # noqa: BLE001
+        error = str(exc)[:500]
+        raise
+    finally:
+        _log_mcp_call(name, error, int((_time.time() - _t0) * 1000),
+                      client_ip, client_name, caller)
 
 
 server = Server(
