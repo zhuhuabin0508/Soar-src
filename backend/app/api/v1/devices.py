@@ -229,6 +229,16 @@ def _test_device_connection(device: Device) -> tuple[bool, int | None, int | Non
             return True, 200, info.get("latency_ms"), None, "online"
         except Exception as exc:  # noqa: BLE001
             return False, None, None, f"{type(exc).__name__}: {exc}", "abnormal"
+
+    # 内网资产测绘（Foeye3）：验证 Api-Token 并返回资产 / 端口总数
+    if auth_type == "foeye3":
+        try:
+            from app.core.foeye3_asset_sync import test_foeye3_connection
+
+            info = test_foeye3_connection(device, timeout=timeout, verify=verify)
+            return True, 200, info.get("latency_ms"), None, "online"
+        except Exception as exc:  # noqa: BLE001
+            return False, None, None, f"{type(exc).__name__}: {exc}", "abnormal"
     # none/oauth2/mtls: 此处仅做基础连通性探测，不附加复杂认证
 
     candidates = [f"{base_url}/health", base_url]

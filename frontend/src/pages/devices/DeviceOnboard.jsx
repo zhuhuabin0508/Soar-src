@@ -103,8 +103,8 @@ const RESP_INIT = {
   verifyTls: false,          // TLS 证书校验
 }
 
-// 使用平台根地址、不拼接业务路径的认证方式（天擎 ODP / 椒图云锁）
-const ROOT_URL_AUTH_TYPES = new Set(['tianqing', 'jiaotu'])
+// 使用平台根地址、不拼接业务路径的认证方式（天擎 ODP / 椒图云锁 / 内网测绘）
+const ROOT_URL_AUTH_TYPES = new Set(['tianqing', 'jiaotu', 'foeye3'])
 
 // 按所选能力构建步骤序列（能力步在设备信息之后动态插入）
 function buildSteps(caps) {
@@ -195,7 +195,7 @@ export default function DeviceOnboard() {
 
   // ===== 认证方式动态必填字段 =====
   const needUserPass = ['basic', 'qingteng'].includes(respForm.authType)
-  const needApiKey = ['api_key', 'bearer', 'sangfor_xdr', 'tianqing', 'jiaotu'].includes(respForm.authType)
+  const needApiKey = ['api_key', 'bearer', 'sangfor_xdr', 'tianqing', 'jiaotu', 'foeye3'].includes(respForm.authType)
   const needPassword = needUserPass || respForm.authType === 'tianqing'
   const needApiPath = !ROOT_URL_AUTH_TYPES.has(respForm.authType)
 
@@ -270,7 +270,9 @@ export default function DeviceOnboard() {
       if (needApiKey && !respForm.apiKey.trim()) {
         const msg = respForm.authType === 'tianqing'
           ? '请填写 AppKey'
-          : respForm.authType === 'jiaotu' ? '请填写授权码 Token' : '请填写 API Key'
+          : respForm.authType === 'jiaotu'
+            ? '请填写授权码 Token'
+            : respForm.authType === 'foeye3' ? '请填写测绘平台 Api-Token' : '请填写 API Key'
         toast.warning(msg); return false
       }
     }
@@ -897,6 +899,7 @@ function StepResponse({ form, onChange, needUserPass, needApiKey, apiUrl }) {
   const deviceIpError = validateSingleIP(form.deviceIp, '设备 IP')
   const isTianqing = form.authType === 'tianqing'
   const isJiaotu = form.authType === 'jiaotu'
+  const isFoeye3 = form.authType === 'foeye3'
   return (
     <div className="space-y-4">
       {/* 连接配置 */}
@@ -955,6 +958,7 @@ function StepResponse({ form, onChange, needUserPass, needApiKey, apiUrl }) {
                 // 天擎固定 grpc-web 端口 30081；椒图固定 443
                 if (v === 'tianqing') onChange({ authType: v, port: 30081, useHttps: true })
                 else if (v === 'jiaotu') onChange({ authType: v, port: 443, useHttps: true })
+                else if (v === 'foeye3') onChange({ authType: v, port: 443, useHttps: true })
                 else onChange({ authType: v })
               }} size="lg" block>
               {DEVICE_AUTH_TYPES.map((a) => <option key={a.value} value={a.value}>{a.label}</option>)}
@@ -981,6 +985,16 @@ function StepResponse({ form, onChange, needUserPass, needApiKey, apiUrl }) {
                 placeholder="粘贴原始 NGSOC Token（32 位）" autoComplete="off" />
               <div className="mt-1 text-xs text-muted-foreground">
                 系统会在每次请求时自动追加毫秒时间戳并做 SHA-256 签名，请勿填写已生成的时间戳 Token。
+              </div>
+            </div>
+          ) : isFoeye3 ? (
+            <div className="col-span-2">
+              <label className={labelCls}>Api-Token<span className="text-destructive">*</span></label>
+              <input type="password" className={inputCls} value={form.apiKey}
+                onChange={(e) => onChange({ apiKey: e.target.value })}
+                placeholder="粘贴测绘平台 Api-Token" autoComplete="off" />
+              <div className="mt-1 text-xs text-muted-foreground">
+                Api-Token 在测绘平台「修改密码」页面获取。
               </div>
             </div>
           ) : (
@@ -1024,6 +1038,11 @@ function StepResponse({ form, onChange, needUserPass, needApiKey, apiUrl }) {
         {isJiaotu && (
           <div className="mt-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
             椒图使用原始 NGSOC Token 认证，系统自动生成时间戳签名；同步入口在「资产发现 → 1.3 椒图云锁主机资产发现」。
+          </div>
+        )}
+        {isFoeye3 && (
+          <div className="mt-3 rounded-md border border-border bg-muted/40 px-3 py-2 text-xs text-muted-foreground">
+            内网测绘使用 Api-Token 认证；同步入口在「资产发现 → 1.1 内网资产测绘」。
           </div>
         )}
         {(form.authType === 'oauth2' || form.authType === 'mtls') && (

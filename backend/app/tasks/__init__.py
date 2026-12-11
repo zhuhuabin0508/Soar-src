@@ -16,6 +16,7 @@ from app.tasks.govcloud_sync_tasks import (
     sync_qingteng_hosts_task,
     sync_tianqing_endpoints_task,
 )
+from app.tasks.foeye3_asset_tasks import sync_foeye3_assets
 from app.tasks.xdr_taxonomy_tasks import enrich_xdr_threat_taxonomy
 from app.tasks.xdr_related_log_tasks import enrich_xdr_alert_context, fetch_alert_related_log
 from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
@@ -37,6 +38,7 @@ __all__ = [
     "import_govcloud_excel_task",
     "sync_qingteng_hosts_task",
     "sync_tianqing_endpoints_task",
+    "sync_foeye3_assets",
     "enrich_xdr_threat_taxonomy",
     "enrich_xdr_alert_context",
     "fetch_alert_related_log",

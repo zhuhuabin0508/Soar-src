@@ -25,6 +25,8 @@ const TYPE_ICONS = {
   tianqing_software: Package,
   jiaotu_host: Shield,
   jiaotu_asset: Boxes,
+  intranet_mapping_host: Server,
+  intranet_mapping_service: Network,
 }
 
 const SOURCE_ICONS = {
@@ -55,6 +57,8 @@ const HIDE_COLS = new Set([
   'extra', 'tianqing_device_id',
   // 椒图内部字段
   'jiaotu_device_id',
+  // 内网测绘内部字段
+  'foeye3_device_id',
 ])
 
 function cellText(v) {
@@ -536,8 +540,9 @@ export default function GovCloudAssets() {
   const isJiaotuHost = currentGroup?.code === 'jiaotu_host'
   const isJiaotuAsset = currentGroup?.code === 'jiaotu_asset'
   const isJiaotuApi = isJiaotuHost || isJiaotuAsset
+  const isIntranetMapping = currentGroup?.code === 'intranet_mapping'
   const hasModules = isQingtengAsset || isJiaotuAsset
-  const isApiSync = isQingtengApi || isTianqing || isTianqingSoftware || isJiaotuApi
+  const isApiSync = isQingtengApi || isTianqing || isTianqingSoftware || isJiaotuApi || isIntranetMapping
   const currentModuleLabel = currentTable?.modules?.find((m) => m.value === assetModule)?.label || ''
 
   const displayColumns = useMemo(() => {
@@ -893,6 +898,65 @@ export default function GovCloudAssets() {
     }
   }
 
+  // 内网资产测绘（Foeye3）异步同步：IP 资产 + 端口服务，前端轮询两批批次进度
+  async function handleIntranetMappingSync() {
+    const deviceIds = currentTable?.device_id ? [currentTable.device_id] : []
+    setSyncing(true)
+    setSyncProgress({ status: 'pending', phase: '派发任务', percent: 0 })
+    syncPollRef.current = true
+    let lastStatus = null
+    try {
+      const result = await govCloudApi.syncIntranetMapping({ deviceIds })
+      const batches = result?.batches || []
+      if (!batches.length) throw new Error('未创建同步批次')
+      const tracked = batches.flatMap((b) => [
+        { id: b.host_batch_id, name: b.device_name, kind: 'host' },
+        { id: b.service_batch_id, name: b.device_name, kind: 'service' },
+      ])
+      const final = await pollSyncBatches(
+        tracked.map((t) => () => govCloudApi.intranetMappingSyncStatus({ batchId: t.id })),
+        {
+          intervalMs: 3000,
+          timeoutMs: 30 * 60 * 1000,
+          onProgress: (statuses) => {
+            lastStatus = statuses.find((s) => ['pending', 'running'].includes(s.status))
+              || statuses[statuses.length - 1]
+            setSyncProgress(lastStatus)
+          },
+        },
+      )
+      if (!final) {
+        toast.info(`测绘资产同步仍在后台进行（${lastStatus?.percent ?? 0}%），可稍后刷新查看进度`)
+        return
+      }
+      const byDevice = new Map()
+      final.forEach((s, i) => {
+        const t = tracked[i]
+        const cur = byDevice.get(t.name) || {}
+        if (t.kind === 'host') cur.host = s
+        else cur.service = s
+        byDevice.set(t.name, cur)
+      })
+      byDevice.forEach((v, name) => {
+        if (v.host?.status === 'failed' || v.service?.status === 'failed') {
+          toast.error(`${name} 测绘同步失败：${v.service?.note || v.host?.note || '未知错误'}`)
+        } else {
+          toast.success(
+            `${name} 测绘同步完成：IP ${v.host?.live_count ?? 0} 条 / 端口服务 ${v.service?.live_count ?? 0} 条`,
+          )
+        }
+      })
+      setPage(1)
+      await load(1)
+    } catch (e) {
+      toast.error(e.message || '测绘资产同步失败')
+    } finally {
+      syncPollRef.current = false
+      setSyncing(false)
+      setSyncProgress(null)
+    }
+  }
+
   // 青藤组件异步同步：创建批次后轮询进度（phase/percent），完成后刷新列表
   async function handleComponentSync() {
     const deviceIds = currentTable?.device_id ? [currentTable.device_id] : []
@@ -1067,7 +1131,7 @@ export default function GovCloudAssets() {
                   : `导出${currentTable?.excel_name || ' CSV'}`}
             </Button>
           )}
-          {canEdit && sourceEnabled && (isQingteng || isQingtengComponent || isQingtengAsset || isTianqing || isTianqingSoftware || isJiaotuApi) ? (
+          {canEdit && sourceEnabled && (isQingteng || isQingtengComponent || isQingtengAsset || isTianqing || isTianqingSoftware || isJiaotuApi || isIntranetMapping) ? (
             <Button
               variant="primary"
               size="sm"
@@ -1082,9 +1146,11 @@ export default function GovCloudAssets() {
                       ? handleTianqingSoftwareSync
                       : isJiaotuApi
                         ? handleJiaotuSync
-                        : isQingtengAsset
-                          ? handleAssetModuleSync
-                          : isQingtengComponent ? handleComponentSync : handleSync
+                        : isIntranetMapping
+                          ? handleIntranetMappingSync
+                          : isQingtengAsset
+                            ? handleAssetModuleSync
+                            : isQingtengComponent ? handleComponentSync : handleSync
                   return handler()
                 }, 300)
               }}
@@ -1095,7 +1161,9 @@ export default function GovCloudAssets() {
                     ? '按已同步的天擎终端逐台拉取已安装软件清单（终端量大时耗时较长）'
                     : isJiaotuApi
                       ? '登录设备管理中配置的椒图平台，拉取主机清单与安装包 / 端口 / 进程等资产明细'
-                      : isQingtengAsset
+                      : isIntranetMapping
+                        ? '登录设备管理中配置的内网测绘平台，拉取 IP 资产与端口服务'
+                        : isQingtengAsset
                         ? '异步同步该设备的资产明细模块（当前 tab 有值时只同步该模块）'
                         : isQingtengComponent
                           ? '异步同步该青藤设备的组件清单（安装包 / 软件应用 / 数据库 / Jar 包 / Web 框架）'
@@ -1104,7 +1172,7 @@ export default function GovCloudAssets() {
             >
               {syncing ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RefreshCw className="h-3.5 w-3.5" />}
               {syncing
-                ? ((isQingtengComponent || isQingtengAsset || isTianqingSoftware || isJiaotuApi) && syncProgress?.percent != null
+                ? ((isQingtengComponent || isQingtengAsset || isTianqingSoftware || isJiaotuApi || isIntranetMapping) && syncProgress?.percent != null
                   ? `同步中 ${syncProgress.percent}%`
                   : '同步中')
                 : isTianqing
@@ -1113,11 +1181,13 @@ export default function GovCloudAssets() {
                     ? '同步天擎组件'
                     : isJiaotuApi
                       ? '同步椒图资产'
-                      : isQingtengAsset
+                      : isIntranetMapping
+                        ? '同步测绘资产'
+                        : isQingtengAsset
                         ? (currentModuleLabel ? `同步${currentModuleLabel}` : '同步资产明细')
                         : isQingtengComponent ? '同步组件' : `同步${currentTable?.excel_name || '青藤主机'}`}
             </Button>
-          ) : canImport && sourceEnabled && !isTianqing && !isTianqingSoftware && !isJiaotuApi ? (
+          ) : canImport && sourceEnabled && !isTianqing && !isTianqingSoftware && !isJiaotuApi && !isIntranetMapping ? (
             <Button
               variant="primary"
               size="sm"
@@ -1446,7 +1516,7 @@ export default function GovCloudAssets() {
               ) : items.length === 0 ? (
                 <div className="min-h-0 flex-1 overflow-auto">
                 <EmptyState
-                  icon={isQingteng ? Server : isQingtengComponent ? Package : isQingtengAsset ? Boxes : isTianqing ? Monitor : isTianqingSoftware ? Package : isJiaotuHost ? Shield : isJiaotuAsset ? Boxes : FileSpreadsheet}
+                  icon={isQingteng ? Server : isQingtengComponent ? Package : isQingtengAsset ? Boxes : isTianqing ? Monitor : isTianqingSoftware ? Package : isJiaotuHost ? Shield : isJiaotuAsset ? Boxes : isIntranetMapping ? Network : FileSpreadsheet}
                   title={keyword ? '未找到匹配的资产' : `${currentTable?.excel_name || '当前表'}暂无数据`}
                   description={
                     keyword
@@ -1463,7 +1533,9 @@ export default function GovCloudAssets() {
                                 ? (canEdit ? '点击同步按终端拉取已安装软件清单' : '等待管理员从天擎平台同步组件清单')
                                 : isJiaotuApi
                                   ? (canEdit ? '点击同步从椒图云锁拉取主机与资产明细' : '等待管理员从椒图云锁同步资产')
-                                  : (canEdit ? '请导入对应全量爬取 Excel（Sheet「原始数据」）' : '等待管理员导入全量爬取结果')
+                                  : isIntranetMapping
+                                    ? (canEdit ? '点击同步从内网测绘平台拉取 IP 资产与端口服务' : '等待管理员从内网测绘平台同步资产')
+                                    : (canEdit ? '请导入对应全量爬取 Excel（Sheet「原始数据」）' : '等待管理员导入全量爬取结果')
                   }
                   bordered
                   action={
@@ -1483,6 +1555,10 @@ export default function GovCloudAssets() {
                       <Button variant="primary" size="sm" disabled={syncing} onClick={handleJiaotuSync}>
                         <RefreshCw className="h-3.5 w-3.5" /> 同步椒图资产
                       </Button>
+                    ) : canEdit && isIntranetMapping ? (
+                      <Button variant="primary" size="sm" disabled={syncing} onClick={handleIntranetMappingSync}>
+                        <RefreshCw className="h-3.5 w-3.5" /> 同步测绘资产
+                      </Button>
                     ) : canEdit && isQingtengAsset ? (
                       <Button variant="primary" size="sm" disabled={syncing} onClick={handleAssetModuleSync}>
                         <RefreshCw className="h-3.5 w-3.5" /> {currentModuleLabel ? `同步${currentModuleLabel}` : '同步资产明细'}
@@ -1495,7 +1571,7 @@ export default function GovCloudAssets() {
                       <Button variant="primary" size="sm" disabled={syncing} onClick={handleSync}>
                         <RefreshCw className="h-3.5 w-3.5" /> 同步青藤主机
                       </Button>
-                    ) : canImport && !isTianqing && !isTianqingSoftware && !isJiaotuApi ? (
+                    ) : canImport && !isTianqing && !isTianqingSoftware && !isJiaotuApi && !isIntranetMapping ? (
                       <Button variant="primary" size="sm" onClick={() => setImportOpen(true)}>
                         <Upload className="h-3.5 w-3.5" /> 导入 Excel
                       </Button>

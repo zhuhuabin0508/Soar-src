@@ -44,6 +44,7 @@ from app.core.qingteng_component_search import search_components
 from app.core.qingteng_cve import query_cve_hosts
 from app.core.qingteng_realtime import REALTIME_MODULES, realtime_query
 from app.core.jiaotu_asset_sync import get_jiaotu_devices
+from app.core.foeye3_asset_sync import get_foeye3_devices
 from app.core.tianqing_asset_sync import get_tianqing_devices, sync_device_endpoints
 from app.core.timezone import beijing_now
 from app.database import get_db
@@ -79,6 +80,19 @@ from app.models.jiaotu_asset_item import (
     JIAOTU_MODULES,
     JiaotuAssetItem,
 )
+from app.models.foeye3_host import (
+    FOEYE3_HOST_EXPORT_FIELDS,
+    FOEYE3_HOST_FIELD_LABELS,
+    FOEYE3_HOST_FIELDS,
+    FOEYE3_HOST_LIST_FIELDS,
+    Foeye3HostAsset,
+)
+from app.models.foeye3_service import (
+    FOEYE3_SERVICE_FIELD_LABELS,
+    FOEYE3_SERVICE_FIELDS,
+    FOEYE3_SERVICE_LIST_FIELDS,
+    Foeye3ServiceAsset,
+)
 from app.models.jiaotu_host import (
     JIAOTU_HOST_FIELD_LABELS,
     JIAOTU_HOST_FIELDS,
@@ -105,6 +119,7 @@ from app.tasks.jiaotu_asset_tasks import (
     sync_jiaotu_assets,
     sync_jiaotu_assets_chunked,
 )
+from app.tasks.foeye3_asset_tasks import sync_foeye3_assets
 from app.tasks.tianqing_software_tasks import sync_tianqing_software
 
 logger = logging.getLogger(__name__)
@@ -151,6 +166,32 @@ RESOURCE_TYPES = {
             "instance_name", "inst_name", "ip_address", "floatip_address",
             "user_department", "applicant_department", "source_id",
         ),
+    },
+    # 内网资产测绘（Foeye3）：凭据来自设备管理（auth_type=foeye3）。
+    # resource_type 实际取值带设备维度：
+    #   "intranet_mapping_host:<设备ID>" / "intranet_mapping_service:<设备ID>"
+    "intranet_mapping_host": {
+        "label": "测绘 IP 资产",
+        "excel_name": "内网资产测绘 IP 资产",
+        "source_group": "intranet_mapping",
+        "filename_hints": (),
+        "search_fields": (
+            "ip", "state_label", "name", "mac", "city", "province",
+            "company", "business_app", "username", "computer_room",
+            "hostname", "website_title", "foeye3_device_name",
+        ),
+        "api_sync": True,
+    },
+    "intranet_mapping_service": {
+        "label": "测绘端口服务",
+        "excel_name": "内网资产测绘端口服务",
+        "source_group": "intranet_mapping",
+        "filename_hints": (),
+        "search_fields": (
+            "ip", "port", "protocol", "domain", "subdomain", "host",
+            "title", "server", "lastchecktime", "foeye3_device_name",
+        ),
+        "api_sync": True,
     },
     # 椒图云锁：凭据来自设备管理（auth_type=jiaotu），API 拉取主机与资产明细。
     # resource_type 实际取值带设备维度："jiaotu_host:<设备ID>" / "jiaotu_asset:<设备ID>"
@@ -245,13 +286,17 @@ RESOURCE_MODELS["qingteng_asset"] = QingtengAssetItem
 RESOURCE_MODELS["tianqing_software"] = TianqingSoftwareAsset
 RESOURCE_MODELS["jiaotu_host"] = JiaotuHostAsset
 RESOURCE_MODELS["jiaotu_asset"] = JiaotuAssetItem
+RESOURCE_MODELS["intranet_mapping_host"] = Foeye3HostAsset
+RESOURCE_MODELS["intranet_mapping_service"] = Foeye3ServiceAsset
 
-# 支持 "<类型>:<设备ID>" 后缀的资产类型（青藤 + 天擎 + 椒图）
+# 支持 "<类型>:<设备ID>" 后缀的资产类型（青藤 + 天擎 + 椒图 + 内网测绘）
 QINGTENG_DEVICE_TYPES = ("qingteng_host", "qingteng_component", "qingteng_asset")
 JIAOTU_DEVICE_TYPES = ("jiaotu_host", "jiaotu_asset")
+FOEYE3_DEVICE_TYPES = ("intranet_mapping_host", "intranet_mapping_service")
 DEVICE_DIMENSION_TYPES = (
     *QINGTENG_DEVICE_TYPES,
     *JIAOTU_DEVICE_TYPES,
+    *FOEYE3_DEVICE_TYPES,
     "tianqing_endpoint",
     "tianqing_software",
 )
@@ -267,9 +312,9 @@ SOURCE_GROUPS = {
     "intranet_mapping": {
         "label": "内网资产测绘",
         "index": "1.1",
-        "enabled": False,
+        "enabled": False,  # 实际启用状态按设备列表动态派生
         "sort_order": 2,
-        "description": "内网资产测绘结果，后续接入",
+        "description": "登录设备管理中配置的内网资产测绘平台（Foeye3），API 拉取 IP 资产与端口服务",
     },
     "qingteng_host": {
         "label": "青藤主机资产发现",
@@ -337,6 +382,7 @@ QT_EXPORT_TAIL_COLUMNS = ("source_id", "qingteng_device_name", "created_at", "up
 TQ_EXPORT_TAIL_COLUMNS = ("source_id", "tianqing_device_name", "created_at", "updated_at")
 # 椒图导出尾部业务列
 JT_EXPORT_TAIL_COLUMNS = ("source_id", "jiaotu_device_name", "created_at", "updated_at")
+F3_EXPORT_TAIL_COLUMNS = ("source_id", "foeye3_device_name", "created_at", "updated_at")
 
 
 def _keyword_clauses(model, meta: dict, kw: str) -> list:
@@ -428,6 +474,8 @@ def _device_filter(model, base: str, device_id: int | None):
         return model.tianqing_device_id == device_id
     if base in JIAOTU_DEVICE_TYPES and device_id is not None:
         return model.jiaotu_device_id == device_id
+    if base in FOEYE3_DEVICE_TYPES and device_id is not None:
+        return model.foeye3_device_id == device_id
     return None
 
 
@@ -565,6 +613,16 @@ def _columns(resource_type: str, module: str = "") -> list[dict]:
         return [
             {"key": k, "label": TIANQING_SOFTWARE_FIELD_LABELS.get(k, k)}
             for k in TIANQING_SOFTWARE_LIST_FIELDS
+        ]
+    if base == "intranet_mapping_host":
+        return [
+            {"key": k, "label": FOEYE3_HOST_FIELD_LABELS.get(k, k)}
+            for k in FOEYE3_HOST_LIST_FIELDS
+        ]
+    if base == "intranet_mapping_service":
+        return [
+            {"key": k, "label": FOEYE3_SERVICE_FIELD_LABELS.get(k, k)}
+            for k in FOEYE3_SERVICE_LIST_FIELDS
         ]
     cols = []
     for key in RESOURCE_EXCEL_FIELDS[base]:
@@ -1063,6 +1121,20 @@ def govcloud_meta(
     jiaotu_asset_tables = _api_device_group_tables(
         db, jiaotu_devices, "jiaotu_asset", "jiaotu_device_id", _jiaotu_module_tabs(),
     )
+    foeye3_devices = get_foeye3_devices(db)
+    foeye3_host_tables = _api_device_group_tables(
+        db, foeye3_devices, "intranet_mapping_host", "foeye3_device_id",
+    )
+    foeye3_service_tables = _api_device_group_tables(
+        db, foeye3_devices, "intranet_mapping_service", "foeye3_device_id",
+    )
+    # 同一设备两张表，卡片名补后缀便于区分
+    for t in foeye3_host_tables:
+        t["label"] = f"{t['label']} · IP资产"
+        t["excel_name"] = t["label"]
+    for t in foeye3_service_tables:
+        t["label"] = f"{t['label']} · 端口服务"
+        t["excel_name"] = t["label"]
     types = [
         _type_payload(code, meta)
         for code, meta in RESOURCE_TYPES.items()
@@ -1075,6 +1147,8 @@ def govcloud_meta(
     types.extend(tianqing_software_tables)
     types.extend(jiaotu_host_tables)
     types.extend(jiaotu_asset_tables)
+    types.extend(foeye3_host_tables)
+    types.extend(foeye3_service_tables)
     groups = []
     for gcode, gmeta in SOURCE_GROUPS.items():
         if gcode == "qingteng_host":
@@ -1091,6 +1165,9 @@ def govcloud_meta(
             tables, enabled = tianqing_tables, bool(tianqing_tables)
         elif gcode == "tianqing_software":
             tables, enabled = tianqing_software_tables, bool(tianqing_software_tables)
+        elif gcode == "intranet_mapping":
+            tables = [*foeye3_host_tables, *foeye3_service_tables]
+            enabled = bool(foeye3_devices)
         else:
             tables = [t for t in types if t.get("source_group") == gcode]
             enabled = bool(gmeta.get("enabled", True))
@@ -1108,6 +1185,8 @@ def govcloud_meta(
             **TIANQING_SOFTWARE_FIELD_LABELS,
             **JIAOTU_HOST_FIELD_LABELS,
             **JIAOTU_ASSET_FIELD_LABELS,
+            **FOEYE3_HOST_FIELD_LABELS,
+            **FOEYE3_SERVICE_FIELD_LABELS,
         },
     }
 
@@ -1121,6 +1200,7 @@ def govcloud_summary(
     qingteng_devices = get_qingteng_devices(db)
     tianqing_devices = get_tianqing_devices(db)
     jiaotu_devices = get_jiaotu_devices(db)
+    foeye3_devices = get_foeye3_devices(db)
     for gcode, gmeta in SOURCE_GROUPS.items():
         tables = []
         if gcode in QINGTENG_DEVICE_TYPES:
@@ -1139,6 +1219,22 @@ def govcloud_summary(
                 db, jiaotu_devices, "jiaotu_asset", "jiaotu_device_id", _jiaotu_module_tabs(),
             )
             groups.append(_group_payload(gcode, gmeta, tables, bool(jiaotu_devices)))
+            continue
+        if gcode == "intranet_mapping":
+            host_tables = _api_device_group_tables(
+                db, foeye3_devices, "intranet_mapping_host", "foeye3_device_id",
+            )
+            service_tables = _api_device_group_tables(
+                db, foeye3_devices, "intranet_mapping_service", "foeye3_device_id",
+            )
+            for t in host_tables:
+                t["label"] = f"{t['label']} · IP资产"
+                t["excel_name"] = t["label"]
+            for t in service_tables:
+                t["label"] = f"{t['label']} · 端口服务"
+                t["excel_name"] = t["label"]
+            tables = [*host_tables, *service_tables]
+            groups.append(_group_payload(gcode, gmeta, tables, bool(foeye3_devices)))
             continue
         if gcode == "tianqing_endpoint":
             tables = _api_device_group_tables(
@@ -1286,6 +1382,16 @@ def export_govcloud_assets(
         labels = JIAOTU_ASSET_FIELD_LABELS
         extra_col = "payload"
         tail = JT_EXPORT_TAIL_COLUMNS
+    elif base == "intranet_mapping_host":
+        fields = list(FOEYE3_HOST_EXPORT_FIELDS)
+        labels = FOEYE3_HOST_FIELD_LABELS
+        extra_col = "extra"
+        tail = F3_EXPORT_TAIL_COLUMNS
+    elif base == "intranet_mapping_service":
+        fields = list(FOEYE3_SERVICE_FIELDS)
+        labels = FOEYE3_SERVICE_FIELD_LABELS
+        extra_col = "extra"
+        tail = F3_EXPORT_TAIL_COLUMNS
     else:
         fields = RESOURCE_EXCEL_FIELDS[base]
         labels = FIELD_LABELS
@@ -1370,6 +1476,8 @@ def get_govcloud_asset(
     rec = db.query(model).filter(model.id == asset_id).first()
     if rec is None:
         raise HTTPException(status_code=404, detail="记录不存在")
+    if hasattr(rec, "to_dict_with_details"):
+        return rec.to_dict_with_details()
     return rec.to_dict()
 
 
@@ -2949,5 +3057,196 @@ def jiaotu_sync_status(
             .first()
         )
     if batch is None or not (batch.resource_type or "").startswith(tuple(f"{b}:" for b in JIAOTU_DEVICE_TYPES)):
+        raise HTTPException(status_code=404, detail="同步批次不存在")
+    return batch.to_dict()
+
+
+# ============================================================================
+# 内网资产测绘（Foeye3）资产异步同步（IP 资产 + 端口服务）
+# ============================================================================
+
+class IntranetMappingSyncRequest(BaseModel):
+    """测绘资产同步请求：不传 device_ids 同步全部已启用的测绘设备。"""
+
+    device_ids: list[int] = Field(default_factory=list, description="测绘设备 ID 列表（空 = 全部）")
+    mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+    limit: int = Field(
+        0, ge=0, le=100000,
+        description="仅同步前 N 条（0 = 全部；大于 0 时不做全量删除，供调试）",
+    )
+
+
+@router.post("/intranet-mapping/sync", status_code=202)
+def sync_intranet_mapping_assets(
+    payload: IntranetMappingSyncRequest,
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "edit")),
+) -> dict:
+    """异步触发内网测绘 IP 资产与端口服务同步（Celery 任务 + 批次进度轮询）。
+
+    - 每台设备创建两个 pending 批次：
+      ``intranet_mapping_host:<ID>`` / ``intranet_mapping_service:<ID>``；
+    - 同一设备已有 pending/running 批次时拒绝重复派发；
+    - 派发失败（Redis/Celery 未就绪）返回 503 并把批次置为 failed。
+    """
+    devices = get_foeye3_devices(db)
+    if payload.device_ids:
+        wanted = set(payload.device_ids)
+        devices = [d for d in devices if d.id in wanted]
+        missing = wanted - {d.id for d in devices}
+        if missing:
+            raise HTTPException(
+                status_code=404,
+                detail=f"测绘设备不存在或未启用: {sorted(missing)}，请到「设备管理」检查",
+            )
+    if not devices:
+        raise HTTPException(
+            status_code=400,
+            detail="没有已启用的测绘设备：请先在「设备管理」配置并启用内网资产测绘（Foeye3）设备",
+        )
+
+    import_mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    device_ids = [d.id for d in devices]
+    active_types = [
+        f"{base}:{did}" for base in FOEYE3_DEVICE_TYPES for did in device_ids
+    ]
+    active_query = db.query(GovCloudImportBatch).filter(
+        GovCloudImportBatch.resource_type.in_(active_types),
+        GovCloudImportBatch.status.in_(("pending", "running")),
+    )
+    stale_before = beijing_now() - timedelta(hours=24)
+    stale = active_query.filter(GovCloudImportBatch.created_at < stale_before).all()
+    if stale:
+        for b in stale:
+            b.status = "failed"
+            b.phase = "超时"
+            b.percent = 100
+            b.note = "同步任务超过 24 小时未完成，已标记失败"
+        db.commit()
+    active = active_query.filter(GovCloudImportBatch.created_at >= stale_before).all()
+    if active:
+        busy_ids = {
+            int(b.resource_type.split(":", 1)[-1])
+            for b in active
+            if b.resource_type.split(":", 1)[-1].isdigit()
+        }
+        name_by_id = {d.id: d.name for d in devices}
+        names = "、".join(name_by_id.get(i, str(i)) for i in sorted(busy_ids))
+        raise HTTPException(
+            status_code=409,
+            detail=f"设备 {names} 已有测绘资产同步任务在运行，请等待完成后再试",
+        )
+
+    now = beijing_now()
+    batches: list[tuple[Device, GovCloudImportBatch, GovCloudImportBatch]] = []
+    for dev in devices:
+        host_batch = _new_pending_sync_batch(
+            resource_type=f"intranet_mapping_host:{dev.id}",
+            filename=f"API同步测绘IP:{dev.name}",
+            import_mode=import_mode,
+            user_id=user.id,
+            now=now,
+        )
+        service_batch = _new_pending_sync_batch(
+            resource_type=f"intranet_mapping_service:{dev.id}",
+            filename=f"API同步测绘端口:{dev.name}",
+            import_mode=import_mode,
+            user_id=user.id,
+            now=now,
+        )
+        db.add(host_batch)
+        db.add(service_batch)
+        db.flush()
+        batches.append((dev, host_batch, service_batch))
+    db.commit()
+
+    task_id = ""
+    try:
+        task = sync_foeye3_assets.delay(device_ids, user.id, import_mode, payload.limit)
+        task_id = str(getattr(task, "id", "") or "")
+        for _dev, host_batch, service_batch in batches:
+            for batch in (host_batch, service_batch):
+                batch.stats = {**(batch.stats or {}), "task_id": task_id}
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("测绘资产同步任务派发失败: %s", exc)
+        for _dev, host_batch, service_batch in batches:
+            for batch in (host_batch, service_batch):
+                batch.status = "failed"
+                batch.phase = "派发失败"
+                batch.percent = 100
+                batch.note = f"异步任务派发失败（Redis/Celery 未就绪）: {exc}"[:2000]
+        db.commit()
+        raise HTTPException(
+            status_code=503,
+            detail="测绘资产同步任务派发失败，请确认后台任务服务（Celery worker）已启动",
+        ) from exc
+
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="sync",
+            resource_type="asset_discovery",
+            detail=(
+                f"intranet_mapping {import_mode} devices={device_ids} "
+                f"limit={payload.limit} task={task_id}"
+            ),
+            ip_address=get_client_ip(request) if request else None,
+            result="success",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("同步审计写入失败（忽略）: %s", exc)
+
+    return {
+        "mode": import_mode,
+        "limit": payload.limit,
+        "task_id": task_id,
+        "batches": [
+            {
+                "device_id": dev.id,
+                "device_name": dev.name,
+                "host_batch_id": host_batch.id,
+                "service_batch_id": service_batch.id,
+                "status": host_batch.status,
+            }
+            for dev, host_batch, service_batch in batches
+        ],
+    }
+
+
+@router.get("/intranet-mapping/sync/status")
+def intranet_mapping_sync_status(
+    batch_id: int | None = Query(None, description="批次 ID"),
+    device_id: int | None = Query(None, description="测绘设备 ID（取最近批次）"),
+    resource_type: str = Query(
+        "intranet_mapping_host",
+        description="intranet_mapping_host / intranet_mapping_service",
+    ),
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "view")),  # noqa: ARG001
+) -> dict:
+    """查询测绘资产同步批次进度（前端轮询）。"""
+    if batch_id is None and device_id is None:
+        raise HTTPException(status_code=400, detail="batch_id 与 device_id 至少传一个")
+    base = (
+        resource_type
+        if resource_type in FOEYE3_DEVICE_TYPES
+        else "intranet_mapping_host"
+    )
+    query = db.query(GovCloudImportBatch)
+    if batch_id is not None:
+        batch = query.filter(GovCloudImportBatch.id == batch_id).first()
+    else:
+        batch = (
+            query.filter(GovCloudImportBatch.resource_type == f"{base}:{device_id}")
+            .order_by(GovCloudImportBatch.id.desc())
+            .first()
+        )
+    if batch is None or not (batch.resource_type or "").startswith(
+        tuple(f"{b}:" for b in FOEYE3_DEVICE_TYPES)
+    ):
         raise HTTPException(status_code=404, detail="同步批次不存在")
     return batch.to_dict()
