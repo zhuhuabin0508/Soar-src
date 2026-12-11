@@ -10,7 +10,7 @@ import {
 import { assetsApi } from '../api/assets'
 import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
-import DataScopeHint, { useDataScopeSummary } from '../components/DataScopeHint'
+import { useDataScopeSummary } from '../hooks/useDataScopeSummary'
 import { inputCls, inputBaseCls, labelCls } from '../components/property/FormControls'
 import {
   PageContainer, PageHeader, Card, DataTable, Pagination, Badge, StatusBadge,
@@ -1569,8 +1569,6 @@ export default function AssetList() {
           />
         }
       />
-
-      <DataScopeHint summary={scopeSummary} className="mb-3" />
 
       {/* 工具栏：搜索 + 筛选触发（新增/导入/导出/刷新已上移至页面头部操作区） */}
       <Card className="mb-4">
