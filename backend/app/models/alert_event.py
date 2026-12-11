@@ -97,6 +97,34 @@ class AlertEvent(Base):
     direction_name = Column(String(16), default="", comment="方向中文：内到外/外到内等")
     protocol = Column(String(32), default="", comment="协议")
     xff_client_ip = Column(String(255), default="", comment="XFF 客户端 IP")
+
+    # ===== 应用层（HTTP）：URL / 域名 / 请求响应 =====
+    # URL / 域名 / 请求头取值来自被监控的请求，长度不受系统控制，用 TEXT（定长列会让整条告警入库失败）
+    url = Column(Text, default="", comment="完整请求 URL（协议://域名:端口/路径）")
+    http_uri = Column(Text, default="", comment="请求 URI（路径 + 查询串）")
+    domain = Column(Text, default="", comment="请求域名（设备未提供时从 URL 提取主机名）")
+    http_method = Column(String(16), default="", comment="HTTP 请求方法")
+    http_status = Column(Integer, default=-1, comment="HTTP 响应状态码（-1 未知）")
+    referer = Column(Text, default="", comment="HTTP Referer")
+    user_agent = Column(Text, default="", comment="HTTP User-Agent")
+    request_content_type = Column(Text, default="", comment="请求内容类型")
+    response_content_type = Column(Text, default="", comment="响应内容类型")
+    request_head = Column(Text, default="", comment="HTTP 请求头报文")
+    request_body = Column(Text, default="", comment="HTTP 请求体")
+    response_head = Column(Text, default="", comment="HTTP 响应头报文")
+    response_body = Column(Text, default="", comment="HTTP 响应体")
+    packet_data = Column(Text, default="", comment="原始数据包内容（非 HTTP 协议举证）")
+
+    # ===== 文件与恶意代码（设备上报的自由文本，长度不受系统控制，用 TEXT）=====
+    file_name = Column(Text, default="", comment="文件名称")
+    file_path = Column(Text, default="", comment="文件路径")
+    virus_name = Column(Text, default="", comment="病毒/恶意代码名称")
+
+    # ===== 登录 =====
+    # 登录用户名为登录请求中的输入值（如暴力破解尝试的账号），长度不受系统控制，用 TEXT
+    login_user = Column(Text, default="", comment="登录用户名")
+    login_type = Column(String(32), default="", comment="登录类型/协议")
+    login_success = Column(Integer, default=-1, comment="登录结果：1 成功 / 0 失败 / -1 未知")
     src_country = Column(String(128), default="", comment="源国家")
     src_province = Column(String(128), default="", comment="源省份")
     src_city = Column(String(128), default="", comment="源城市")
@@ -140,8 +168,12 @@ class AlertEvent(Base):
     created_at = Column(DateTime, default=beijing_now)
 
     # 组合索引：告警列表常用过滤（发生时间 + 等级 + 处置状态）
+    # 告警合并查询：同规则 + 同聚合键 + 时间窗内
+    # 分类/文件补全任务：按设备类型 + 入库时间扫描
     __table_args__ = (
         Index("ix_alert_events_occur_risk_deal", "occur_timestamp", "risk_level", "deal_status"),
+        Index("ix_alert_events_rule_agg_created", "alert_rule_id", "aggregation_key", "created_at"),
+        Index("ix_alert_events_device_type_created", "device_type", "created_at"),
     )
 
     def __repr__(self):

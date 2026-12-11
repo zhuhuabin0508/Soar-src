@@ -1122,7 +1122,7 @@ export default function TicketDetail() {
               {ticket.related_alert_id && (
                 <span className="flex items-center gap-1">
                   <Link2 className="h-3.5 w-3.5" />
-                  关联告警：<Link to={`/alerts?alert_id=${ticket.related_alert_id}`} onClick={(e) => { if (!guardNavPermission('alert', 'view', '告警列表')) e.preventDefault() }} className="text-primary hover:underline">#{ticket.related_alert_id}</Link>
+                  关联告警：<Link to={`/alerts?alert_id=${ticket.related_alert_id}`} onClick={(e) => { if (!guardNavPermission('alert', 'view', '安全告警分析')) e.preventDefault() }} className="text-primary hover:underline">#{ticket.related_alert_id}</Link>
                 </span>
               )}
             </div>

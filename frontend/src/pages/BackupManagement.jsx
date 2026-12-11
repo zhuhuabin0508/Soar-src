@@ -80,6 +80,7 @@ function TypeBadge({ type }) {
 }
 function ScopeBadge({ scope }) {
   if (!scope || scope === 'full') return <span className="rounded bg-secondary px-2 py-0.5 text-xs text-muted-foreground">全量</span>
+  if (scope === 'config') return <span className="rounded bg-secondary px-2 py-0.5 text-xs text-muted-foreground" title="不含设备原始日志、事件脊柱、解析失败队列的数据">仅配置数据</span>
   const mods = scope.split(',').filter(Boolean)
   return (
     <span className="inline-flex items-center gap-1 rounded bg-secondary px-2 py-0.5 text-xs text-muted-foreground" title={mods.join('、')}>
@@ -548,12 +549,18 @@ function StrategySection({ strategy, loading, saving, onSave, canEdit }) {
           <div>
             <label className="mb-1.5 block text-xs font-medium text-muted-foreground">保留天数</label>
             <input type="number" min={1} value={form.retention_days} onChange={(e) => setF('retention_days')(Number(e.target.value))} className="w-full rounded-md border border-border bg-secondary px-2.5 py-2 text-sm outline-none focus:border-primary" />
-            <p className="mt-1.5 text-xs text-muted-foreground">超过该天数的备份标记过期</p>
+            <p className="mt-1.5 text-xs text-muted-foreground">超过该天数的备份自动删除（记录与文件）</p>
+          </div>
+          <div>
+            <label className="mb-1.5 block text-xs font-medium text-muted-foreground">执行超时</label>
+            <input type="number" min={5} max={720} value={form.timeout_minutes} onChange={(e) => setF('timeout_minutes')(Number(e.target.value))} className="w-full rounded-md border border-border bg-secondary px-2.5 py-2 text-sm outline-none focus:border-primary" />
+            <p className="mt-1.5 text-xs text-muted-foreground">单次备份/恢复的最长执行时间（分钟，5–720）</p>
           </div>
           <div>
             <label className="mb-1.5 block text-xs font-medium text-muted-foreground">备份范围</label>
             <CompactSelect size="lg" block value={form.scope} onChange={(e) => setF('scope')(e.target.value)}>
-              <option value="full">全量备份</option>
+              <option value="config">仅配置数据（不含原始日志，体积小）</option>
+              <option value="full">全量备份（含原始日志）</option>
               <option value="agents,workflows,tools">核心业务（智能体/工作流/工具）</option>
             </CompactSelect>
           </div>
@@ -690,7 +697,7 @@ function CreateBackupModal({ onClose, onConfirm, onCompleted }) {
     try {
       const opts = {
         backup_type: 'manual', name: name.trim() || `backup_${ts}`, note: note.trim() || null,
-        scope: scope === 'partial' ? modules.join(',') : 'full',
+        scope: scope === 'partial' ? modules.join(',') : scope,
         storage_location: 'local', is_encrypted: isEncrypted,
       }
       const record = await onConfirm(opts)
@@ -737,10 +744,14 @@ function CreateBackupModal({ onClose, onConfirm, onCompleted }) {
             </div>
             <div>
               <label className="mb-1 block text-xs font-medium text-muted-foreground">备份类型</label>
-              <div className="grid grid-cols-2 gap-2">
+              <div className="grid grid-cols-3 gap-2">
                 <button type="button" onClick={() => setScope('full')} className={`rounded-md border p-2 text-left text-xs transition ${scope === 'full' ? 'border-primary bg-primary/10' : 'border-border hover:border-primary/50'}`}>
                   <div className="font-medium">全量备份</div>
                   <div className="text-xs text-muted-foreground">导出整个数据库</div>
+                </button>
+                <button type="button" onClick={() => setScope('config')} className={`rounded-md border p-2 text-left text-xs transition ${scope === 'config' ? 'border-primary bg-primary/10' : 'border-border hover:border-primary/50'}`}>
+                  <div className="font-medium">仅配置数据</div>
+                  <div className="text-xs text-muted-foreground">不含原始日志，体积小</div>
                 </button>
                 <button type="button" onClick={() => setScope('partial')} className={`rounded-md border p-2 text-left text-xs transition ${scope === 'partial' ? 'border-primary bg-primary/10' : 'border-border hover:border-primary/50'}`}>
                   <div className="font-medium">自定义备份</div>
@@ -879,7 +890,7 @@ function RestoreModal({ backup, onClose, onConfirm }) {
             <div><span className="text-muted-foreground">备份时间：</span>{fmtTime(backup.created_at)}</div>
             <div><span className="text-muted-foreground">文件大小：</span>{fmtSizeMB(backup.file_size_mb)}</div>
             <div><span className="text-muted-foreground">备份版本：</span>{backup.version || '-'}</div>
-            <div><span className="text-muted-foreground">备份范围：</span>{backup.scope === 'full' ? '全量' : backup.scope}</div>
+            <div><span className="text-muted-foreground">备份范围：</span>{backup.scope === 'full' ? '全量' : backup.scope === 'config' ? '仅配置数据' : backup.scope}</div>
             <div><span className="text-muted-foreground">创建者：</span>{backup.created_by || '-'}</div>
           </div>
         </div>

@@ -10,6 +10,8 @@ from app.api.v1 import (
     agent_files,
     alert_rule_groups,
     alert_rules,
+    alert_ops_rules,
+    alert_corrections,
     alerts,
     approvals,
     asset_templates,
@@ -23,6 +25,7 @@ from app.api.v1 import (
     deliverables,
     device_templates,
     devices,
+    disk_governance,
     duty,
     event_policies,
     event_spine,
@@ -117,6 +120,8 @@ api_router.include_router(notification_rules.router)
 api_router.include_router(ws.router)
 # 数据备份与恢复
 api_router.include_router(backup.router)
+# 磁盘管控（系统设置：按模块配置日志/数据自动清理规则）
+api_router.include_router(disk_governance.router)
 # 已封禁 IP 管理
 api_router.include_router(banned_ips.router)
 # 资产管理
@@ -155,6 +160,10 @@ api_router.include_router(alerts.router)
 api_router.include_router(alert_rules.router)
 # 告警规则分组（XDR 列表页左侧分组树面板）
 api_router.include_router(alert_rule_groups.router)
+# 威胁分析 - 运营规则（GPT 研判结论微调 / 告警白名单）
+api_router.include_router(alert_ops_rules.router)
+# 安全GPT分析结果人工纠正（澄清交互 → 经验规则生成 → 自动分类入库 → 后续分析调用）
+api_router.include_router(alert_corrections.router)
 # 轻量事件策略（过滤/抑制/标签/优先级，R2）
 api_router.include_router(event_policies.router)
 # 名单库（L4：LookupList，供 in_list / not_in_list 条件引用）

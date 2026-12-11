@@ -19,6 +19,7 @@ OUTPUT_MODE_CHAT = "chat"
 OUTPUT_MODE_SOC_DECISION = "soc_decision"
 OUTPUT_MODE_BAN_RISK_ANALYZE = "ban_risk_analyze"
 OUTPUT_MODE_TICKET_ANALYST = "ticket_analyst"
+OUTPUT_MODE_ALERT_COMPREHENSIVE = "alert_comprehensive"
 
 
 @dataclass
@@ -65,6 +66,7 @@ def resolve_output_mode(agent: Agent) -> str:
         OUTPUT_MODE_SOC_DECISION,
         OUTPUT_MODE_BAN_RISK_ANALYZE,
         OUTPUT_MODE_TICKET_ANALYST,
+        OUTPUT_MODE_ALERT_COMPREHENSIVE,
     ):
         return raw
     return OUTPUT_MODE_CHAT
@@ -195,6 +197,167 @@ def adapt_ban_risk_analyze(content: str) -> dict:
     if missing:
         raise AgentCallError(f"响应缺少必填字段: {', '.join(missing)}")
     return data
+
+
+_ALERT_RISK_LEVELS = ("严重", "高危", "中危", "低危", "信息")
+_ALERT_ENDPOINT_KEYS = ("ip", "port", "scope", "region", "asn", "carrier", "asset")
+_ALERT_EVIDENCE_TEXT_KEYS = ("asset", "threat_intel", "ban_status", "related_log")
+# 行为链 / 风险依据：对象数组，缺失时按空数组展示（旧结果与运营规则结果没有这些字段）
+_ALERT_CHAIN_KEYS = ("step", "action", "evidence")
+_ALERT_RISK_BASIS_KEYS = ("factor", "finding", "weight")
+_ALERT_MINDMAP_ASSET_KEYS = (
+    "type", "os", "hostname", "name", "network_permission", "criticality", "ip", "owner",
+)
+
+
+def _text_value(value) -> str:
+    """任意值 → 展示文本（对象/数组序列化，None → 空串）。"""
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list)):
+        try:
+            return json.dumps(value, ensure_ascii=False)
+        except (TypeError, ValueError):
+            return str(value)
+    return str(value).strip()
+
+
+def _object_list(raw, keys, limit: int) -> list[dict]:
+    """对象数组归一化：丢弃非对象项与字段全空的项，并截断到 limit。"""
+    items: list[dict] = []
+    if not isinstance(raw, list):
+        return items
+    for entry in raw:
+        if not isinstance(entry, dict):
+            continue
+        item = {key: _text_value(entry.get(key)) for key in keys}
+        if any(item.values()):
+            items.append(item)
+        if len(items) >= limit:
+            break
+    return items
+
+
+def adapt_alert_comprehensive(content: str) -> dict:
+    """告警综合分析契约适配器（alert_comprehensive）。
+
+    校验 XDR 安全GPT分析所需的 8 个必填字段，并把 evidence/mindmap
+    归一化为前端可直接渲染的固定键结构；缺失/非法抛 AgentCallError
+    交由分析任务重试，避免把错误结构落库。
+    """
+    from app.agent.output_adapt import _extract_json_object
+    from app.workflow.agent_client import AgentCallError
+
+    candidate = _extract_json_object(content)
+    if candidate is None:
+        candidate = (content or "").strip()
+    if not candidate:
+        raise AgentCallError("响应为空，无法解析 alert_comprehensive JSON")
+    try:
+        data = json.loads(candidate)
+    except (json.JSONDecodeError, TypeError) as exc:
+        snippet = candidate if len(candidate) <= 120 else f"{candidate[:120]}…"
+        raise AgentCallError(
+            f"响应 JSON 解析失败: {exc}（输出前120字符: {snippet!r}）"
+        ) from exc
+    if not isinstance(data, dict):
+        raise AgentCallError("响应不是 JSON 对象")
+
+    required = (
+        "verdict", "risk_level", "thinking", "narrative",
+        "sections", "summary", "evidence", "mindmap",
+    )
+    missing = [field for field in required if field not in data]
+    if missing:
+        raise AgentCallError(f"响应缺少必填字段: {', '.join(missing)}")
+
+    risk_level = _text_value(data.get("risk_level"))
+    if risk_level not in _ALERT_RISK_LEVELS:
+        raise AgentCallError(
+            f"risk_level 非法: {risk_level!r}（须为 {'/'.join(_ALERT_RISK_LEVELS)}）"
+        )
+    verdict = _text_value(data.get("verdict"))
+    narrative = _text_value(data.get("narrative"))
+    summary = _text_value(data.get("summary"))
+    thinking = _text_value(data.get("thinking"))
+    if not verdict or not narrative or not summary:
+        raise AgentCallError("verdict/narrative/summary 须为非空字符串")
+
+    raw_sections = data.get("sections")
+    if not isinstance(raw_sections, list) or not raw_sections:
+        raise AgentCallError("sections 须为非空数组")
+    sections: list[dict] = []
+    for item in raw_sections:
+        if isinstance(item, dict):
+            title = _text_value(item.get("title")) or "分析"
+            body = _text_value(item.get("content"))
+        elif isinstance(item, str):
+            title, body = "分析", item.strip()
+        else:
+            continue
+        if body:
+            sections.append({"title": title, "content": body})
+    if not sections:
+        raise AgentCallError("sections 须包含至少一个非空分析小节")
+
+    raw_evidence = data.get("evidence")
+    if not isinstance(raw_evidence, dict):
+        raise AgentCallError("evidence 须为对象")
+    evidence: dict = {}
+    for side in ("src", "dst"):
+        node = raw_evidence.get(side)
+        node = node if isinstance(node, dict) else {}
+        evidence[side] = {key: _text_value(node.get(key)) for key in _ALERT_ENDPOINT_KEYS}
+    for key in _ALERT_EVIDENCE_TEXT_KEYS:
+        evidence[key] = _text_value(raw_evidence.get(key))
+
+    raw_mindmap = data.get("mindmap")
+    if not isinstance(raw_mindmap, dict):
+        raise AgentCallError("mindmap 须为对象")
+    asset_raw = raw_mindmap.get("asset")
+    asset_raw = asset_raw if isinstance(asset_raw, dict) else {}
+    basic_raw = raw_mindmap.get("basic")
+    basic_raw = basic_raw if isinstance(basic_raw, dict) else {}
+    intel_raw = raw_mindmap.get("threat_intel")
+    intel_raw = intel_raw if isinstance(intel_raw, dict) else {}
+    periodic_raw = raw_mindmap.get("periodic")
+    periodic_raw = periodic_raw if isinstance(periodic_raw, dict) else {}
+    mindmap = {
+        "asset": {key: _text_value(asset_raw.get(key)) for key in _ALERT_MINDMAP_ASSET_KEYS},
+        "basic": {
+            "direction": _text_value(basic_raw.get("direction")),
+            "verdict": _text_value(basic_raw.get("verdict")),
+        },
+        "threat_intel": {"result": _text_value(intel_raw.get("result"))},
+        "periodic": {"result": _text_value(periodic_raw.get("result"))},
+    }
+
+    confidence = data.get("confidence")
+    if confidence is not None:
+        try:
+            confidence = float(confidence)
+            if confidence > 1:
+                confidence = confidence / 100 if confidence <= 100 else 1.0
+            confidence = max(0.0, min(1.0, confidence))
+        except (TypeError, ValueError):
+            confidence = None
+
+    return {
+        "headline": _text_value(data.get("headline")),
+        "verdict": verdict,
+        "risk_level": risk_level,
+        "confidence": confidence,
+        "thinking": thinking,
+        "narrative": narrative,
+        "root_cause": _text_value(data.get("root_cause")),
+        "attack_chain": _object_list(data.get("attack_chain"), _ALERT_CHAIN_KEYS, 8),
+        "sections": sections,
+        "risk_basis": _object_list(data.get("risk_basis"), _ALERT_RISK_BASIS_KEYS, 6),
+        "summary": summary,
+        "recommendation": _text_value(data.get("recommendation")),
+        "evidence": evidence,
+        "mindmap": mindmap,
+    }
 
 
 def _validate_reason_modules(reasons: list[str]) -> None:
@@ -416,12 +579,15 @@ async def invoke_agent(
         OUTPUT_MODE_SOC_DECISION,
         OUTPUT_MODE_BAN_RISK_ANALYZE,
         OUTPUT_MODE_TICKET_ANALYST,
+        OUTPUT_MODE_ALERT_COMPREHENSIVE,
     )
     system_prompt = _resolve_system_prompt(db, agent, override, for_decision=for_decision)
     executor = build_hermes_executor(
         db, agent, user, override=override, system_prompt=system_prompt
     )
-    _LINKAGE_CHANNELS = frozenset({"ban_workflow", "workflow", "workflow_ai_agent", "ticket_analyst"})
+    _LINKAGE_CHANNELS = frozenset({
+        "ban_workflow", "workflow", "workflow_ai_agent", "ticket_analyst", "alert_analysis",
+    })
     if channel in _LINKAGE_CHANNELS:
         from app.database import LinkageSessionLocal, close_db_session
 
@@ -460,6 +626,17 @@ async def invoke_agent(
 
     if output_mode == OUTPUT_MODE_BAN_RISK_ANALYZE:
         decision = adapt_ban_risk_analyze(final_text)
+        return AgentInvokeResult(
+            response=final_text,
+            messages=new_messages,
+            decision=decision,
+            raw=decision,
+            input_tokens=input_tokens,
+            output_tokens=output_tokens,
+        )
+
+    if output_mode == OUTPUT_MODE_ALERT_COMPREHENSIVE:
+        decision = adapt_alert_comprehensive(final_text)
         return AgentInvokeResult(
             response=final_text,
             messages=new_messages,

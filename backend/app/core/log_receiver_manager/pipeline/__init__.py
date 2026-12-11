@@ -22,6 +22,7 @@ from .preprocessors import (
     _coerce_payload,
     _unescape_qt_value,
     parse_qingteng_syslog,
+    parse_syslog_json,
     run_preprocessor_chain,
 )
 from .runner import PipelineRunner, get_default_config, run_pipeline_for_event
@@ -49,6 +50,7 @@ __all__ = [
     "get_default_config",
     "ReceiverSink",
     "parse_qingteng_syslog",
+    "parse_syslog_json",
     "_coerce_payload",
     "_unescape_qt_value",
     "run_preprocessor_chain",

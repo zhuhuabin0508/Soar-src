@@ -34,6 +34,8 @@ class Settings(BaseSettings):
     # 在途上限 0 表示不限制（低频封禁场景推荐，避免「实例建了却不跑完封禁」）
     WORKFLOW_TRIGGER_CONCURRENCY: int = 2
     WORKFLOW_INFLIGHT_LIMIT: int = 0
+    # 触发时效：超过该分钟数的历史告警不再研判（避免告警风暴后排队数小时才分析）
+    WORKFLOW_TRIGGER_MAX_ALERT_AGE_MINUTES: int = 30
     REDIS_URL: str = "redis://localhost:6379/0"
     CELERY_BROKER_URL: str = "redis://localhost:6379/0"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/0"
@@ -83,6 +85,22 @@ class Settings(BaseSettings):
     # 工单安全分析研判智能体（output_mode=ticket_analyst）；
     # 0 = 按名称「工单安全分析研判智能体」兜底解析，启动时幂等自动创建
     TICKET_ANALYST_AGENT_ID: int = 0
+    # 告警综合分析智能体（output_mode=alert_comprehensive）；
+    # 0 = 按名称「告警综合分析智能体」兜底解析，启动时幂等自动创建
+    ALERT_ANALYST_AGENT_ID: int = 0
+    # 告警入库后自动触发综合分析（替代旧「全部告警自动研判（仅分析）」）
+    ALERT_COMPREHENSIVE_AUTO_ENABLED: bool = True
+    # 自动分析的告警时效：超过该分钟数的历史告警不再自动分析
+    ALERT_ANALYSIS_MAX_ALERT_AGE_MINUTES: int = 30
+    # 同一告警 running 状态去重窗口：窗口内重复投递直接跳过
+    ALERT_ANALYSIS_DEDUP_MINUTES: int = 10
+    # GPT 分析前等待关联日志获取的最长阈值（秒）：日志返回立即分析，
+    # 超时后无论日志是否获取完整都自动开始分析；默认覆盖一轮周期拉取（2 分钟）
+    ALERT_ANALYSIS_LOG_WAIT_SECONDS: int = 120
+    # 告警默认自动合并：同攻击手法 + 同目标（忽略源 IP / 源端口）合并为一条，
+    # 规则未显式配置 alert_aggregation 时生效；关闭后仅使用规则级配置
+    ALERT_AUTO_MERGE_ENABLED: bool = True
+    ALERT_AUTO_MERGE_WINDOW_MINUTES: int = 30
 
     # ===== 跨系统文件接收服务 =====
     # 存储根目录：相对路径按 backend 目录解析；生产容器内即 /app/uploads/file_receive

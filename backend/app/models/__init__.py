@@ -7,9 +7,18 @@ from app.models.agent import Agent
 from app.models.agent_file import AgentFile
 from app.models.alert_event import AlertEvent
 from app.models.alert_handle_log import AlertHandleLog
+from app.models.alert_related_log import AlertRelatedLog
+from app.models.alert_agent_analysis import AlertAgentAnalysis
 from app.models.alert_rule import AlertRule
 from app.models.alert_rule_group import AlertRuleGroup
 from app.models.alert_rule_hit import AlertRuleHit
+from app.models.alert_ops_rule import AlertOpsRule
+from app.models.alert_correction import (
+    AlertCorrectionSession,
+    AlertCorrectionTurn,
+    AlertExperienceRule,
+    AlertExperienceRuleHit,
+)
 from app.models.event_analysis import EventAnalysisRun, EventEvidence
 from app.models.event_policy import EventPolicy, EventPolicyDecision
 from app.models.event_spine import EventSpine
@@ -239,9 +248,12 @@ __all__ = [
     "Deliverable",
     "AlertEvent",
     "AlertHandleLog",
+    "AlertRelatedLog",
+    "AlertAgentAnalysis",
     "AlertRule",
     "AlertRuleGroup",
     "AlertRuleHit",
+    "AlertOpsRule",
     "AnbotongWhitelist",
     "ParseStrategy",
     "ParseStrategyVersion",
@@ -274,4 +286,8 @@ __all__ = [
     "BanRecord",
     "MonitorLog",
     "AgentInvocationLog",
+    "AlertCorrectionSession",
+    "AlertCorrectionTurn",
+    "AlertExperienceRule",
+    "AlertExperienceRuleHit",
 ]

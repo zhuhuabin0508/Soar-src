@@ -16,6 +16,7 @@ import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
 import { confirm } from '../components/ConfirmDialog'
 import InfoTip from '../components/InfoTip'
 import { PillTabs } from '../components/ui'
+import DiskGovernancePanel from '../components/DiskGovernancePanel'
 import { validateIPExpression } from '../utils/ipValidation'
 import {
   Eye, Smartphone, Network, Bell, CheckSquare, Link2,
@@ -418,6 +419,9 @@ function SystemSettings() {
   const [webhookTesting, setWebhookTesting] = useState(false)
   const [webhookTestResult, setWebhookTestResult] = useState(null)
 
+  // 磁盘管控（面板自带保存按钮，这里只跟踪是否有未保存修改）
+  const [diskDirty, setDiskDirty] = useState(false)
+
   const canView = hasPermission('system_config', 'view')
   const canEdit = hasPermission('system_config', 'edit')
 
@@ -480,7 +484,7 @@ function SystemSettings() {
 
   const basicDirty = Object.keys(configs).some((k) => configs[k] !== origConfigs[k])
   const securityDirty = Object.keys(security).some((k) => security[k] !== origSecurity[k])
-  const dirty = activeTab === 'security' ? securityDirty : basicDirty
+  const dirty = activeTab === 'security' ? securityDirty : activeTab === 'disk' ? diskDirty : basicDirty
   const bypassGuard = useUnsavedChanges(dirty)
   const isSaving = activeTab === 'security' ? securitySaving : saving
   const tabError = activeTab === 'security' ? securityError : error
@@ -523,6 +527,7 @@ function SystemSettings() {
       if (!ok) return
     }
     setActiveTab(key)
+    if (activeTab === 'disk') setDiskDirty(false)
   }
 
   // 应用等保模板（需二次确认）
@@ -628,6 +633,7 @@ function SystemSettings() {
   const tabs = [
     { key: 'basic', label: '基础配置' },
     { key: 'security', label: '安全设置' },
+    { key: 'disk', label: '磁盘管控' },
   ]
 
   // 评分等级对应的样式类
@@ -657,9 +663,11 @@ function SystemSettings() {
             </span>
           )}
           <span className="text-xs text-muted-foreground">
-            {activeTab === 'security' ? '等保安全策略配置' : `平台级配置（共 ${Object.keys(configs).length} 项）`}
+            {activeTab === 'security' ? '等保安全策略配置' : activeTab === 'disk' ? '按模块配置日志与数据的自动清理规则' : `平台级配置（共 ${Object.keys(configs).length} 项）`}
           </span>
         </div>
+        {/* 磁盘管控面板自带保存/刷新按钮，不使用页头通用按钮 */}
+        {activeTab !== 'disk' && (
         <div className="flex items-center gap-2">
           <button type="button" onClick={handleRefresh} className="btn-secondary btn-sm">刷新</button>
           {canEdit && (
@@ -679,6 +687,7 @@ function SystemSettings() {
             </button>
           )}
         </div>
+        )}
       </header>
 
       {/* ===== Tab 栏 ===== */}
@@ -866,6 +875,11 @@ function SystemSettings() {
             </div>
           </div>
         ))}
+
+        {/* ===== 磁盘管控 Tab ===== */}
+        {activeTab === 'disk' && (
+          <DiskGovernancePanel canEdit={canEdit} onDirtyChange={setDiskDirty} />
+        )}
 
         {/* ===== 安全设置 Tab ===== */}
         {activeTab === 'security' && (

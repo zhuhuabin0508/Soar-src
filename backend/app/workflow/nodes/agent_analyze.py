@@ -9,7 +9,7 @@ from sqlalchemy.orm import Session
 from app.database import close_db_session
 from app.models.workflow_ban import WorkflowInstance
 from app.workflow import agent_client
-from app.workflow.trigger import record_agent_outcome
+from app.workflow.trigger import is_analysis_only, record_agent_outcome
 from .base import BaseNode, NodeResult
 
 
@@ -57,7 +57,12 @@ class AgentAnalyzeNode(BaseNode):
             "description": str(ctx.get("description") or "")[:800],
             "recommendation": str(ctx.get("recommendation") or "")[:800],
         }
+        # 释放会话后实例属性会过期，先取出研判所需的标量
         instance_id = instance.id
+        event_id = instance.alert_id
+        alert_uuid = instance.alert_uuid or ""
+        # 仅研判模式：分析完成后直接结束，跳过已封禁判断与封禁/审批分支
+        analysis_only = is_analysis_only(db)
         # 研判为分钟级外部 I/O，执行前释放 ORM 会话占用的连接
         db.commit()
         close_db_session(db)
@@ -67,8 +72,8 @@ class AgentAnalyzeNode(BaseNode):
                 alert_context,
                 instance_id=instance_id,
                 node_key=self.key,
-                event_id=instance.alert_id,
-                alert_uuid=instance.alert_uuid or "",
+                event_id=event_id,
+                alert_uuid=alert_uuid,
             )
         except agent_client.AgentCallError as exc:
             # 熔断统计：连续失败计数 +1（成功在下方清零）
@@ -82,8 +87,13 @@ class AgentAnalyzeNode(BaseNode):
         # 研判成功：清零连续失败计数 + 完整落库供审计复盘
         record_agent_outcome(ok=True)
         ctx["agent_decision"] = decision
-        return NodeResult(output={
+        output = {
             "ip": ip,
             "request_context": alert_context,
             "decision": decision,
-        })
+        }
+        if analysis_only:
+            ctx["analysis_only"] = True
+            ctx["final_result"] = "monitoring"
+            return NodeResult(output=output, next_key="result_sync")
+        return NodeResult(output=output)

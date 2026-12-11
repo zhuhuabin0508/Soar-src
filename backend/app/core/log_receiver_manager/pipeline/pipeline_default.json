@@ -1,5 +1,5 @@
 {
-  "preprocessors": ["json", "qingteng_syslog", "plain_message"],
+  "preprocessors": ["json", "qingteng_syslog", "syslog_json", "plain_message"],
   "parser": {},
   "filter": {
     "enabled": false,

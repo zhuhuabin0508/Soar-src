@@ -866,6 +866,14 @@ export const deliverablesApi = {
     return request(`/deliverables/categories/${id}`, { method: 'PUT', body: fd })
   },
   deleteCategory: (id) => request(`/deliverables/categories/${id}`, { method: 'DELETE' }),
+  // 批量删除目录：recursive=false 时目录非空则不删除，仅返回内容统计供二次确认；
+  // recursive=true 时递归删除目录下全部子目录和材料。返回 { deleted_categories, deleted_deliverables, not_found, has_children, category_count, deliverable_count }
+  batchDeleteCategories: (ids, recursive = false) =>
+    request('/deliverables/categories/batch-delete', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ ids, recursive }),
+    }),
   // 导出目录：递归打包该目录及所有子目录为 zip，保留目录结构
   // onProgress(percent, phase) 回调：phase='packing' 打包中 | 'downloading' 下载中
   // 返回 { count }

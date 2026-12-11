@@ -683,7 +683,7 @@ export default function IngestionMonitor() {
     { icon: Timer, label: '平均解析耗时', value: fmtNum(today?.avg_parse_ms), suffix: 'ms', delta: pctDelta(today?.avg_parse_ms, yesterday?.avg_parse_ms), trend },
   ]
 
-  // 模板维度统计表（点击行跳转告警列表按设备类型过滤）
+  // 模板维度统计表（点击行跳转安全告警分析按设备类型过滤）
   const strategyColumns = [
     { key: 'strategy_name', header: '模板名称', width: '260px', render: (r) => <span className="max-w-[240px] truncate font-medium" title={r.strategy_name}>{r.strategy_name}</span> },
     { key: 'device_type', header: '设备类型', width: '130px', render: (r) => <span className="text-muted-foreground">{r.device_type || '--'}</span> },
@@ -873,7 +873,7 @@ export default function IngestionMonitor() {
           )}
 
           {/* 模板维度统计表 */}
-          <Card title="模板维度统计" description="点击行查看该模板的告警明细（跳转告警列表）" className="p-0" bodyClassName="p-0">
+          <Card title="模板维度统计" description="点击行查看该模板的告警明细（跳转安全告警分析）" className="p-0" bodyClassName="p-0">
             <DataTable
               className="table-stagger"
               columns={strategyColumns}
@@ -881,7 +881,7 @@ export default function IngestionMonitor() {
               loading={loading}
               rowKey={(r) => (r.strategy_id == null ? 'none' : r.strategy_id)}
               onRowClick={(r) => {
-                if (!guardNavPermission('alert', 'view', '告警列表')) return
+                if (!guardNavPermission('alert', 'view', '安全告警分析')) return
                 if (r.device_type) navigate(`/alerts?device_type=${encodeURIComponent(r.device_type)}`)
                 else if (r.strategy_id == null) navigate('/alerts')
               }}

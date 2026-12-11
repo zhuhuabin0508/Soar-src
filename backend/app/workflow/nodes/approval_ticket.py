@@ -82,6 +82,7 @@ class ApprovalTicketNode(BaseNode):
             source_instance_id=instance.id,
             ban_source="approval",
             status="pending_approval",
+            ban_operator="system",
         )
         db.add(record)
         db.commit()

@@ -9,7 +9,7 @@
 
 XDR 风格扩展列：rule_group（分组树）/ stats_config（统计配置 JSON）/
 field_mapping（字段配置：静态值 / 字段映射 / 保留）/ alert_aggregation
-（告警侧聚合配置 JSON，null 不启用）/ draft（草稿，草稿不参与线上匹配）/
+（告警侧聚合配置 JSON，null 使用系统默认合并策略）/ draft（草稿，草稿不参与线上匹配）/
 last_test_passed_at（最近一次发布测试通过时间，发布门禁依据）。
 """
 from sqlalchemy import Column, DateTime, Integer, String, Text
@@ -53,9 +53,9 @@ class AlertRule(Base):
     # 字段配置 JSON（XDR 双控件）：{字段名: {"mode": "static|map|keep", "value": ...}}
     #   static=静态值（告警名称支持 {field} 变量插值）/ map=字段映射（值为解析字段名）/ keep=保留解析结果
     field_mapping = Column(Text, default="{}", comment="输出字段配置 JSON")
-    # 告警聚合配置 JSON（告警生成侧同键同窗合并；空串=不启用）：
+    # 告警聚合配置 JSON（告警生成侧同键同窗合并；空串=使用系统默认合并策略）：
     #   {"window": {"value": 30, "unit": "minute"}, "keys": ["src_ip", "threat_type"]}
-    alert_aggregation = Column(Text, default="", comment="告警聚合配置 JSON")
+    alert_aggregation = Column(Text, default="", comment="告警聚合配置 JSON（空=系统默认合并）")
     rule_group = Column(String(64), default="其他", comment="规则分组名（分组树管理，删除分组时移入「其他」）")
     draft = Column(Integer, default=0, index=True, comment="1 草稿（不参与线上匹配）/ 0 已发布")
     last_test_passed_at = Column(DateTime, nullable=True, comment="最近一次发布测试通过时间")

@@ -69,8 +69,8 @@ attck_technique、src_country、资产归属、description/recommendation 等
 - output_format：输出契约提醒
 
 # 只读约束
-- 只允许调用只读工具：query_banned_ip、get_threat_互联网、check_whitelist、search_assets、\
-calculate_ban_duration。
+- 只允许调用只读工具：query_banned_ip、get_threat_互联网_知道创宇ip_analysis、get_threat_内网、\
+check_whitelist、search_assets、calculate_ban_duration。
 - 禁止调用任何封禁、解除封禁、设备动作、写库类工具；不得声称已经执行封禁。
 
 # 研判步骤
@@ -78,7 +78,8 @@ calculate_ban_duration。
    并在 ban_plan 中说明现有封禁状态。
 2. 调用 check_whitelist(ip) 判断是否可信内网/白名单；命中白名单且无高危情报时优先 ignore 或 monitor，
    不得建议封禁。
-3. 调用 get_threat_互联网(ip) 获取恶意判定、标签、严重度、置信度；reasons 必须引用实际返回值。
+3. 调用 get_threat_互联网_知道创宇ip_analysis(ip) 获取外网 IP 的恶意判定、标签、严重度、置信度\
+（内网 IP 可调用 get_threat_内网(ip)）；reasons 必须引用实际返回值。
 4. 调用 search_assets(keyword=ip) 判断资产归属、关键程度与责任部门；关键资产或证据不足时需人工确认。
 5. 需要建议封禁时调用 calculate_ban_duration(region, violation_count, tags) 计算时长与等级；
    region 参考 src_country 或资产归属，无法确定时说明判断依据。

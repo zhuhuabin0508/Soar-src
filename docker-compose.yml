@@ -137,6 +137,9 @@ services:
       WORKFLOW_TRIGGER_CONCURRENCY: ${WORKFLOW_TRIGGER_CONCURRENCY:-2}
       # 0=不限制在途数（低频封禁优先保证下发成功）；风暴期可改为 12 等
       WORKFLOW_INFLIGHT_LIMIT: ${WORKFLOW_INFLIGHT_LIMIT:-0}
+      # 告警默认自动合并：同攻击手法 + 同目标（忽略源 IP / 源端口）
+      ALERT_AUTO_MERGE_ENABLED: ${ALERT_AUTO_MERGE_ENABLED:-true}
+      ALERT_AUTO_MERGE_WINDOW_MINUTES: ${ALERT_AUTO_MERGE_WINDOW_MINUTES:-30}
       # 卡死时输出 C 层/全线程堆栈，便于定位阻塞点
       PYTHONFAULTHANDLER: "1"
       # ===== XDR 开放性 OpenAPI（query_xdr_openapi 工具使用；真实值在 .env.dev）=====
@@ -184,9 +187,24 @@ services:
       - ./backend/app:/app/app
       # IP地址库等异步导入任务需读取 backend 保存的上传文件（uploads 卷共享）
       - uploads:/app/uploads
+      # 定时备份任务在 Worker 中执行，需写入 backend 的备份目录（backups 卷共享）
+      - backups:/app/backups
     environment:
       PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+      # 出站代理：与 backend-dev 保持一致。镜像内烘焙的是 http://127.0.0.1:8999，
+      # 在容器内指向自身会直接连接失败（威胁情报等 HTTP 工具报 All connection attempts failed），
+      # 必须覆盖为宿主机代理地址。
+      HTTP_PROXY: ${OUTBOUND_HTTP_PROXY-http://172.19.0.1:8999}
+      HTTPS_PROXY: ${OUTBOUND_HTTPS_PROXY-http://172.19.0.1:8999}
+      NO_PROXY: ${OUTBOUND_NO_PROXY-localhost,127.0.0.1,postgres,redis}
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-soar}
+      # 与 backend-dev 一致的数据库连接参数（pg_dump / psql 使用）：定时备份在本 Worker
+      # 中执行，缺少这些变量时导出命令会连到容器自身而不是数据库
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_HOST: postgres
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-soar}
       REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
       CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
       CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/1

@@ -21,48 +21,32 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     "bigscreen2": ["view"],
     "approval": ["view", "approve", "delete"],
     "chat": ["view", "execute"],
-    # 智能体编排
+    # 告警自动封禁工作流（实例管理 / 封禁审批 / 封禁工作台 / 安博通黑名单 / 触发规则）
+    # view=查看（工作台/黑名单/详情）、edit=编辑（封禁/解封/同步/规则）、export=CSV 导出、delete=删除记录
+    "ban_workflow": ["view", "edit", "export", "delete", "import"],
+    # 工作室（应用 / 技能库 / 工具 / 知识库；工作流拆分为「工作流列表」「工作流编排」两个子模块）
     "agent": ["view", "edit", "delete", "execute"],
     "workflow_list": ["view", "edit", "delete", "execute", "import"],
     "workflow_editor": ["view", "edit"],
     "skill": ["view", "edit", "delete", "import", "export"],
     "tool": ["view", "edit", "delete", "execute", "import", "export"],
     "knowledge_base": ["view", "edit", "delete", "export"],
-    # 资源管理
+    # 威胁分析（安全告警分析 / 运营规则）
+    "alert": ["view", "export", "handle"],
+    # 运营规则（GPT 研判结论微调 / 告警白名单）
+    "alert_ops_rule": ["view", "edit"],
+    # 资源管理（资产管理拆分为「资产总览」「资产清单」「类型模板」「资产发现」四个子模块）
     "asset_overview": ["view"],
     "asset_list": ["view", "edit", "delete", "import", "export"],
     "asset_templates": ["view", "edit", "delete", "import", "export"],
     "asset_discovery": ["view", "edit", "import", "export"],
     "deliverable": ["view", "edit", "delete", "export"],
+    # IP地址库（独立菜单项：4 库 IPv4 数据源查询/导入）
+    "ip_library": ["view", "import", "export"],
     # 报告中心（模板库 / 配置 / 运行 / 审核发布）
     # view=查看模板与报告、edit=编辑模板与配置、execute=触发运行、
     # publish=发布模板/配置/审核通过并归档、export=下载报告文件、delete=删除
     "report": ["view", "edit", "delete", "execute", "publish", "export"],
-    # IP地址库（独立菜单项：4 库 IPv4 数据源查询/导入）
-    "ip_library": ["view", "import", "export"],
-    # 连接配置（设备对接下含：设备列表 / 解析策略 / 告警列表 / 入库监控）
-    "llm_config": ["view", "edit", "delete"],
-    "device": ["view", "edit", "import", "export"],
-    "strategy": ["view", "edit", "delete", "import", "export"],
-    "alert": ["view", "export", "handle"],
-    "alert_rule": ["view", "edit", "import", "export"],
-    "monitor": ["view", "edit"],
-    # 运行监控
-    # export=日志中心批量导出（前端基于已授权的 view 数据生成 CSV）
-    "execution": ["view", "export"],
-    "notification": ["view", "edit"],
-    # 告警自动封禁工作流（实例管理 / 封禁审批 / 封禁工作台 / 安博通黑名单 / 触发规则）
-    # view=查看（工作台/黑名单/详情）、edit=编辑（封禁/解封/同步/规则）、export=CSV 导出、delete=删除记录
-    "ban_workflow": ["view", "edit", "export", "delete", "import"],
-    # 系统管理
-    "user": ["view", "edit", "delete", "import", "export"],
-    "role": ["view", "edit", "delete"],
-    "feedback": ["view", "edit", "delete"],
-    "system_config": ["view", "edit"],
-    "system_monitor": ["view"],
-    "audit_log": ["view", "export"],
-    # API 开放（应用/密钥/授权管理 + 调用监控）
-    "open_api": ["view", "edit"],
     # 运营管理（值班管理拆分为二级权限：人员/值班表/请假/调班/大屏）
     "duty_member": ["view", "edit", "delete", "import"],
     "duty_schedule": ["view", "edit", "delete", "export"],
@@ -77,9 +61,28 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     "ticket_config": ["view", "edit"],
     # 跨系统文件接收（来源管理、接收记录、下载）
     "file_receive": ["view", "download", "delete", "manage"],
+    # 连接配置（设备对接下含：设备列表 / 解析模板 / 告警规则 / 入库监控）
+    "llm_config": ["view", "edit", "delete"],
+    "device": ["view", "edit", "import", "export"],
+    "strategy": ["view", "edit", "delete", "import", "export"],
+    "alert_rule": ["view", "edit", "import", "export"],
+    "monitor": ["view", "edit"],
+    # 运行监控
+    # export=日志中心批量导出（前端基于已授权的 view 数据生成 CSV）
+    "execution": ["view", "export"],
+    "notification": ["view", "edit"],
+    # 系统管理
+    "user": ["view", "edit", "delete", "import", "export"],
+    "role": ["view", "edit", "delete"],
+    "feedback": ["view", "edit", "delete"],
+    "system_config": ["view", "edit"],
+    "system_monitor": ["view"],
+    "audit_log": ["view", "export"],
+    # API 开放（应用/密钥/授权管理 + 调用监控）
+    "open_api": ["view", "edit"],
 }
 
-# 模块中文标签（前端展示用）
+# 模块中文标签（前端展示用；模块名与侧边栏菜单名保持一致）
 MODULE_LABELS: dict[str, str] = {
     # 运营中心
     "dashboard": "运营大屏",
@@ -87,40 +90,25 @@ MODULE_LABELS: dict[str, str] = {
     "bigscreen2": "盾立方指挥大屏",
     "approval": "工作台",
     "chat": "对话",
-    # 智能体编排
+    "ban_workflow": "封禁工作流",
+    # 工作室
     "agent": "智能体",
     "workflow_list": "工作流列表",
     "workflow_editor": "工作流编排",
-    "skill": "技能",
+    "skill": "技能库",
     "tool": "工具",
     "knowledge_base": "知识库",
+    # 威胁分析
+    "alert": "安全告警分析",
+    "alert_ops_rule": "运营规则",
     # 资源管理
     "asset_overview": "资产总览",
     "asset_list": "资产清单",
     "asset_templates": "类型模板",
     "asset_discovery": "资产发现",
     "deliverable": "材料管理",
-    "report": "报告中心",
     "ip_library": "IP地址库",
-    # 连接配置（设备对接下含：设备列表 / 解析策略 / 告警列表 / 入库监控）
-    "llm_config": "模型设置",
-    "device": "设备对接",
-    "strategy": "解析策略",
-    "alert": "告警列表",
-    "alert_rule": "告警规则",
-    "monitor": "入库监控",
-    # 运行监控
-    "execution": "日志中心",
-    "notification": "通知中心",
-    "ban_workflow": "封禁工作流",
-    # 系统管理
-    "user": "用户管理",
-    "role": "角色管理",
-    "feedback": "反馈管理",
-    "system_config": "系统设置",
-    "system_monitor": "系统监控",
-    "audit_log": "审计日志",
-    "open_api": "API开放",
+    "report": "报告中心",
     # 运营管理（值班管理二级权限）
     "duty_member": "值班人员",
     "duty_schedule": "值班表",
@@ -132,6 +120,23 @@ MODULE_LABELS: dict[str, str] = {
     "ticket_monitor": "工单监控大屏",
     "ticket_config": "工单配置",
     "file_receive": "文件接收",
+    # 连接配置（设备对接下含：设备列表 / 解析模板 / 告警规则 / 入库监控）
+    "llm_config": "模型设置",
+    "device": "设备对接",
+    "strategy": "解析模板",
+    "alert_rule": "告警规则",
+    "monitor": "入库监控",
+    # 运行监控
+    "execution": "日志中心",
+    "notification": "通知中心",
+    # 系统管理
+    "user": "用户管理",
+    "role": "角色管理",
+    "feedback": "反馈管理",
+    "system_config": "系统设置",
+    "system_monitor": "系统监控",
+    "audit_log": "审计日志",
+    "open_api": "API开放",
 }
 
 # 动作中文标签
@@ -184,6 +189,7 @@ def migrate_permissions(
     perms: dict[str, list[str]] | None,
     *,
     grant_new_actions: bool = True,
+    grant_alert_ops_rule: bool | None = None,
 ) -> dict[str, list[str]]:
     """把旧版权限矩阵迁移到新结构（保留已有动作，去重）。
 
@@ -196,9 +202,14 @@ def migrate_permissions(
     - ``grant_new_actions``：仅在启动升级迁移时为存量角色补新增的细粒度动作
       （alert_rule / chat execute / import / export）；运行期鉴权与角色新增/编辑时应传 False，
       避免管理员取消勾选导入/导出后被自动补回
+    - ``grant_alert_ops_rule``：运营规则是细粒度动作之后新增的模块，由启动迁移单独记一次性
+      标记控制（已做过细粒度动作迁移的库不再进入 ``grant_new_actions``）；缺省跟随
+      ``grant_new_actions``
     """
     if not perms:
         return {}
+    if grant_alert_ops_rule is None:
+        grant_alert_ops_rule = grant_new_actions
     result = {k: list(v) for k, v in perms.items()}
 
     for old_mod, new_mods in _LEGACY_MODULE_MIGRATION.items():
@@ -250,6 +261,10 @@ def migrate_permissions(
     if grant_new_actions:
         # 告警规则沿用告警列表的查看权限（自定义角色兼容，避免菜单可见但接口 403）
         _inherit_module_actions(result, "alert_rule", "alert")
+    if grant_alert_ops_rule:
+        # 运营规则沿用告警规则的查看/编辑权限（存量角色升级后菜单与接口一致）
+        _inherit_module_actions(result, "alert_ops_rule", "alert_rule")
+    if grant_new_actions:
         # 对话执行沿用智能体执行权限：保留只读角色查看历史，但不允许发起对话
         chat_actions = result.get("chat")
         if chat_actions and "execute" not in chat_actions and "execute" in (result.get("agent") or []):
@@ -326,6 +341,7 @@ DEFAULT_ROLES: list[dict[str, Any]] = [
             "notification": ["view"],
             "alert": ["view", "export", "handle"],
             "alert_rule": ["view", "edit", "import", "export"],
+            "alert_ops_rule": ["view", "edit"],
             "monitor": ["view"],
             "feedback": ["view"],
             "system_monitor": ["view"],
@@ -370,6 +386,7 @@ DEFAULT_ROLES: list[dict[str, Any]] = [
             "notification": ["view"],
             "alert": ["view", "export"],
             "alert_rule": ["view", "export"],
+            "alert_ops_rule": ["view"],
             "monitor": ["view"],
             "feedback": ["view"],
             "system_monitor": ["view"],

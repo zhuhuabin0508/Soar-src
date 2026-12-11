@@ -47,6 +47,11 @@ class EventTriggerNode(BaseNode):
         # ip 取 src_ip 第一个外网 IP，若无外网 IP 则取第一个
         public_ips = [ip for ip in src_ips if _is_public_ip(ip)]
         ip = (public_ips or src_ips or [""])[0]
+        # 合并进来的源 IP 由触发器按「告警 uuid#源 IP」单独建实例，处置目标是该源 IP 本身；
+        # 普通实例仍取告警 src_ip 的首个公网 IP
+        merged_ip = "#" in str(instance.alert_uuid or "")
+        if merged_ip and str(instance.src_ip or "") in src_ips:
+            ip = str(instance.src_ip)
 
         variables = {
             "ip": ip,
@@ -88,4 +93,5 @@ class EventTriggerNode(BaseNode):
             "recommendation": alert.recommendation or "",
         }
         ctx.update(variables)
-        return NodeResult(output={"variables": variables, "src_ip_list": src_ips, "is_public": bool(public_ips)})
+        return NodeResult(output={"variables": variables, "src_ip_list": src_ips,
+                                 "is_public": _is_public_ip(ip) if merged_ip else bool(public_ips)})

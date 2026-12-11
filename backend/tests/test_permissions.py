@@ -25,6 +25,7 @@ from sqlalchemy.pool import StaticPool
 from app.core.permissions import (
     ACTION_LABELS,
     DEFAULT_ROLES,
+    MODULE_LABELS,
     PERMISSION_MODULES,
     migrate_permissions,
 )
@@ -256,3 +257,38 @@ def test_new_action_grants_only_during_upgrade():
     )
     assert "duty" not in legacy and "duty_member" in legacy
     assert "bogus" not in legacy["asset_list"]
+
+
+def test_alert_ops_rule_granted_once_after_granular_migration():
+    # 已做过细粒度动作迁移的库：仅补运营规则（沿用告警规则权限），不回补导入/导出
+    migrated = migrate_permissions(
+        {"alert_rule": ["view", "edit", "import", "export"], "asset_list": ["view"]},
+        grant_new_actions=False,
+        grant_alert_ops_rule=True,
+    )
+    assert migrated["alert_ops_rule"] == ["view", "edit"]
+    assert "export" not in migrated["asset_list"]
+
+    # 运行期不补权，否则管理员无法取消运营规则授权
+    runtime = migrate_permissions(
+        {"alert_rule": ["view", "edit"]}, grant_new_actions=False,
+    )
+    assert "alert_ops_rule" not in runtime
+
+    # 显式配置不被覆盖
+    explicit = migrate_permissions(
+        {"alert_rule": ["view", "edit"], "alert_ops_rule": ["view"]},
+        grant_alert_ops_rule=True,
+    )
+    assert explicit["alert_ops_rule"] == ["view"]
+
+
+def test_permission_definitions_are_consistent():
+    # 模块、中文名、动作标签三者齐全，默认角色只引用已注册的模块与动作
+    assert set(MODULE_LABELS) == set(PERMISSION_MODULES)
+    used_actions = {a for actions in PERMISSION_MODULES.values() for a in actions}
+    assert used_actions <= set(ACTION_LABELS)
+    for role in DEFAULT_ROLES:
+        for mod, actions in role["permissions"].items():
+            assert mod in PERMISSION_MODULES, mod
+            assert set(actions) <= set(PERMISSION_MODULES[mod]), mod

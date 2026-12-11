@@ -137,6 +137,9 @@ class BanRecord(Base):
     ban_device = Column(String(255), nullable=True, comment="封禁设备（工单同步时填写的设备信息）")
     # pending_sync（导入待同步）/ pending_approval / active / expired / unbanned / cancelled
     status = Column(String(20), nullable=False, default="active", index=True)
+    # 封禁操作人账号：手动/导入/工单同步记录发起账号，自动封禁记录 system，
+    # 审批封禁记录审批人账号（历史记录为空）
+    ban_operator = Column(String(64), nullable=True, comment="封禁操作人账号")
     unban_reason = Column(Text, nullable=True)
     unban_operator = Column(String(64), nullable=True)
     unban_time = Column(DateTime, nullable=True)

@@ -63,6 +63,7 @@ import ReceiverList from './pages/logcollect/ReceiverList'
 import SourceEntryList from './pages/logcollect/SourceEntryList'
 import SourceEntryDetail from './pages/logcollect/SourceEntryDetail'
 import AlertList from './pages/AlertList'
+import AlertOpsRules from './pages/AlertOpsRules'
 import AlertRules from './pages/AlertRules'
 import EventPolicies from './pages/EventPolicies'
 import LookupLists from './pages/LookupLists'
@@ -234,7 +235,9 @@ const router = createBrowserRouter([
           { path: '/strategies/new', element: <RequirePermission perm={['strategy', 'view']} label="解析模板"><StrategyEdit /></RequirePermission> },
           { path: '/strategies/:id/edit', element: <RequirePermission perm={['strategy', 'view']} label="解析模板"><StrategyEdit /></RequirePermission> },
           // 告警接入 - 告警列表 / 告警规则 / 解析入库监控
-          { path: '/alerts', element: <RequirePermission perm={['alert', 'view']} label="告警列表"><AlertList /></RequirePermission> },
+          // 威胁分析 - 安全告警分析 / 运营规则（GPT 研判结论微调、告警白名单）
+          { path: '/alerts', element: <RequirePermission perm={['alert', 'view']} label="安全告警分析"><AlertList /></RequirePermission> },
+          { path: '/alert-ops-rules', element: <RequirePermission perm={['alert_ops_rule', 'view']} label="运营规则"><AlertOpsRules /></RequirePermission> },
           { path: '/alert-rules', element: <RequirePermission perm={['alert_rule', 'view']} label="告警规则"><AlertRules /></RequirePermission> },
           { path: '/alert-rules/new', element: <RequirePermission perm={['alert_rule', 'view']} label="告警规则"><AlertRuleEditPage /></RequirePermission> },
           { path: '/alert-rules/:id/edit', element: <RequirePermission perm={['alert_rule', 'view']} label="告警规则"><AlertRuleEditPage /></RequirePermission> },

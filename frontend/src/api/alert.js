@@ -24,6 +24,9 @@ export const alertApi = {
   // 顶部统计卡片
   stats: () => request('/alerts/stats'),
 
+  // 列头统计：按当前筛选统计某字段取值分布（filters 同 list，另含 field_filters）
+  fieldStats: (field, filters = {}) => request(`/alerts/field-stats${_qs({ field, ...filters })}`),
+
   // CSV 导出（按当前筛选，POST body；返回 Blob）
   async export(filters = {}) {
     const token = localStorage.getItem('soar_token')
@@ -56,10 +59,27 @@ export const alertApi = {
   // 处置时间线
   handleLogs: (id) => request(`/alerts/${id}/handle-logs`),
 
-  // P4 分析溯源：按事件还原 run → 证据 → 结论时间线
-  analysisTimeline: (id) => request(`/event-analysis/events/${id}/timeline`),
-  // P4 分析包导出（JSON 下载地址，用于浏览器直接打开）
-  analysisExportUrl: (id) => `/api/v1/event-analysis/events/${id}/export`,
+  // 安全GPT综合分析：查询 / 手动触发
+  agentAnalysis: (id) => request(`/alerts/${id}/agent-analysis`),
+  analyzeAgent: (id) => request(`/alerts/${id}/agent-analysis`, { method: 'POST' }),
+}
+
+// 安全GPT分析结果人工纠正：结构化纠正 → 澄清问答 → 生成经验规则（记录含完整交互过程）
+export const alertCorrectionApi = {
+  list: (id) => request(`/alerts/${id}/corrections`),
+  // body: { error_description, correct_verdict, risk_level, disposal, error_fields[] }
+  create: (id, body) => request(`/alerts/${id}/corrections`, { method: 'POST', body }),
+  // body: { answers: [{ question, answer }], retry }
+  answer: (id, sessionId, body) => request(`/alerts/${id}/corrections/${sessionId}/answers`, { method: 'POST', body }),
+  cancel: (id, sessionId) => request(`/alerts/${id}/corrections/${sessionId}/cancel`, { method: 'POST' }),
+}
+
+// 经验规则 API：人工纠正沉淀的规则；library = ops_rule（运营规则库）/ knowledge（知识库）
+export const alertExperienceRuleApi = {
+  // params: { library, keyword, page, page_size }；返回 items / total / stats（调用效果统计）
+  list: (params = {}) => request(`/alert-experience-rules${_qs(params)}`),
+  hits: (id) => request(`/alert-experience-rules/${id}/hits`),
+  toggle: (id) => request(`/alert-experience-rules/${id}/toggle`, { method: 'POST' }),
 }
 
 // 告警规则 API：规则 CRUD / 启停 / 拖拽排序 / 批量操作 / 命中记录 / 快速开始模板 / 样例测试
@@ -116,7 +136,19 @@ export const alertRuleApi = {
   },
 }
 
-// 事件策略 API（R2）：过滤/抑制/标签/优先级 + 决策记录
+// 运营规则 API（威胁分析）：kind = gpt_tune（GPT研判结论微调）/ whitelist（告警白名单）
+export const alertOpsRuleApi = {
+  // params: { kind, keyword, owner, page, page_size }
+  list: (params = {}) => request(`/alert-ops-rules${_qs(params)}`),
+  // 告警白名单「触发类型」可选项（标准告警模型中出现的威胁分类）
+  triggerTypes: () => request('/alert-ops-rules/trigger-types'),
+  create: (body) => request('/alert-ops-rules', { method: 'POST', body }),
+  update: (id, body) => request(`/alert-ops-rules/${id}`, { method: 'PUT', body }),
+  remove: (id) => request(`/alert-ops-rules/${id}`, { method: 'DELETE' }),
+  toggle: (id) => request(`/alert-ops-rules/${id}/toggle`, { method: 'POST' }),
+  recalc: (id) => request(`/alert-ops-rules/${id}/recalc`, { method: 'POST' }),
+}
+
 export const eventPolicyApi = {
   list: () => request('/event-policies'),
   decisions: (params = {}) => request(`/event-policies/decisions${_qs(params)}`),

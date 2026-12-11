@@ -29,7 +29,8 @@ _CREATE_LOCK = threading.Lock()
 # 只读工具：封禁状态、威胁情报、白名单、封禁时长；search_assets 由资产类型自动注册
 DEFAULT_TOOLS = [
     "query_banned_ip",
-    "get_threat_互联网",
+    "get_threat_互联网_知道创宇ip_analysis",
+    "get_threat_内网",
     "check_whitelist",
     "calculate_ban_duration",
 ]
@@ -143,14 +144,24 @@ def _sync_managed_params(db: Session, agent) -> bool:
         return False
     if agent.variables.get("_managed_by") != _MANAGED_BY:
         return False
+    changed = False
     current = prompt_version()
-    if agent.variables.get(_PROMPT_VARIABLES_KEY) == current:
-        return False
-    agent.system_prompt = build_system_prompt()
-    agent.variables = {**agent.variables, _PROMPT_VARIABLES_KEY: current}
-    db.commit()
-    logger.info("封禁研判提示词已更新: agent_id=%s, prompt_version=%s", agent.id, current)
-    return True
+    if agent.variables.get(_PROMPT_VARIABLES_KEY) != current:
+        agent.system_prompt = build_system_prompt()
+        agent.variables = {**agent.variables, _PROMPT_VARIABLES_KEY: current}
+        changed = True
+    # 历史数据里存在失效工具名 get_threat_互联网，统一迁移到真实 HTTP 情报工具
+    tools = [name for name in (agent.enabled_tools or []) if name != "get_threat_互联网"]
+    for name in DEFAULT_TOOLS:
+        if name not in tools:
+            tools.append(name)
+    if tools != (agent.enabled_tools or []):
+        agent.enabled_tools = tools
+        changed = True
+    if changed:
+        db.commit()
+        logger.info("封禁研判智能体参数已同步: agent_id=%s, prompt_version=%s", agent.id, current)
+    return changed
 
 
 def ensure_ban_analyst_agent(db: Session) -> None:

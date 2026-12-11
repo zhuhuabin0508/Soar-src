@@ -8,7 +8,7 @@ import {
   ChevronsRight, UserRound, PieChart, Boxes, Info, Bug, MessageSquareWarning, Inbox, PackageCheck,
   CalendarClock, CalendarRange, CalendarX, History, Monitor, FileJson, BellRing, Activity, Globe,
   ShieldBan, Filter, Library, Radio, ListTree, GitGraph, ClipboardCheck, TimerReset, KeyRound, PauseCircle,
-  ListChecks,
+  ListChecks, SlidersHorizontal,
   FileText, Gauge, FolderInput,
 } from 'lucide-react'
 import { useAuthStore } from '../store/authStore'
@@ -51,6 +51,13 @@ export const NAV_GROUPS = [
       { to: '/skills', icon: Library, label: '技能库', perm: ['skill', 'view'] },
       { to: '/tools', icon: Wrench, label: '工具', perm: ['tool', 'view'] },
       { to: '/knowledge-base', icon: BookOpen, label: '知识库', perm: ['knowledge_base', 'view'] },
+    ],
+  },
+  {
+    title: '威胁分析',
+    items: [
+      { to: '/alerts', icon: BellRing, label: '安全告警分析', end: true, perm: ['alert', 'view'] },
+      { to: '/alert-ops-rules', icon: SlidersHorizontal, label: '运营规则', end: true, perm: ['alert_ops_rule', 'view'] },
     ],
   },
   {
@@ -132,7 +139,6 @@ export const NAV_GROUPS = [
           { to: '/receivers', icon: Radio, label: '接收器', end: true, perm: ['device', 'view'] },
           { to: '/source-entries', icon: ListTree, label: '数据源条目', end: true, perm: ['device', 'view'] },
           { to: '/strategies', icon: FileJson, label: '解析模板', end: true, perm: ['strategy', 'view'] },
-          { to: '/alerts', icon: BellRing, label: '告警列表', end: true, perm: ['alert', 'view'] },
           { to: '/alert-rules', icon: Filter, label: '告警规则', end: true, perm: ['alert_rule', 'view'] },
           { to: '/event-policies', icon: Filter, label: '事件策略', end: true, perm: ['alert_rule', 'view'] },
           { to: '/lookup-lists', icon: ListChecks, label: '名单库', end: true, perm: ['alert_rule', 'view'] },
@@ -256,7 +262,8 @@ const BREADCRUMB_MAP = {
   '/strategies': ['连接配置', '设备对接', '解析模板'],
   '/strategies/new': ['连接配置', '设备对接', '解析模板', '新建'],
   '/strategies/:id/edit': ['连接配置', '设备对接', '解析模板', '编辑'],
-  '/alerts': ['连接配置', '设备对接', '告警列表'],
+  '/alerts': ['威胁分析', '安全告警分析'],
+  '/alert-ops-rules': ['威胁分析', '运营规则'],
   '/alert-rules': ['连接配置', '设备对接', '告警规则'],
   '/alert-rules/new': ['连接配置', '设备对接', '告警规则', '新建'],
   '/alert-rules/:id/edit': ['连接配置', '设备对接', '告警规则', '编辑'],

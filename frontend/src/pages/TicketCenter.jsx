@@ -20,7 +20,7 @@ import { Button, PageContainer, PageHeader, DataTable, Pagination, CompactSelect
 import { hasPermission, isAdmin } from '../utils/permissions'
 import ticketApi, { attachmentUrl } from '../api/tickets'
 import banWorkflowApi from '../api/banWorkflow'
-import { evalRoutes, FIELD_TYPE_LABELS, flatFieldDefs, matchedRuleFields, collectRefOptions, durationToParts, durationFromParts, DURATION_UNITS } from '../utils/ticketFlow'
+import { evalRoutes, FIELD_TYPE_LABELS, flatFieldDefs, matchedRuleFields, collectRefOptions, durationToParts, durationFromParts, DURATION_UNITS, pickPrefillFlow } from '../utils/ticketFlow'
 import { RichEditable, ATTACHMENT_ACCEPT, ATTACHMENT_EXTS, attachmentFileError } from '../components/TicketRichText'
 import { CcChips, CcSelectModal, ccKey } from '../components/CcPicker'
 import TicketExpandedPanel from '../components/TicketExpandedPanel'
@@ -276,7 +276,13 @@ export default function TicketCenter() {
       ticketApi.flowOptions().then((res) => {
         const opts = (res.items || []).filter((f) => f.can_initiate)
         setFlows(opts)
-        if (opts.length === 1) selectFlow(opts[0], prefill)
+        // 没有可发起的流程：与普通「发起工单」入口一致地提示，不选中流程（避免读取 undefined 报错）
+        if (!opts.length) {
+          toast.warning('暂无可发起的流程（需先在工单配置中发布流程并将您加入发起分组）')
+          return
+        }
+        // 自动选中与告警字段映射匹配最多的流程并预填（没有匹配的流程时退回第一个）
+        selectFlow(pickPrefillFlow(opts, prefill.alert) || opts[0], prefill)
         setCreateOpen(true)
       }).catch((e) => toast.error(e.message || '加载流程失败'))
     }
@@ -303,21 +309,47 @@ export default function TicketCenter() {
   }
 
   // 选择流程：初始化首节点字段值（含匹配规则下的扩展字段 default；告警预填按映射）
+  // select 取值必须在选项内；设备类型代码 → 流程选项名称
+  const DEVICE_TYPE_ALIAS = { sangfor_xdr: '深信服XDR', qianxin: '奇安信天眼', anheng: '安恒态势感知' }
+  const resolveSelect = (fd, value) => {
+    const options = (fd.options || []).map(String)
+    const text = String(value ?? '')
+    if (options.includes(text)) return text
+    const alias = DEVICE_TYPE_ALIAS[text.toLowerCase()]
+    return alias && options.includes(alias) ? alias : ''
+  }
+
   const selectFlow = (f, prefill = null) => {
     setFlowId(f.id)
     const init = {}
     flatFieldDefs(f.first_node?.fields).forEach((fd) => {
       let v = fd.default ?? ''
+      let mappedFlag = false
       if (prefill && fd.alert_field_mapping) {
         const mapped = prefill.alert?.[fd.alert_field_mapping]
-        if (mapped !== undefined && mapped !== null && mapped !== '') v = String(mapped)
+        if (mapped !== undefined && mapped !== null && mapped !== '') {
+          v = Array.isArray(mapped) ? String(mapped[0] ?? '') : String(mapped)
+          mappedFlag = true
+        }
       }
       if (fd.type === 'switch') v = v === true || v === 'true' || v === '是'
+      if (fd.type === 'select') {
+        v = resolveSelect(fd, v)
+        // 未配置映射的下拉字段：告警的威胁分类恰好在选项内时作为预填值（如「告警类型」）
+        if (!v && !fd.alert_field_mapping && prefill?.alert?.threat_class) v = resolveSelect(fd, prefill.alert.threat_class)
+      }
       init[fd.key] = v
     })
     setValues(init)
     const { options, suggested } = evalRoutes(f.first_node?.routes, init)
     setRouteTo(suggested || (options.length === 1 ? options[0].to : '') || '')
+    // 预填后仍有必填项为空 → 提交前明确提示，避免用户点「发起」只看到校验失败
+    if (prefill) {
+      const missing = flatFieldDefs(f.first_node?.fields)
+        .filter((fd) => fd.required && fd.type !== 'file' && String(init[fd.key] ?? '').trim() === '')
+        .map((fd) => fd.key)
+      setMissingKeys(missing)
+    }
   }
 
   const currentFlow = flows.find((f) => f.id === Number(flowId))

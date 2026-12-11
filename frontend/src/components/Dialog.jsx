@@ -28,6 +28,25 @@ const SIZE_MAP = {
   full: 'max-w-[95vw]',
 }
 
+// 打开中的叠加层栈（Modal / Drawer 共用）：ESC 只关闭最上层，
+// 避免「确认框叠在抽屉上时按 ESC 把抽屉一起关掉」这类层级串扰
+const overlayStack = []
+
+function useTopmostOverlay(open) {
+  const idRef = useRef(null)
+  if (idRef.current === null) idRef.current = Symbol('overlay')
+  useEffect(() => {
+    if (!open) return undefined
+    const id = idRef.current
+    overlayStack.push(id)
+    return () => {
+      const index = overlayStack.lastIndexOf(id)
+      if (index >= 0) overlayStack.splice(index, 1)
+    }
+  }, [open])
+  return () => overlayStack[overlayStack.length - 1] === idRef.current
+}
+
 // 查询弹窗内所有可聚焦元素（按 Tab 顺序）
 function queryFocusable(root) {
   if (!root) return []
@@ -36,6 +55,7 @@ function queryFocusable(root) {
 }
 
 // 通用模态：居中显示
+// zIndex：层级类（默认 z-modal）。嵌套在抽屉之上时传入更高层级，如 'z-[140]'
 export function Modal({
   open,
   title,
@@ -45,14 +65,16 @@ export function Modal({
   size,
   maxWidth,
   closeOnOverlayClick = false,
+  zIndex = 'z-modal',
 }) {
   const dialogRef = useRef(null)
+  const isTopmost = useTopmostOverlay(open)
 
-  // ESC 关闭
+  // ESC 关闭：仅最上层叠加层响应
   useEffect(() => {
     if (!open) return
     const handler = (e) => {
-      if (e.key === 'Escape' && onClose) {
+      if (e.key === 'Escape' && onClose && isTopmost()) {
         e.stopPropagation()
         onClose()
       }
@@ -108,7 +130,7 @@ export function Modal({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-modal flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px] modal-overlay-enter"
+      className={`fixed inset-0 ${zIndex} flex items-center justify-center bg-black/60 p-4 backdrop-blur-[2px] modal-overlay-enter`}
       onClick={closeOnOverlayClick ? onClose : undefined}
       role="presentation"
     >
@@ -117,7 +139,7 @@ export function Modal({
         role="dialog"
         aria-modal="true"
         aria-label={typeof title === 'string' ? title : undefined}
-        className={`relative z-modal flex max-h-[90vh] w-full ${widthCls} flex-col rounded-lg border border-border bg-card shadow-2xl modal-enter transition-[max-width] duration-300 ease-out`}
+        className={`relative ${zIndex} flex max-h-[90vh] w-full ${widthCls} flex-col rounded-lg border border-border bg-card shadow-2xl modal-enter transition-[max-width] duration-300 ease-out`}
         onClick={(e) => e.stopPropagation()}
       >
         <div className="flex shrink-0 items-center justify-between border-b border-border px-4 py-3">
@@ -146,6 +168,7 @@ export function Modal({
 // 右侧抽屉 Drawer：从右侧滑入，全屏高度，内容区可滚动
 // 适用于内容较多、需要长期编辑的场景（如权限矩阵、复杂表单）
 // width: 抽屉宽度 class，如 'w-[480px]' / 'w-[640px]' / 'max-w-2xl w-full'
+// zIndex：层级类（默认 z-drawer）。叠加在更高层抽屉之上时传入更高层级，如 'z-[130]'
 // 增强：ESC 关闭 + 焦点陷阱 + 滚动锁 + 进场动画 + closeOnOverlayClick
 export function Drawer({
   open,
@@ -155,14 +178,16 @@ export function Drawer({
   footer,
   width = 'w-[560px]',
   closeOnOverlayClick = false,
+  zIndex = 'z-drawer',
 }) {
   const drawerRef = useRef(null)
+  const isTopmost = useTopmostOverlay(open)
 
-  // ESC 关闭
+  // ESC 关闭：仅最上层叠加层响应（其上还有确认框时由确认框处理）
   useEffect(() => {
     if (!open) return
     const handler = (e) => {
-      if (e.key === 'Escape' && onClose) {
+      if (e.key === 'Escape' && onClose && isTopmost()) {
         e.stopPropagation()
         onClose()
       }
@@ -213,7 +238,7 @@ export function Drawer({
 
   return createPortal(
     <div
-      className="fixed inset-0 z-drawer flex justify-end bg-black/60 backdrop-blur-[2px] modal-overlay-enter"
+      className={`fixed inset-0 ${zIndex} flex justify-end bg-black/60 backdrop-blur-[2px] modal-overlay-enter`}
       onClick={closeOnOverlayClick ? onClose : undefined}
       role="presentation"
     >
@@ -222,7 +247,7 @@ export function Drawer({
         role="dialog"
         aria-modal="true"
         aria-label={typeof title === 'string' ? title : undefined}
-        className={`relative z-drawer flex h-full ${width} max-w-[95vw] flex-col border-l border-border bg-card shadow-2xl drawer-enter`}
+        className={`relative ${zIndex} flex h-full ${width} max-w-[95vw] flex-col border-l border-border bg-card shadow-2xl drawer-enter`}
         onClick={(e) => e.stopPropagation()}
       >
         {/* 顶部标题栏（sticky） */}

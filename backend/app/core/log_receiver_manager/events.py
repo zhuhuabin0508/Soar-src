@@ -117,6 +117,27 @@ _ALERT_FIELD_MAP: dict[str, str] = {
     "direction_name": "direction_name",
     "protocol": "protocol",
     "xff_client_ip": "xff_client_ip",
+    # 应用层（HTTP）/ 文件与恶意代码 / 登录
+    "url": "url",
+    "http_uri": "http_uri",
+    "domain": "domain",
+    "http_method": "http_method",
+    "http_status": "http_status",
+    "referer": "referer",
+    "user_agent": "user_agent",
+    "request_content_type": "request_content_type",
+    "response_content_type": "response_content_type",
+    "request_head": "request_head",
+    "request_body": "request_body",
+    "response_head": "response_head",
+    "response_body": "response_body",
+    "packet_data": "packet_data",
+    "file_name": "file_name",
+    "file_path": "file_path",
+    "virus_name": "virus_name",
+    "login_user": "login_user",
+    "login_type": "login_type",
+    "login_success": "login_success",
     # 主体（ECS host.* / user.*）
     "host_ip": "host_ip",
     "asset_id": "asset_id",
@@ -209,6 +230,27 @@ class NormalizedEvent:
     direction_name: Any = None
     protocol: Any = None
     xff_client_ip: Any = None
+    # 应用层（HTTP）/ 文件与恶意代码 / 登录
+    url: Any = None
+    http_uri: Any = None
+    domain: Any = None
+    http_method: Any = None
+    http_status: Any = None
+    referer: Any = None
+    user_agent: Any = None
+    request_content_type: Any = None
+    response_content_type: Any = None
+    request_head: Any = None
+    request_body: Any = None
+    response_head: Any = None
+    response_body: Any = None
+    packet_data: Any = None
+    file_name: Any = None
+    file_path: Any = None
+    virus_name: Any = None
+    login_user: Any = None
+    login_type: Any = None
+    login_success: Any = None
     # ECS host.* / user.*
     host_ip: Any = None
     asset_id: Any = None

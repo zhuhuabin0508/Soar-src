@@ -137,6 +137,139 @@ class _FakeSink:
         self.parsed.append({"raw": raw, "status": status, "err": err, **kw})
 
 
+def _merge_base():
+    """默认合并策略下可互相合并的告警基础字段（源 IP / uuid 由各用例指定）。"""
+    return {
+        "alert_rule_id": 3,
+        "alert_name": "YisouSpider网站恶意爬虫",
+        "threat_type": "爬虫工具",
+        "dst_ip": '["202.104.121.51"]',
+        "dst_port": "80",
+        "protocol": "http",
+        "risk_level": 2,
+        "device_type": "sangfor_xdr",
+        "occur_timestamp": datetime(2026, 12, 10, 10, 0, 0),
+    }
+
+
+class _MergeEnv:
+    """Normalizer 合并测试环境：默认合并策略 + 内存库 + 真实 SQLAlchemySink。"""
+
+    def __init__(self, monkeypatch):
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.api.v1.ingest import SQLAlchemySink
+        from app.core.log_receiver_manager.pipeline import normalizer_stage as mod
+        from app.models.alert_event import AlertEvent
+
+        class _S:
+            ALERT_AUTO_MERGE_ENABLED = True
+            ALERT_AUTO_MERGE_WINDOW_MINUTES = 30
+
+        monkeypatch.setattr(mod, "settings", _S())
+        monkeypatch.setattr(
+            "app.core.log_receiver_manager.pipeline.alert_rule_stage.get_alert_aggregation_config",
+            lambda rid: None,
+        )
+        # 入库事件只进进程内队列，不投递综合分析任务
+        monkeypatch.setattr("app.config.settings.ALERT_COMPREHENSIVE_AUTO_ENABLED", False)
+        self._mod = mod
+        engine = create_engine("sqlite:///:memory:")
+        AlertEvent.__table__.create(engine)
+        self.db = sessionmaker(bind=engine)()
+        real_sink = SQLAlchemySink(self.db)
+        self.saved = []  # save_alert 返回值
+        self.parsed = []  # 接收明细
+        env = self
+
+        class _EngineSink:
+            def save_alert(self, fields):
+                outcome = real_sink.save_alert(fields)
+                env.saved.append(outcome)
+                return outcome
+
+            def record_metrics(self, *a, **k):
+                return None
+
+        class _Engine:
+            sink = _EngineSink()
+
+        self._engine = _Engine()
+
+    def feed(self, fields):
+        """按默认合并策略落库一条告警。"""
+        data = _data([_norm(fields)], results=[_FakeResult({"uuid": fields["uuid"]})])
+        data.engine = self._engine
+        self._mod.NormalizerStage({}).process(data, _SinkRecorder(self.parsed), self.db)
+
+
+class _SinkRecorder:
+    """ReceiverSink 替身：记录接收明细（status / err / alert_id）。"""
+
+    def __init__(self, parsed):
+        self.parsed = parsed
+
+    def record_parsed(self, raw, status, err="", alert_id=None, **kw):
+        self.parsed.append({"status": status, "err": err, "alert_id": alert_id})
+
+
+def _drain_events():
+    """取出并清空封禁触发队列中的事件。"""
+    import queue
+
+    from app.workflow import trigger
+
+    events = []
+    while True:
+        try:
+            events.append(trigger._event_queue.get_nowait())
+        except queue.Empty:
+            return events
+
+
+def _xdr_strategy():
+    """内置深信服 XDR 策略配置（只读加载）。"""
+    import json
+    from pathlib import Path
+
+    import app.engine
+
+    path = Path(app.engine.__file__).resolve().parent / "strategies" / "sangfor_xdr_v130.json"
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def _xdr_raw():
+    """构造一条 XDR 推送告警（含数字分类编码、文件与报文字段）。"""
+    return {
+        "type": "security_alert",
+        "sendTime": "2026-12-10 10:00:00",
+        "data": {
+            "uuId": "alert-1751328000-abcde",
+            "alertRuleId": 1001,
+            "name": "恶意文件下载",
+            "threatClass": "90",
+            "threatType": "2",
+            "threatSubType": "999",
+            "srcIp": ["1.1.1.1"],
+            "dstIp": ["202.104.121.51"],
+            "srcPort": [1234],
+            "dstPort": [80],
+            "protocol": "TCP",
+            "riskLevel": 2,
+            "attackState": 1,
+            "stage": 30,
+            "dealStatus": 0,
+            "occurTimestamp": 1765332000,
+            "url": "http://example.com/" + "a" * 3000,
+            "packetData": "GET /download/shell.exe HTTP/1.1",
+            "fileName": "shell.exe",
+            "filePath": "/tmp/shell.exe",
+            "virusName": ["Trojan.GenericKD", "Trojan.Win32"],
+        },
+    }
+
+
 # ===== 匹配纯逻辑 =====
 class TestMatchAlertRules:
     def test_match_all_conditions(self):
@@ -645,6 +778,315 @@ class TestAlertAggregation:
             lambda: [rule2],
         )
         assert get_alert_aggregation_config(6) is None
+
+    def test_default_aggregation_config(self, monkeypatch):
+        """默认合并策略：同攻击手法 + 同目标，忽略源 IP / 源端口，30 分钟窗口。"""
+        from app.core.log_receiver_manager.pipeline import normalizer_stage as mod
+
+        class _S:
+            ALERT_AUTO_MERGE_ENABLED = True
+            ALERT_AUTO_MERGE_WINDOW_MINUTES = 30
+
+        monkeypatch.setattr(mod, "settings", _S())
+        cfg = mod._default_aggregation_config()
+        assert cfg["default"] is True
+        assert cfg["window"] == {"value": 30, "unit": "minute"}
+        assert "target_ip" in cfg["keys"] and "alert_name" in cfg["keys"]
+        assert "host_ip" not in cfg["keys"]  # 网络告警的 host_ip 是源主机，不能参与目标键
+        assert "src_ip" not in cfg["keys"] and "src_port" not in cfg["keys"]
+
+        class _SDisabled:
+            ALERT_AUTO_MERGE_ENABLED = False
+            ALERT_AUTO_MERGE_WINDOW_MINUTES = 30
+
+        monkeypatch.setattr(mod, "settings", _SDisabled())
+        assert mod._default_aggregation_config() is None
+
+    def test_resolve_aggregation_config_prefers_rule_config(self, monkeypatch):
+        from app.core.log_receiver_manager.pipeline import normalizer_stage as mod
+
+        class _S:
+            ALERT_AUTO_MERGE_ENABLED = True
+            ALERT_AUTO_MERGE_WINDOW_MINUTES = 30
+
+        monkeypatch.setattr(mod, "settings", _S())
+        explicit = {"window": {"value": 5, "unit": "minute"}, "keys": ["src_ip"]}
+        monkeypatch.setattr(
+            "app.core.log_receiver_manager.pipeline.alert_rule_stage.get_alert_aggregation_config",
+            lambda rid: explicit if rid == 5 else None,
+        )
+        assert mod._resolve_aggregation_config(5)["keys"] == ["src_ip"]
+        # 未配置规则 → 默认策略
+        assert mod._resolve_aggregation_config(6)["default"] is True
+
+    def test_aggregation_key_normalizes_ip_arrays(self):
+        from app.core.log_receiver_manager.pipeline.normalizer_stage import _aggregation_key
+
+        fields = {"dst_ip": '["2.2.2.2", "1.1.1.1"]', "dst_port": 80}
+        # 数组值去重排序，顺序不同不会漏合并
+        assert _aggregation_key(fields, ["dst_ip", "dst_port"]) == "1.1.1.1,2.2.2.2|80"
+
+    def test_aggregation_key_target_ip_resolution(self):
+        from app.core.log_receiver_manager.pipeline.normalizer_stage import _aggregation_key
+
+        # 有目的 IP → 用 dst_ip，忽略 host_ip（XDR 网络告警中 host_ip 是源主机）
+        assert _aggregation_key(
+            {"dst_ip": '["202.104.121.51"]', "host_ip": '["106.8.136.184"]'}, ["target_ip"]
+        ) == "202.104.121.51"
+        # 无目的 IP → 回退 host_ip（终端侧告警的目标主机）
+        assert _aggregation_key({"dst_ip": "", "host_ip": '["10.0.0.8"]'}, ["target_ip"]) == "10.0.0.8"
+        # dst_ip 为空列表串 "[]"（json_array_to_string_unique 对缺失数组的取值）→ 同样回退 host_ip
+        assert _aggregation_key({"dst_ip": "[]", "host_ip": '["10.0.0.8"]'}, ["target_ip"]) == "10.0.0.8"
+        assert _aggregation_key({"dst_ip": '[""]', "host_ip": "10.0.0.9"}, ["target_ip"]) == "10.0.0.9"
+
+    def test_merge_src_ips(self):
+        from app.core.log_receiver_manager.pipeline.normalizer_stage import _merge_src_ips
+
+        # 累积不同源 IP，保留首次出现顺序
+        assert _merge_src_ips('["1.1.1.1"]', '["2.2.2.2", "1.1.1.1"]') == '["1.1.1.1", "2.2.2.2"]'
+        # 单值保持原字符串格式
+        assert _merge_src_ips("", "1.1.1.1") == "1.1.1.1"
+        assert _merge_src_ips("1.1.1.1", "1.1.1.1") == "1.1.1.1"
+        # 兼容逗号串
+        assert _merge_src_ips("1.1.1.1,2.2.2.2", "3.3.3.3") == '["1.1.1.1", "2.2.2.2", "3.3.3.3"]'
+
+    def test_normalizer_default_merge_accumulates_src_ips(self, monkeypatch):
+        """默认策略：不同源 IP、同攻击手法/目标的告警合并，源 IP 列表累加。"""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+
+        from app.core.log_receiver_manager.pipeline import normalizer_stage as mod
+        from app.models.alert_event import AlertEvent
+
+        class _S:
+            ALERT_AUTO_MERGE_ENABLED = True
+            ALERT_AUTO_MERGE_WINDOW_MINUTES = 30
+
+        monkeypatch.setattr(mod, "settings", _S())
+        monkeypatch.setattr(
+            "app.core.log_receiver_manager.pipeline.alert_rule_stage.get_alert_aggregation_config",
+            lambda rid: None,
+        )
+
+        engine = create_engine("sqlite:///:memory:")
+        AlertEvent.__table__.create(engine)
+        db = sessionmaker(bind=engine)()
+
+        class _EngineSink:
+            saved = []
+
+            def save_alert(self, fields):
+                self.saved.append(dict(fields))
+                db.add(AlertEvent(**fields))
+                db.commit()
+                return "inserted"
+
+            def record_metrics(self, *a, **k):
+                return None
+
+        class _Engine:
+            def __init__(self):
+                self.sink = _EngineSink()
+
+        class _Sink:
+            def record_parsed(self, *a, **k):
+                return None
+
+        base = {
+            "alert_rule_id": 3,
+            "alert_name": "YisouSpider网站恶意爬虫",
+            "threat_type": "爬虫工具",
+            "dst_ip": '["202.104.121.51"]',
+            "dst_port": "80",
+            "protocol": "http",
+            "risk_level": 2,
+            "device_type": "sangfor_xdr",
+        }
+        norms = [
+            _norm({**base, "uuid": "u-1", "src_ip": '["1.1.1.1"]'}),
+            _norm({**base, "uuid": "u-2", "src_ip": '["2.2.2.2"]'}),
+        ]
+        results = [_FakeResult({"uuid": "u-1"}), _FakeResult({"uuid": "u-2"})]
+        data = _data(norms, results=results)
+        data.engine = _Engine()
+
+        mod.NormalizerStage({}).process(data, _Sink(), db)
+
+        rows = db.query(AlertEvent).order_by(AlertEvent.id).all()
+        assert len(rows) == 1  # 第二条合并，不新增
+        assert rows[0].aggregation_count == 2
+        assert rows[0].src_ip == '["1.1.1.1", "2.2.2.2"]'
+        assert rows[0].aggregation_key  # 首条携带聚合键
+        db.close()
+
+    def test_merge_skips_replayed_alert_and_keeps_update_semantics(self, monkeypatch):
+        """合并命中后先按 save_alert 的幂等语义识别重放/更新，不计为新告警。"""
+        from app.models.alert_event import AlertEvent
+
+        env = _MergeEnv(monkeypatch)
+        base = _merge_base()
+        rows = lambda: env.db.query(AlertEvent).order_by(AlertEvent.id).all()  # noqa: E731
+
+        env.feed({**base, "uuid": "u-1", "src_ip": '["1.1.1.1"]'})
+        assert env.saved == ["inserted"]
+
+        # 同一告警原样重放：判重复，不累加聚合计数
+        env.feed({**base, "uuid": "u-1", "src_ip": '["1.1.1.1"]'})
+        assert env.saved == ["inserted"]  # 未再调用 save_alert
+        assert len(rows()) == 1 and rows()[0].aggregation_count == 1
+        assert env.parsed[-1] == {"status": "partial", "err": "重复告警，已跳过", "alert_id": None}
+
+        # 另一条告警（源 IP 不同）：正常合并累加
+        env.feed({**base, "uuid": "u-2", "src_ip": '["2.2.2.2"]'})
+        assert len(rows()) == 1 and rows()[0].aggregation_count == 2
+        assert rows()[0].src_ip == '["1.1.1.1", "2.2.2.2"]'
+
+        # 设备推送既有告警（u-1）的更新，内容变化：不合并，交给 save_alert 更新原记录
+        env.feed({**base, "uuid": "u-1", "src_ip": '["1.1.1.1", "5.5.5.5"]'})
+        assert env.saved == ["inserted", "updated"]
+        assert rows()[0].aggregation_count == 2  # 更新报文不计为新告警
+        assert rows()[0].event_version == 2
+        assert rows()[0].src_ip == '["1.1.1.1", "5.5.5.5"]'  # 更新后的字段写回原记录
+
+        # 同内容不同 uuid（重复投递）：同样判重复
+        env.feed({**base, "uuid": "u-3", "src_ip": '["1.1.1.1", "5.5.5.5"]'})
+        assert len(rows()) == 1 and rows()[0].aggregation_count == 2
+        assert env.parsed[-1]["err"] == "重复告警，已跳过"
+        env.db.close()
+
+    def test_merge_publishes_new_src_ips_to_ban_trigger(self, monkeypatch):
+        """合并新增的源 IP 逐个投递封禁触发事件；同一告警同一源 IP 只建一个实例。"""
+        from sqlalchemy import create_engine
+        from sqlalchemy.orm import sessionmaker
+        from sqlalchemy.pool import StaticPool
+
+        from app.models.alert_event import AlertEvent
+        from app.models.system_config import SystemConfig
+        from app.models.workflow_ban import WorkflowInstance, WorkflowTriggerRule
+        from app.workflow import trigger
+
+        env = _MergeEnv(monkeypatch)
+        base = _merge_base()
+        # 开关默认关闭：合并不投递（事件触发节点尚不能按实例源 IP 处置，见 trigger 说明）
+        env.feed({**base, "uuid": "u-1", "src_ip": '["1.1.1.1"]'})
+        env.feed({**base, "uuid": "u-2", "src_ip": '["2.2.2.2"]'})
+        assert _drain_events() == []
+
+        monkeypatch.setattr(trigger, "MERGED_SRC_IP_TRIGGER_ENABLED", True)
+        env.feed({**base, "uuid": "u-3", "src_ip": '["3.3.3.3", "4.4.4.4"]'})
+        events = _drain_events()
+        assert [e["merged_src_ip"] for e in events] == ["3.3.3.3", "4.4.4.4"]
+        assert all(e["alert_id"] == 1 and e["alert_uuid"] == "u-1" for e in events)
+        # 源 IP 未新增的合并、重放报文都不投递
+        env.feed({**base, "uuid": "u-4", "src_ip": '["3.3.3.3"]'})
+        env.feed({**base, "uuid": "u-1", "src_ip": '["1.1.1.1"]'})
+        assert _drain_events() == []
+
+        # 触发器消费：合并源 IP 的实例以「告警 uuid#源 IP」为幂等键，处置目标为该源 IP
+        teng = create_engine(
+            "sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool,
+        )
+        for table in (AlertEvent.__table__, WorkflowInstance.__table__,
+                      WorkflowTriggerRule.__table__, SystemConfig.__table__):
+            table.create(teng)
+        tdb = sessionmaker(bind=teng)
+        session = tdb()
+        session.add(AlertEvent(
+            uuid="u-1", src_ip='["1.1.1.1", "2.2.2.2", "3.3.3.3", "4.4.4.4"]',
+            occur_timestamp=datetime(2026, 12, 10, 10, 0, 0),
+        ))
+        session.add(WorkflowTriggerRule(rule_name="全部告警", status="enabled", conditions="{}"))
+        session.commit()
+        session.close()
+        ran = []
+        monkeypatch.setattr(trigger, "LinkageSessionLocal", tdb)
+        monkeypatch.setattr(trigger, "write_audit", lambda *a, **k: None)
+        monkeypatch.setattr(trigger, "try_acquire_workflow_inflight", lambda: True)
+        monkeypatch.setattr(trigger, "release_workflow_inflight", lambda: None)
+        monkeypatch.setattr("app.workflow.engine.run_instance", lambda iid: ran.append(iid))
+
+        for event in events + events:  # 重复投递
+            trigger._process_event(event)
+        trigger._process_event({"alert_id": 1})  # 普通入库事件：仍按告警 uuid 幂等
+        trigger._process_event({"alert_id": 1})
+        session = tdb()
+        instances = session.query(WorkflowInstance).order_by(WorkflowInstance.id).all()
+        assert [(i.alert_uuid, i.src_ip) for i in instances] == [
+            ("u-1#3.3.3.3", "3.3.3.3"), ("u-1#4.4.4.4", "4.4.4.4"), ("u-1", "1.1.1.1"),
+        ]
+        assert ran == [1, 2, 3]
+        session.close()
+        env.db.close()
+
+    def test_aggregation_key_uses_codes_before_taxonomy_translation(self, monkeypatch):
+        """分类字典补齐前后入库的同类告警，聚合键一致（按翻译前的编码计算）。"""
+        import json
+        import tempfile
+        from pathlib import Path
+
+        from app.core.log_receiver_manager.pipeline.normalizer_stage import (
+            DEFAULT_MERGE_KEYS,
+            _aggregation_key,
+        )
+        from app.engine import taxonomy_translator
+        from app.engine.parser_engine import TAXONOMY_RAW_EXT_KEY, ParseEngine
+        from app.engine.strategy_loader import StrategyLoader
+
+        engine = ParseEngine(StrategyLoader(strategies=[{"id": 130, "config": _xdr_strategy()}]))
+
+        # 字典尚未补齐：分类字段保留数字编码
+        monkeypatch.setattr(taxonomy_translator, "_DATA_DIR", Path(tempfile.mkdtemp()))
+        before = engine.parse_one(_xdr_raw())
+        assert before.fields["threat_class"] == "90"
+        assert TAXONOMY_RAW_EXT_KEY not in before.fields["extensions"]
+
+        # 字典补齐后：分类字段翻译为中文，翻译前的编码随扩展字段归档
+        dict_dir = Path(tempfile.mkdtemp())
+        (dict_dir / "xdr_alert_rule_taxonomy.json").write_text(json.dumps({
+            "1001|90|2|999|恶意文件下载": {
+                "class": "网站攻击", "type": "漏洞利用", "sub_type": "恶意文件下载",
+            },
+        }, ensure_ascii=False), encoding="utf-8")
+        monkeypatch.setattr(taxonomy_translator, "_DATA_DIR", dict_dir)
+        after = engine.parse_one(_xdr_raw())
+        assert after.fields["threat_class"] == "网站攻击"
+        assert json.loads(after.fields["extensions"])[TAXONOMY_RAW_EXT_KEY] == {
+            "threat_class": "90", "threat_type": "2", "threat_sub_type": "999",
+        }
+        assert _aggregation_key(after.fields, list(DEFAULT_MERGE_KEYS)) == _aggregation_key(
+            before.fields, list(DEFAULT_MERGE_KEYS),
+        )
+
+    def test_parser_maps_file_and_packet_fields(self):
+        """XDR 策略的文件 / 报文字段写入来源：packetData / fileName / filePath / virusName。"""
+        from app.engine.parser_engine import ParseEngine
+        from app.engine.strategy_loader import StrategyLoader
+
+        engine = ParseEngine(StrategyLoader(strategies=[{"id": 130, "config": _xdr_strategy()}]))
+        result = engine.parse_one(_xdr_raw())
+        assert result.status != "fail"
+        fields = result.fields
+        assert fields["packet_data"] == "GET /download/shell.exe HTTP/1.1"
+        assert fields["file_name"] == "shell.exe"
+        assert fields["file_path"] == "/tmp/shell.exe"
+        assert fields["virus_name"] == "Trojan.GenericKD"  # 数组取首个
+        assert fields["url"].startswith("http://example.com")  # 超长 URL 也完整保留
+
+    def test_unbounded_text_columns_are_text(self):
+        """来自被监控请求/设备上报的自由文本列用 TEXT（定长列会让整条告警入库失败）。"""
+        from sqlalchemy import Text
+
+        from app.models.alert_event import AlertEvent
+
+        table = AlertEvent.__table__
+        for name in (
+            "url", "http_uri", "domain", "referer", "user_agent",
+            "request_content_type", "response_content_type",
+            "file_name", "file_path", "virus_name", "login_user",
+        ):
+            assert isinstance(table.c[name].type, Text), name
+        # 补全任务扫描索引：设备类型 + 入库时间
+        assert "ix_alert_events_device_type_created" in {i.name for i in table.indexes}
 
 
 # ===== 模型回归 =====

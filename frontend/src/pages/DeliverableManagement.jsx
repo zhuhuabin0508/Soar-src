@@ -358,6 +358,7 @@ export default function DeliverableManagement() {
   const [selectedCatIds, setSelectedCatIds] = useState(() => new Set())
   const [batchDownloading, setBatchDownloading] = useState(false)
   const [batchDeleting, setBatchDeleting] = useState(false)
+  const [batchCatDeleting, setBatchCatDeleting] = useState(false)
   const [selectingAll, setSelectingAll] = useState(false)
   // 批量移动弹窗：{ targetCategoryId } | null
   const [batchMoveModal, setBatchMoveModal] = useState(null)
@@ -714,26 +715,28 @@ export default function DeliverableManagement() {
 
   // ===== 材料操作 =====
   const handleUpload = async () => {
-    const files = uploadModal?.files || []
-    const pending = files.filter((f) => f.status === 'pending')
+    // 勾选状态按原始下标回写：标记“上传中”会把该行替换成新对象，
+    // 之后再按对象引用匹配会找不到该行，状态将永远停在“上传中”
+    const pending = (uploadModal?.files || [])
+      .map((item, index) => ({ item, index }))
+      .filter(({ item }) => item.status === 'pending')
     if (pending.length === 0) {
       toast.warning('请先选择可上传的文件')
       return
     }
+    const setItemStatus = (index, patch) => setUploadModal((prev) => ({
+      ...prev,
+      files: (prev.files || []).map((f, i) => (i === index ? { ...f, ...patch } : f)),
+    }))
 
     setUploading(true)
     let successCount = 0
     let duplicateCount = 0
     let failCount = 0
     const duplicates = []
-    for (const item of pending) {
+    for (const { item, index } of pending) {
       // 标记为 uploading
-      setUploadModal((prev) => ({
-        ...prev,
-        files: prev.files.map((f) =>
-          f === item ? { ...f, status: 'uploading' } : f
-        ),
-      }))
+      setItemStatus(index, { status: 'uploading' })
       try {
         const res = await deliverablesApi.upload(activeCatId, item.file, {
           name: item.file.name.replace(/\.[^.]+$/, ''),
@@ -748,37 +751,19 @@ export default function DeliverableManagement() {
           duplicateCount++
           const existingName = res.existing_name || '同目录已有材料'
           duplicates.push({ filename: item.file.name, existingName })
-          setUploadModal((prev) => ({
-            ...prev,
-            files: prev.files.map((f) =>
-              f === item
-                ? {
-                    ...f,
-                    status: 'duplicate',
-                    existingName,
-                    error: `与目录中已有材料「${existingName}」内容相同，已自动跳过`,
-                  }
-                : f
-            ),
-          }))
+          setItemStatus(index, {
+            status: 'duplicate',
+            existingName,
+            error: `与目录中已有材料「${existingName}」内容相同，已自动跳过`,
+          })
           continue
         }
         successCount++
-        setUploadModal((prev) => ({
-          ...prev,
-          files: prev.files.map((f) =>
-            f === item ? { ...f, status: 'success' } : f
-          ),
-        }))
+        setItemStatus(index, { status: 'success' })
       } catch (e) {
         failCount++
         const errMsg = e.message || '上传失败'
-        setUploadModal((prev) => ({
-          ...prev,
-          files: prev.files.map((f) =>
-            f === item ? { ...f, status: 'failed', error: errMsg } : f
-          ),
-        }))
+        setItemStatus(index, { status: 'failed', error: errMsg })
       }
     }
 
@@ -1120,6 +1105,60 @@ export default function DeliverableManagement() {
       toast.error(err.message || '批量删除失败')
     } finally {
       setBatchDeleting(false)
+    }
+  }
+
+  // 批量删除勾选的目录：先由后端检测目录内容，空目录直接删除；
+  // 含子目录或材料时二次确认，确认后递归删除整个子树（含落盘文件）
+  const handleBatchDeleteCategories = async () => {
+    const ids = [...selectedCatIds]
+    if (ids.length === 0) {
+      toast.warning('请先选择要删除的目录')
+      return
+    }
+    // 后端单次最多删除 50 个目录：超限时直接提示、不发起请求（勾选保留，减少选择后可重试）
+    if (ids.length > 50) {
+      toast.warning('批量删除最多 50 个目录，请减少选择数量')
+      return
+    }
+    if (batchCatDeleting) return
+    setBatchCatDeleting(true)
+    let submitted = false
+    try {
+      let res = await deliverablesApi.batchDeleteCategories(ids)
+      if (res.has_children) {
+        const ok = await confirm({
+          title: `删除 ${ids.length} 个目录及其全部内容？`,
+          message: `所选目录包含 ${res.category_count} 个子目录、${res.deliverable_count} 个材料。确认后将递归删除这些子目录和材料（含落盘文件），操作不可恢复。`,
+          confirmText: '确认删除',
+          variant: 'danger',
+        })
+        if (!ok) return
+        res = await deliverablesApi.batchDeleteCategories(ids, true)
+      }
+      submitted = true
+      const msg = `已删除 ${res.deleted_categories} 个目录`
+        + (res.deliverable_count > 0 ? `、${res.deleted_deliverables} 个材料` : '')
+      if (res.deleted_categories === 0 && res.not_found > 0) {
+        toast.warning('所选目录不存在或已被删除')
+      } else {
+        toast.success(res.not_found > 0 ? `${msg}（${res.not_found} 个目录未找到已跳过）` : msg)
+      }
+    } catch (err) {
+      // 4xx 为服务端明确拒绝（如数量超限、权限不足），未执行删除：保留勾选，便于调整后重试；
+      // 其余失败（网络错误 / 5xx）请求可能已在服务端提交、仅响应丢失：仍清空勾选并刷新。
+      // 注：request 对 403 抛出的错误不带 status，按其固定提示语识别
+      const rejected = (err.status >= 400 && err.status < 500)
+        || err.message === '权限不足，无法执行此操作'
+      submitted = !rejected
+      toast.error(err.message || '删除目录失败')
+    } finally {
+      setBatchCatDeleting(false)
+    }
+    if (submitted) {
+      setSelectedCatIds(new Set())
+      await loadCategories()
+      await loadDeliverables()
     }
   }
 
@@ -1831,6 +1870,17 @@ export default function DeliverableManagement() {
                 >
                   <Trash2 className="h-3.5 w-3.5" />
                   批量删除 ({selectedIds.size.toLocaleString()})
+                </Button>
+              )}
+              {selectedCatIds.size > 0 && canDelete && (
+                <Button
+                  size="sm"
+                  variant="danger"
+                  loading={batchCatDeleting}
+                  onClick={handleBatchDeleteCategories}
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  删除目录 ({selectedCatIds.size.toLocaleString()})
                 </Button>
               )}
               {/* 列表/网格视图切换按钮组 */}

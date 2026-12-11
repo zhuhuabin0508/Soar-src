@@ -1,10 +1,12 @@
 // 告警列表页：统计卡片 + 筛选区 + 后端分页表格 + 详情抽屉
 // 筛选/排序/分页全部走后端；默认时间范围为最近 24 小时（基于 occur_timestamp）
-import { useState, useEffect, useCallback, useMemo, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useCallback, useMemo, useRef } from 'react'
+import { createPortal } from 'react-dom'
 import { useNavigate, useSearchParams } from 'react-router-dom'
 import {
   BellRing, Flame, AlertOctagon, MonitorSmartphone, Download, RefreshCw, ChevronDown, CalendarRange,
   Check, Search, ShieldCheck, X, SlidersHorizontal, Columns3, Bookmark, Trash2, ClipboardCheck, ScrollText,
+  Globe, Building2, Copy, Filter as FilterIcon, Sparkles, ExternalLink, UserRound, PlusCircle, MinusCircle,
 } from 'lucide-react'
 import { toast } from '../store/toastStore'
 import { Modal } from '../components/Dialog'
@@ -150,18 +152,166 @@ function StatCard({ icon: Icon, label, value, delta, onClick, clickable, valueCl
 const fmtTime = (t) => (t ? String(t).replace('T', ' ').slice(0, 19) : '--')
 const fmtNum = (n) => (n == null ? '--' : Number(n).toLocaleString('zh-CN'))
 
-// IP 数组 JSON → 首个 + "+N"（悬停全部）
-function IpCell({ raw }) {
+// ===== IP 单元格：资产精确匹配 → 显示资产；未匹配 → 显示归属地区；悬停弹出操作卡片 =====
+const ASSET_TYPE_LABELS = {
+  host_asset: '主机资产', network_segment: '网段', egress_ip: '出口IP', cloud_host_security: '云主机',
+  cloud_assest: '云资产', vdc: 'VDC', meeting_online_system: '在线会议系统', known_scanner: '已知扫描器',
+}
+const isPrivateIp = (ip) => /^(10\.|127\.|192\.168\.|172\.(1[6-9]|2\d|3[01])\.|f[cd]|fe80)/i.test(String(ip || ''))
+const assetLabel = (asset) => {
+  if (!asset) return ''
+  if (asset.name && asset.name !== asset.ip) return asset.name
+  return ASSET_TYPE_LABELS[asset.type_code] || asset.type_code || asset.name || asset.ip
+}
+const regionLabel = (info) => info.region || (isPrivateIp(info.ip) ? '内网' : '暂无')
+
+// 悬停卡片动作按钮
+function CardAction({ icon: Icon, label, onClick, primary }) {
+  return (
+    <button
+      type="button"
+      onClick={(e) => { e.stopPropagation(); onClick() }}
+      className={`flex items-center gap-1 rounded-md border px-2 py-1 text-xs transition hover:border-primary/60 ${primary ? 'border-primary/50 bg-primary/10 text-primary' : 'border-border text-foreground hover:text-primary'}`}
+    >
+      <Icon className="h-3.5 w-3.5" />{label}
+    </button>
+  )
+}
+
+function CardRow({ label, value, mono }) {
+  return (
+    <div className="flex items-baseline gap-2 text-xs">
+      <span className="w-[84px] shrink-0 text-muted-foreground">{label}</span>
+      <span className={`min-w-0 break-all ${mono ? 'font-mono' : ''} text-foreground`}>{value || '暂无'}</span>
+    </div>
+  )
+}
+
+// IP 悬停卡片（Portal 到 body，fixed 定位，不受表格滚动裁剪）
+function IpHoverCard({ rect, info, onFilter, onGpt, onAsset, onClose }) {
+  const asset = info.asset
+  const cardRef = useRef(null)
+  const [pos, setPos] = useState(null)
+  // 先渲染再按真实尺寸定位：下方放不下时翻到上方，左右贴边自动收敛
+  useLayoutEffect(() => {
+    const el = cardRef.current
+    if (!el) return
+    const width = el.offsetWidth
+    const height = el.offsetHeight
+    const gap = 6
+    let left = rect.left
+    if (left + width > window.innerWidth - 8) left = Math.max(8, window.innerWidth - width - 8)
+    let top = rect.bottom + gap
+    if (top + height > window.innerHeight - 8) top = Math.max(8, rect.top - height - gap)
+    setPos({ left, top })
+  }, [rect])
+  const copy = async () => {
+    try { await navigator.clipboard.writeText(info.ip); toast.success('已复制 IP') } catch { toast.error('复制失败') }
+  }
+  return createPortal(
+    <div
+      ref={cardRef}
+      className="fixed z-[80] w-[300px] overflow-y-auto rounded-lg border border-border bg-popover p-3 text-popover-foreground shadow-xl"
+      style={{
+        left: pos ? pos.left : -9999,
+        top: pos ? pos.top : -9999,
+        maxHeight: 'calc(100vh - 16px)',
+      }}
+      onMouseEnter={onClose.enter}
+      onMouseLeave={onClose.leave}
+      onClick={(e) => e.stopPropagation()}
+    >
+      <div className="flex items-center gap-2 font-mono text-sm font-semibold text-foreground">
+        {asset ? <Building2 className="h-4 w-4 shrink-0 text-primary" /> : <Globe className="h-4 w-4 shrink-0 text-primary" />}
+        {info.ip}
+      </div>
+      {asset ? (
+        <div className="mt-2 space-y-1.5">
+          <CardRow label="所属资产" value={assetLabel(asset)} />
+          <CardRow label="资产类型" value={ASSET_TYPE_LABELS[asset.type_code] || asset.type_code} />
+          <CardRow label="资产IP" value={asset.ip} mono />
+          {asset.owner ? <CardRow label="资产责任人" value={asset.owner} /> : <CardRow label="责任部门" value={asset.department} />}
+          {asset.owner && asset.department ? <CardRow label="责任部门" value={asset.department} /> : null}
+          <CardRow label="重要程度" value={asset.criticality} />
+          <CardRow label="资产状态" value={asset.status === 'in_use' ? '在用' : asset.status} />
+          {Object.entries(asset.extra || {}).map(([k, v]) => <CardRow key={k} label={k} value={String(v)} />)}
+          {asset.location ? <CardRow label="位置" value={asset.location} /> : null}
+        </div>
+      ) : (
+        <div className="mt-2 flex items-center gap-2 text-xs text-foreground">
+          <Globe className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+          归属地区：<span className="font-medium">{regionLabel(info)}</span>
+        </div>
+      )}
+      <div className="mt-3 flex items-center justify-end gap-1.5 border-t border-border pt-2.5">
+        <CardAction icon={Copy} label="复制" onClick={copy} />
+        {!asset && <CardAction icon={FilterIcon} label="筛选" onClick={() => { onFilter(info.ip); onClose.leave() }} />}
+        {asset && asset.id != null && (
+          <CardAction icon={ExternalLink} label="资产详情" onClick={() => { onAsset(asset); onClose.leave() }} />
+        )}
+        <CardAction icon={Sparkles} label="GPT排查" primary onClick={() => { onGpt?.(); onClose.leave() }} />
+      </div>
+    </div>,
+    document.body,
+  )
+}
+
+function IpCell({ raw, region, infos, onFilter, onGpt, onAsset }) {
+  const [hover, setHover] = useState(null) // { rect, info }
+  const timer = useRef(null)
+  useEffect(() => () => clearTimeout(timer.current), [])
+  // 悬停卡片：进入/离开加短延迟，鼠标从单元格移到卡片时不会闪烁
+  const enter = (e, info) => {
+    clearTimeout(timer.current)
+    const rect = e.currentTarget.getBoundingClientRect()
+    timer.current = setTimeout(() => setHover({ rect, info }), 180)
+  }
+  const leave = () => {
+    clearTimeout(timer.current)
+    timer.current = setTimeout(() => setHover(null), 160)
+  }
+  const cardClose = {
+    enter: () => clearTimeout(timer.current),
+    leave: () => { clearTimeout(timer.current); setHover(null) },
+  }
   let list = []
   if (Array.isArray(raw)) list = raw
   else if (typeof raw === 'string' && raw.startsWith('[')) {
     try { list = JSON.parse(raw) } catch { list = [raw] }
   } else if (raw) list = [raw]
+  list = [...new Set(list.map((x) => (x == null ? '' : String(x).trim())).filter(Boolean))]
   if (list.length === 0) return <span className="text-muted-foreground">--</span>
+  const info = (ip) => (infos || []).find((x) => x.ip === ip) || { ip, region: region || '', asset: null }
+  const first = info(list[0])
+  const geo = (region || '').trim()
+  const title = list.map((ip) => { const i = info(ip); return i.asset ? `${ip}  ${assetLabel(i.asset)}` : `${ip}  ${regionLabel(i)}` }).join('\n')
   return (
-    <span className="font-mono text-xs" title={list.join(', ')}>
-      {list[0]}{list.length > 1 && <span className="ml-0.5 text-primary">+{list.length - 1}</span>}
-    </span>
+    <div
+      className="flex min-w-0 cursor-default flex-col font-mono text-xs leading-tight"
+      onMouseEnter={(e) => enter(e, first)}
+      onMouseLeave={leave}
+      onClick={(e) => e.stopPropagation()}
+      title={hover ? undefined : title}
+    >
+      <span className="flex min-w-0 items-center gap-1">
+        {first.asset ? <Building2 className="h-3 w-3 shrink-0 text-primary" /> : <Globe className="h-3 w-3 shrink-0 text-muted-foreground" />}
+        <span className="truncate text-foreground">{list[0]}</span>
+        {list.length > 1 && (
+          <span className="shrink-0 rounded bg-primary/10 px-1 text-[10px] font-semibold text-primary">+{list.length - 1}</span>
+        )}
+      </span>
+      {first.asset ? (
+        <span className="flex min-w-0 items-center gap-1 font-sans text-[11px] text-foreground">
+          <UserRound className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <span className="shrink-0 text-muted-foreground">{first.asset.owner || '暂无'}</span>
+          <Building2 className="h-3 w-3 shrink-0 text-muted-foreground" />
+          <span className="truncate" title={assetLabel(first.asset)}>{assetLabel(first.asset)}</span>
+        </span>
+      ) : (
+        <span className="truncate font-sans text-[11px] text-muted-foreground">{regionLabel({ ...first, region: first.region || geo })}</span>
+      )}
+      {hover && <IpHoverCard rect={hover.rect} info={hover.info} onFilter={onFilter} onGpt={onGpt} onAsset={onAsset} onClose={cardClose} />}
+    </div>
   )
 }
 
@@ -181,6 +331,186 @@ function NumCell({ v }) {
   if (n === 0) return <span className="tabular-nums text-muted-foreground">0</span>
   return <span className="tabular-nums">{n.toLocaleString('zh-CN')}</span>
 }
+// 可统计字段（与后端 FIELD_STATS_COLUMNS 对应）：列头显示筛选/统计入口
+const STATS_FIELD_LABELS = {
+  alert_name: '告警名称', threat_type: '威胁类型', threat_class: '威胁分类', device_type: '设备类型',
+  risk_level: '风险等级', attack_state: '攻击状态', deal_status: '处置状态', stage: '告警阶段',
+  direction: '访问方向', protocol: '协议', parse_status: '解析状态', event_version: '事件版本',
+  gpt_verdict: 'GPT研判结论',
+}
+
+// GPT 研判结论：灰色胶囊用于「等待GPT研判」「误报」，其余结论用橙色胶囊
+const GPT_VERDICT_NEUTRAL = new Set(['误报'])
+const GPT_VERDICT_TONE = {
+  waiting: 'border-border bg-muted text-muted-foreground',
+  neutral: 'border-border bg-muted text-muted-foreground',
+  emphasis: 'border-warning/30 bg-warning/10 text-warning',
+}
+function GptVerdictCell({ v, raw }) {
+  if (!v) return <span className="text-muted-foreground">--</span>
+  const waiting = v === '等待GPT研判'
+  const tone = waiting ? 'waiting' : GPT_VERDICT_NEUTRAL.has(v) ? 'neutral' : 'emphasis'
+  return (
+    <span
+      className={`inline-flex items-center gap-1 rounded border px-1.5 py-0.5 text-xs font-medium ${GPT_VERDICT_TONE[tone]}`}
+      title={raw || v}
+    >
+      {waiting && <RefreshCw className="h-3 w-3 shrink-0 animate-spin" />}
+      <span className="truncate">{v}</span>
+    </span>
+  )
+}
+
+// 列头统计卡片：展示字段取值分布，支持包含/排除后应用到列表筛选
+function FieldStatsCard({ field, label, anchor, filters, fieldFilters, onApply, onClose }) {
+  const [data, setData] = useState(null)
+  const [loading, setLoading] = useState(true)
+  const [keyword, setKeyword] = useState('')
+  const cardRef = useRef(null)
+  const [rule, setRule] = useState(() => {
+    const current = fieldFilters[field] || {}
+    return { include: [...(current.include || [])], exclude: [...(current.exclude || [])] }
+  })
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    // 统计当前列时忽略该列自身的筛选，其他列的筛选照常生效
+    const others = { ...fieldFilters }
+    delete others[field]
+    alertApi.fieldStats(field, {
+      ...filters,
+      limit: 100,
+      ...(Object.keys(others).length ? { field_filters: JSON.stringify(others) } : {}),
+    })
+      .then((res) => { if (alive) setData(res) })
+      .catch((e) => { if (alive) toast.error(e.message || '统计加载失败') })
+      .finally(() => { if (alive) setLoading(false) })
+    return () => { alive = false }
+  }, [field])  // eslint-disable-line react-hooks/exhaustive-deps
+
+  useEffect(() => {
+    const onKey = (e) => { if (e.key === 'Escape') onClose() }
+    // 页面滚动后卡片与列头错位，直接关闭；卡片内部的列表滚动不受影响
+    const onScroll = (e) => {
+      if (cardRef.current && e.target instanceof Node && cardRef.current.contains(e.target)) return
+      onClose()
+    }
+    document.addEventListener('keydown', onKey)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      document.removeEventListener('keydown', onKey)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [onClose])
+
+  const toggle = (value, type) => setRule((prev) => {
+    const next = { include: [...prev.include], exclude: [...prev.exclude] }
+    if (type === 'include') {
+      next.exclude = next.exclude.filter((v) => v !== value)
+      next.include = next.include.includes(value)
+        ? next.include.filter((v) => v !== value)
+        : [...next.include, value]
+    } else {
+      next.include = next.include.filter((v) => v !== value)
+      next.exclude = next.exclude.includes(value)
+        ? next.exclude.filter((v) => v !== value)
+        : [...next.exclude, value]
+    }
+    return next
+  })
+
+  const items = (data?.items || []).filter(
+    (it) => !keyword || String(it.label).toLowerCase().includes(keyword.trim().toLowerCase())
+  )
+  const width = 300
+  const left = Math.max(8, Math.min(anchor.left, window.innerWidth - width - 12))
+  const top = Math.max(8, Math.min(anchor.bottom + 6, window.innerHeight - 430))
+
+  return createPortal((
+    <div className="fixed inset-0 z-[95]" onMouseDown={onClose} role="presentation">
+      <div
+        ref={cardRef}
+        className="absolute rounded-lg border border-border bg-card shadow-2xl"
+        style={{ left, top, width }}
+        onMouseDown={(e) => e.stopPropagation()}
+        role="dialog"
+        aria-label={`${label}统计`}
+      >
+        <div className="border-b border-border px-3 py-2">
+          <div className="mb-2 flex items-center justify-between">
+            <span className="text-xs font-semibold text-foreground">按「{label}」统计</span>
+            <button className="text-muted-foreground transition hover:text-foreground" onClick={onClose} title="关闭">
+              <X className="h-3.5 w-3.5" />
+            </button>
+          </div>
+          <input
+            className={`${inputBaseCls} h-7 w-full px-2 text-xs`}
+            placeholder="请输入"
+            value={keyword}
+            onChange={(e) => setKeyword(e.target.value)}
+          />
+        </div>
+        <div className="max-h-[264px] overflow-auto overscroll-contain py-1">
+          {loading ? (
+            <div className="px-3 py-6 text-center text-xs text-muted-foreground">加载中…</div>
+          ) : items.length === 0 ? (
+            <div className="px-3 py-6 text-center text-xs text-muted-foreground">暂无数据</div>
+          ) : items.map((it) => {
+            const included = rule.include.includes(it.value)
+            const excluded = rule.exclude.includes(it.value)
+            return (
+              <div
+                key={it.value || '(blank)'}
+                className={`flex items-center gap-1.5 px-3 py-1.5 text-xs ${included ? 'bg-primary/10 text-primary' : excluded ? 'bg-destructive/10 text-destructive' : 'hover:bg-muted'}`}
+              >
+                <button
+                  className={`shrink-0 transition ${included ? 'text-primary' : 'text-border hover:text-primary'}`}
+                  title="包含该值"
+                  onClick={() => toggle(it.value, 'include')}
+                >
+                  <PlusCircle className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  className={`shrink-0 transition ${excluded ? 'text-destructive' : 'text-border hover:text-destructive'}`}
+                  title="排除该值"
+                  onClick={() => toggle(it.value, 'exclude')}
+                >
+                  <MinusCircle className="h-3.5 w-3.5" />
+                </button>
+                <span className="min-w-0 flex-1 truncate" title={it.label}>{it.label}</span>
+                <span className="shrink-0 tabular-nums text-muted-foreground">{Number(it.count).toLocaleString('zh-CN')}</span>
+              </div>
+            )
+          })}
+        </div>
+        <div className="flex items-center justify-between gap-2 border-t border-border px-3 py-2">
+          <div className="flex min-w-0 items-center gap-2 text-xs text-muted-foreground">
+            <span className="shrink-0">共 {(data?.distinct ?? 0).toLocaleString('zh-CN')} 条</span>
+            <button
+              className="inline-flex min-w-0 items-center gap-1 transition hover:text-foreground"
+              title="复制当前列的全部字段值"
+              onClick={() => {
+                const text = (data?.items || []).map((i) => i.label).join('、')
+                if (!text) return
+                navigator.clipboard?.writeText(text)
+                  .then(() => toast.success('字段值已复制'))
+                  .catch(() => toast.error('复制失败'))
+              }}
+            >
+              <Copy className="h-3 w-3 shrink-0" />复制字段值
+            </button>
+          </div>
+          <div className="flex shrink-0 items-center gap-2">
+            <Button size="sm" variant="ghost" onClick={onClose}>取消</Button>
+            <Button size="sm" onClick={() => { onApply(field, rule); onClose() }}>确定</Button>
+          </div>
+        </div>
+      </div>
+    </div>
+  ), document.body)
+}
+
 function TimeCell({ v }) {
   if (!v) return <span className="text-muted-foreground">--</span>
   return <span className="font-mono text-xs text-muted-foreground">{fmtTime(v)}</span>
@@ -220,6 +550,10 @@ function AssetLinkCell({ id, name, ip }) {
 // ===== 全量列注册表（顺序即展示顺序；def=默认显示；cat=列选择器分组）=====
 // 告警名称与操作列固定显示，在组件内合并；列表接口已返回全量普通字段
 const COL_DEFS = [
+  {
+    key: 'gpt_verdict', header: 'GPT研判结论', width: '124px', cat: '研判', def: true,
+    render: (r) => <GptVerdictCell v={r.gpt_verdict} raw={r.gpt_verdict_raw} />,
+  },
   { key: 'uuid', header: 'UUID', width: '150px', cat: '标识', render: (r) => <TextCell v={r.uuid} mono muted /> },
   { key: 'xdr_alert_id', header: 'XDR告警ID', width: '150px', cat: '标识', render: (r) => <TextCell v={r.xdr_alert_id} mono muted /> },
   {
@@ -244,17 +578,13 @@ const COL_DEFS = [
   { key: 'threat_type', header: '威胁类型', width: '120px', cat: '威胁分类', render: (r) => <TextCell v={r.threat_type} /> },
   { key: 'threat_sub_type', header: '威胁子类型', width: '120px', cat: '威胁分类', render: (r) => <TextCell v={r.threat_sub_type} /> },
   {
-    key: 'ip', header: '源IP → 目的IP', width: '230px', cat: '源与目的', def: true,
-    render: (r) => (
-      <span className="flex items-center gap-1.5">
-        <IpCell raw={r.src_ip} />
-        <span className="text-muted-foreground">→</span>
-        <IpCell raw={r.dst_ip} />
-      </span>
-    ),
+    key: 'src_ip', header: '源IP', width: '160px', cat: '源与目的', def: true,
+    render: (r) => <IpCell raw={r.src_ip} region={r.src_region_name || [r.src_country, r.src_province].filter(Boolean).join(' ')} />,
   },
-  { key: 'src_ip', header: '源IP', width: '130px', cat: '源与目的', render: (r) => <IpCell raw={r.src_ip} /> },
-  { key: 'dst_ip', header: '目的IP', width: '130px', cat: '源与目的', render: (r) => <IpCell raw={r.dst_ip} /> },
+  {
+    key: 'dst_ip', header: '目的IP', width: '160px', cat: '源与目的', def: true,
+    render: (r) => <IpCell raw={r.dst_ip} region={r.dst_region_name} />,
+  },
   { key: 'src_port', header: '源端口', width: '90px', cat: '源与目的', numeric: true, render: (r) => <TextCell v={r.src_port} mono /> },
   { key: 'dst_port', header: '目的端口', width: '90px', cat: '源与目的', numeric: true, render: (r) => <TextCell v={r.dst_port} mono /> },
   { key: 'direction', header: '方向', width: '80px', cat: '源与目的', def: true, render: (r) => <TextCell v={r.direction_name} muted /> },
@@ -324,6 +654,8 @@ const COL_DEFS = [
   { key: 'created_at', header: '入库时间', width: '160px', cat: '时间', render: (r) => <TimeCell v={r.created_at} /> },
   { key: 'description', header: '告警描述', width: '220px', cat: '内容', render: (r) => <TextCell v={r.description} muted /> },
   { key: 'recommendation', header: '处置建议', width: '220px', cat: '内容', render: (r) => <TextCell v={r.recommendation} muted /> },
+  { key: 'url', header: 'URL', width: '220px', cat: '内容', render: (r) => <TextCell v={r.url} mono /> },
+  { key: 'domain', header: '域名', width: '160px', cat: '内容', render: (r) => <TextCell v={r.domain} mono /> },
   { key: 'proof_type', header: '举证类型', width: '100px', cat: '内容', render: (r) => <JsonCell v={r.proof_type} /> },
   { key: 'tenant', header: '租户', width: '110px', cat: '租户', render: (r) => <TextCell v={r.tenant} /> },
   { key: 'customer', header: '客户', width: '110px', cat: '租户', render: (r) => <TextCell v={r.customer} /> },
@@ -335,8 +667,23 @@ const DEFAULT_VISIBLE_KEYS = COL_DEFS.filter((c) => c.def).map((c) => c.key)
 const COLS_STORAGE_KEY = 'alert-list-visible-columns'
 // 列配置存储版本：新增默认显示列时 +1，并在加载时把新列并入旧配置
 // （旧配置不可能显式隐藏过当时尚不存在的列，并入不会覆盖用户选择）
-const COLS_STORAGE_VERSION = 2
+const COLS_STORAGE_VERSION = 3
 const COLS_V2_ADDED_DEF_KEYS = ['relate_asset']
+const COLS_V3_ADDED_DEF_KEYS = ['gpt_verdict']
+// 列顺序：默认顺序 + 本机持久化的自定义顺序（空数组表示尚未自定义，等同默认）
+const COL_ORDER_STORAGE_KEY = 'alert-list-column-order'
+const DEFAULT_COL_ORDER = ['alert_name', ...COL_DEFS.map((c) => c.key)]
+const COL_BY_KEY = new Map(COL_DEFS.map((c) => [c.key, c]))
+
+function loadColOrder() {
+  try {
+    const saved = JSON.parse(localStorage.getItem(COL_ORDER_STORAGE_KEY))
+    if (Array.isArray(saved)) return [...new Set(saved.filter((k) => DEFAULT_COL_ORDER.includes(k)))]
+  } catch (_) {
+    // 配置损坏时回退默认顺序
+  }
+  return []
+}
 
 // 读取用户列配置；兼容 v1 纯数组与旧版「已隐藏列」存储
 function loadVisibleCols() {
@@ -353,9 +700,17 @@ function loadVisibleCols() {
         ver = parsed.v || 1
       }
       if (keys) {
+        // 旧版「源IP → 目的IP」合并列已拆分为两列：迁移旧配置，避免用户丢列
+        if (keys.includes('ip')) {
+          keys = keys.filter((k) => k !== 'ip')
+          for (const key of ['src_ip', 'dst_ip']) {
+            if (!keys.includes(key)) keys.push(key)
+          }
+        }
         keys = keys.filter((k) => COL_DEFS.some((c) => c.key === k))
         if (ver < COLS_STORAGE_VERSION) {
-          keys = [...keys, ...COLS_V2_ADDED_DEF_KEYS.filter((k) => !keys.includes(k))]
+          if (ver < 2) keys = [...keys, ...COLS_V2_ADDED_DEF_KEYS.filter((k) => !keys.includes(k))]
+          if (ver < 3) keys = [...keys, ...COLS_V3_ADDED_DEF_KEYS.filter((k) => !keys.includes(k))]
         }
         return keys
       }
@@ -447,6 +802,10 @@ export default function AlertList() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [list, setList] = useState({ total: 0, items: [] })
+  // 列头统计卡片应用的字段筛选：{ [field]: { include: [...], exclude: [...] } }
+  const [fieldFilters, setFieldFilters] = useState({})
+  // 列头统计卡片锚点：{ field, label, rect }
+  const [statsAnchor, setStatsAnchor] = useState(null)
   const [stats, setStats] = useState(null)
   const [loading, setLoading] = useState(false)
   const [exporting, setExporting] = useState(false)
@@ -480,6 +839,16 @@ export default function AlertList() {
   }, [])
   const toggleCol = (key) => setVisibleCols((v) => (v.includes(key) ? v.filter((k) => k !== key) : [...v, key]))
 
+  // 列顺序：用户拖动表头后保存到本机；新增列自动排在末尾，隐藏的列保留其顺序位置
+  const [colOrder, setColOrder] = useState(loadColOrder)
+  useEffect(() => {
+    localStorage.setItem(COL_ORDER_STORAGE_KEY, JSON.stringify(colOrder))
+  }, [colOrder])
+  const orderedColKeys = useMemo(() => {
+    const custom = new Set(colOrder)
+    return [...colOrder, ...DEFAULT_COL_ORDER.filter((k) => !custom.has(k))]
+  }, [colOrder])
+
   // 列选择器：搜索过滤 + 按分组归类（保持注册表顺序）
   const colGroups = useMemo(() => {
     const q = colSearch.trim().toLowerCase()
@@ -507,6 +876,7 @@ export default function AlertList() {
     const s = savedSchemes.find((x) => x.name === name)
     if (!s) { setActiveScheme(''); return }
     setFilters({ ...s.filters })
+    setFieldFilters({})
     setQuickRange(s.quickRange || '')
     setActiveScheme(name)
     setPage(1)
@@ -543,11 +913,14 @@ export default function AlertList() {
 
   const load = useCallback(() => {
     setLoading(true)
-    alertApi.list(page, pageSize, filters)
+    alertApi.list(page, pageSize, {
+      ...filters,
+      field_filters: Object.keys(fieldFilters).length ? JSON.stringify(fieldFilters) : '',
+    })
       .then((res) => setList({ total: res.total || 0, items: res.items || [] }))
       .catch((e) => toast.error(e.message || '告警加载失败'))
       .finally(() => setLoading(false))
-  }, [page, pageSize, filters])
+  }, [page, pageSize, filters, fieldFilters])
 
   const loadStats = useCallback(() => {
     alertApi.stats()
@@ -582,12 +955,15 @@ export default function AlertList() {
 
   const handleExport = () => {
     setExporting(true)
-    alertApi.export(filters)
+    alertApi.export({
+      ...filters,
+      field_filters: Object.keys(fieldFilters).length ? JSON.stringify(fieldFilters) : '',
+    })
       .then((blob) => {
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
         a.href = url
-        a.download = `告警列表_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_${Date.now().toString().slice(-6)}.csv`
+        a.download = `安全告警分析_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_${Date.now().toString().slice(-6)}.csv`
         a.click()
         URL.revokeObjectURL(url)
         toast.success(`已导出 ${list.total} 条告警记录`)
@@ -616,6 +992,16 @@ export default function AlertList() {
     .finally(() => setBatchSubmitting(false))
   }
 
+  const applyFieldFilter = (field, rule) => {
+    setFieldFilters((prev) => {
+      const next = { ...prev }
+      if (!rule || (!rule.include.length && !rule.exclude.length)) delete next[field]
+      else next[field] = { include: [...rule.include], exclude: [...rule.exclude] }
+      return next
+    })
+    setPage(1)
+  }
+
   const resetFilters = () => {
     setFilters({
       start_time: iso(new Date(Date.now() - 24 * 3600 * 1000)), end_time: '',
@@ -623,6 +1009,7 @@ export default function AlertList() {
       keyword: '', parse_status: '', device_type: '',
       sort: 'occur_timestamp', order: 'desc',
     })
+    setFieldFilters({})
     setQuickRange('24h')
     setPage(1)
   }
@@ -655,7 +1042,7 @@ export default function AlertList() {
         {r.aggregation_count > 1 && (
           <span
             className="inline-flex shrink-0 items-center rounded border border-primary/30 bg-primary/5 px-1.5 py-0.5 text-xs font-medium text-primary"
-            title={`同类告警聚合：${r.aggregation_count} 条合并展示`}
+            title={`同类告警聚合：${r.aggregation_count} 条合并展示${Array.isArray(r.src_ip) && r.src_ip.length > 1 ? `，涉及 ${r.src_ip.length} 个源 IP` : ''}`}
           >
             ×{r.aggregation_count.toLocaleString('zh-CN')}
           </span>
@@ -663,33 +1050,80 @@ export default function AlertList() {
       </span>
     ),
   }
-  const actionsCol = {
-    key: 'actions', header: '操作', width: canStartTicket && canExport ? '165px' : (canStartTicket || canExport ? '125px' : '90px'),
-    render: (r) => (
-      <div className="flex items-center gap-1" onClick={(e) => e.stopPropagation()}>
-        <button type="button" className="btn-secondary btn-sm" title="详情" onClick={() => setDrawerId(r.id)}>
-          <Search className="h-3.5 w-3.5" />
-        </button>
-        {canStartTicket && (
-          <button type="button" className="btn-secondary btn-sm" title="发起工单（按流程字段映射自动预填）" onClick={() => startTicket(r)}>
-            <ClipboardCheck className="h-3.5 w-3.5" />
-          </button>
-        )}
-        {canExport && (
-          <button type="button" className="btn-secondary btn-sm" title="导出当前筛选" onClick={handleExport}>
-            <Download className="h-3.5 w-3.5" />
-          </button>
-        )}
-      </div>
-    ),
-  }
-
   const hasActiveFilters = filters.risk_levels.length || filters.attack_states.length || filters.deal_statuses.length
     || filters.stages.length || filters.directions.length || filters.keyword || filters.parse_status || filters.device_type
-    || filters.end_time
+    || filters.end_time || Object.keys(fieldFilters).length > 0
 
-  // 可见列：告警名称（固定）+ 注册表勾选列（注册表顺序）+ 操作（固定）
-  const visibleColumns = [alertNameCol, ...COL_DEFS.filter((c) => visibleCols.includes(c.key)), actionsCol]
+  // 可见列：告警名称（固定）+ 注册表勾选列（注册表顺序）；操作统一放在表格上方的操作栏
+  // 源/目的 IP 列：注入筛选 / GPT排查 / 资产详情跳转
+  const openAsset = (asset) => {
+    if (!guardNavPermission('asset_list', 'view', '资产清单')) return
+    navigate(`/assets/list?keyword=${encodeURIComponent(asset.ip || asset.name || '')}`)
+  }
+  // 显示列 = 固定的告警名称列 + 用户勾选的列，整体按自定义顺序排列
+  // 可统计字段：列头追加统计入口（漏斗图标），点击弹出统计卡片
+  const withStatsTrigger = (def) => {
+    if (!def || !(def.key in STATS_FIELD_LABELS)) return def
+    return {
+      ...def,
+      header: (
+        <span className="inline-flex min-w-0 items-center gap-1">
+          {def.header}
+          <button
+            className="shrink-0 rounded p-0.5 text-muted-foreground/50 transition hover:bg-muted hover:text-primary"
+            title={`按「${STATS_FIELD_LABELS[def.key]}」统计`}
+            onMouseDown={(e) => e.stopPropagation()}
+            onClick={(e) => {
+              e.stopPropagation()
+              setStatsAnchor({
+                field: def.key,
+                label: STATS_FIELD_LABELS[def.key],
+                rect: e.currentTarget.getBoundingClientRect(),
+              })
+            }}
+          >
+            <FilterIcon className="h-3 w-3" />
+          </button>
+        </span>
+      ),
+    }
+  }
+
+  const visibleColumns = orderedColKeys
+    .filter((k) => k === 'alert_name' || visibleCols.includes(k))
+    .map((k) => withStatsTrigger(
+      k === 'alert_name' ? alertNameCol
+        : k === 'src_ip' || k === 'dst_ip'
+          ? {
+              ...COL_BY_KEY.get(k),
+              render: (r) => (
+                <IpCell
+                  raw={r[k]}
+                  infos={r[`${k}_info`]}
+                  onFilter={(ip) => setF({ keyword: ip })}
+                  onGpt={() => setDrawerId(r.id)}
+                  onAsset={openAsset}
+                />
+              ),
+            }
+          : COL_BY_KEY.get(k)
+    ))
+
+  // 表头拖拽换位：把被拖列移到目标列之间（含首尾），未显示的列顺序保持不变
+  const handleColumnReorder = (from, to) => {
+    const keys = visibleColumns.map((c) => c.key)
+    const moved = keys[from]
+    if (!moved || from === to) return
+    const rest = keys.filter((k) => k !== moved)
+    rest.splice(to, 0, moved)
+    // 以当前完整顺序为基准，把被拖列插到落点前后两个显示列之间
+    const full = orderedColKeys.filter((k) => k !== moved)
+    const prev = rest[to - 1]
+    const next = rest[to + 1]
+    const at = prev ? full.indexOf(prev) + 1 : next ? full.indexOf(next) : full.length
+    full.splice(at, 0, moved)
+    setColOrder(full)
+  }
 
   // 高级筛选中的激活条件数（「更多筛选」按钮徽标）
   const advancedActiveCount = (
@@ -728,8 +1162,20 @@ export default function AlertList() {
     if (!quickRange && (filters.start_time || filters.end_time)) {
       chips.push({ key: 'time', text: `自定义时间段`, clear: () => setQuick('24h') })
     }
+    // 列头统计卡片应用的字段筛选（包含/排除）
+    for (const [field, rule] of Object.entries(fieldFilters)) {
+      const parts = []
+      if (rule.include?.length) parts.push(`包含 ${rule.include.map((v) => v || '未知').join('、')}`)
+      if (rule.exclude?.length) parts.push(`排除 ${rule.exclude.map((v) => v || '未知').join('、')}`)
+      if (!parts.length) continue
+      chips.push({
+        key: `ff_${field}`,
+        text: `${STATS_FIELD_LABELS[field] || field}: ${parts.join('；')}`,
+        clear: () => applyFieldFilter(field, null),
+      })
+    }
     return chips
-  }, [filters, quickRange])
+  }, [filters, quickRange, fieldFilters])
 
   // 状态指标条统计：从当前页数据派生（列表为服务端分页，计数仅代表当前页分布）
   const pageStats = useMemo(() => {
@@ -754,7 +1200,7 @@ export default function AlertList() {
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
         <div className="flex min-w-0 items-baseline gap-3">
-          <h1 className="text-2xl font-semibold tracking-tight text-foreground">告警列表</h1>
+          <h1 className="text-2xl font-semibold tracking-tight text-foreground">安全告警分析</h1>
           {!loading && (
             <span className="text-xs text-muted-foreground">
               共 <span className="font-medium tabular-nums text-foreground">{fmtNum(list.total)}</span> 条告警
@@ -762,7 +1208,7 @@ export default function AlertList() {
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <button type="button" onClick={load} className="btn-secondary btn-sm" title="刷新告警列表">
+          <button type="button" onClick={load} className="btn-secondary btn-sm" title="刷新安全告警分析">
             <RefreshCw className={`mr-1 h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> 刷新
           </button>
           {canExport && (
@@ -1011,7 +1457,35 @@ export default function AlertList() {
         </div>
       )}
 
-      {/* 告警表格（后端分页；表头工具行含列自定义） */}
+      {/* 操作栏：对勾选的告警统一操作（详情 / 发起工单需勾选一条；处置支持批量） */}
+      <div className="mb-3 flex flex-wrap items-center gap-2">
+        <span className="rounded-lg border border-border bg-card px-3 py-1.5 text-sm text-foreground">
+          已选 <span className="font-semibold tabular-nums text-primary">{selected.length}</span>
+        </span>
+        <Button size="sm" variant="secondary" onClick={() => selected.length === 1 ? setDrawerId(selected[0]) : toast.error('请勾选一条告警查看详情')}>
+          <Search className="h-3.5 w-3.5" />详情
+        </Button>
+        {canStartTicket && (
+          <Button size="sm" variant="secondary" title="按流程字段映射自动预填工单" onClick={() => {
+            const row = list.items?.find((x) => x.id === selected[0])
+            if (selected.length !== 1 || !row) { toast.error('发起工单请勾选一条告警'); return }
+            startTicket(row)
+          }}>
+            <ClipboardCheck className="h-3.5 w-3.5" />发起工单
+          </Button>
+        )}
+        {canHandle && (
+          <Button size="sm" variant="secondary" onClick={() => selected.length ? setBatchOpen(true) : toast.error('请先勾选告警')}>
+            <ShieldCheck className="h-3.5 w-3.5" />处置
+          </Button>
+        )}
+        {selected.length > 0 && (
+          <button type="button" className="text-xs text-muted-foreground transition hover:text-foreground" onClick={() => setSelected([])}>
+            取消选择
+          </button>
+        )}
+      </div>
+
       <Card className="p-0" bodyClassName="p-0">
         <div className="flex items-center justify-between border-b border-border px-4 py-2.5">
           <span className="text-xs text-muted-foreground">
@@ -1061,12 +1535,12 @@ export default function AlertList() {
                   )}
                 </div>
                 <div className="mt-1 flex items-center justify-between border-t border-border px-2 pt-2">
-                  <span className="text-xs text-muted-foreground">已显示 {visibleCols.length} / {COL_DEFS.length} 列</span>
+                  <span className="text-xs text-muted-foreground" title="拖动表头可调整列顺序">已显示 {visibleCols.length} / {COL_DEFS.length} 列 · 拖动表头可调整顺序</span>
                   <button
                     className="text-xs text-primary transition hover:underline"
-                    onClick={() => setVisibleCols(DEFAULT_VISIBLE_KEYS)}
+                    onClick={() => { setVisibleCols(DEFAULT_VISIBLE_KEYS); setColOrder([]) }}
                   >
-                    恢复默认
+                    重置为默认
                   </button>
                 </div>
               </div>
@@ -1075,11 +1549,15 @@ export default function AlertList() {
         </div>
         <DataTable
           className="table-stagger"
+          resizable
+          columnStorageKey="alert-list-col-widths"
+          columnDraggable
+          onColumnReorder={handleColumnReorder}
           columns={visibleColumns}
           data={list.items}
           loading={loading}
           rowKey="id"
-          selectable={canHandle}
+          selectable
           selectedKeys={selected}
           onSelectChange={setSelected}
           onRowClick={(r) => setDrawerId(r.id)}
@@ -1127,27 +1605,25 @@ export default function AlertList() {
       </Card>
 
       {/* 详情抽屉（60% 宽，Tab） */}
+      {/* 列头统计卡片 */}
+      {statsAnchor && (
+        <FieldStatsCard
+          field={statsAnchor.field}
+          label={statsAnchor.label}
+          anchor={statsAnchor.rect}
+          filters={filters}
+          fieldFilters={fieldFilters}
+          onApply={applyFieldFilter}
+          onClose={() => setStatsAnchor(null)}
+        />
+      )}
+
       <AlertDetailDrawer
         open={drawerId != null}
         alertId={drawerId}
         onClose={() => setDrawerId(null)}
         onHandled={load}
       />
-
-      {/* 批量处置浮窗 */}
-      {canHandle && selected.length > 0 && (
-        <div className="fixed bottom-6 left-1/2 z-[100] -translate-x-1/2">
-          <div className="flex items-center gap-3 rounded-xl border border-border bg-card px-5 py-3 shadow-2xl">
-            <span className="text-sm font-medium text-foreground">已选 {selected.length} 条告警</span>
-            <Button size="sm" variant="primary" onClick={() => setBatchOpen(true)}>
-              <ShieldCheck className="h-3.5 w-3.5" /> 批量处置
-            </Button>
-            <button className="text-muted-foreground transition hover:text-foreground" onClick={() => setSelected([])}>
-              <X className="h-4 w-4" />
-            </button>
-          </div>
-        </div>
-      )}
 
       {/* 保存筛选方案弹窗 */}
       <Modal
@@ -1181,7 +1657,7 @@ export default function AlertList() {
         <div className="fixed inset-0 z-[120] flex items-center justify-center">
           <div className="absolute inset-0 bg-black/50 backdrop-blur-sm" onClick={() => setBatchOpen(false)} />
           <div className="relative w-[480px] rounded-xl border border-border bg-card p-6 shadow-2xl">
-            <h3 className="mb-4 text-base font-semibold text-foreground">批量处置告警</h3>
+            <h3 className="mb-4 text-base font-semibold text-foreground">处置告警（{selected.length} 条）</h3>
             <div className="space-y-4">
               <div>
                 <label className="mb-1 block text-xs text-muted-foreground">目标处置状态</label>

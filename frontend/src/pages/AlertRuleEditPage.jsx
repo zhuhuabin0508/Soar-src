@@ -65,6 +65,7 @@ const TEMPLATE_VARS = ['threat_type', 'alert_name', 'src_ip', 'dst_ip', 'device_
 
 // ===== 表单转换（行数据 / 模板载荷 → 表单；表单 → 后端 RuleCreate 载荷）=====
 const defaultLeaf = () => ({ field: 'risk_level', op: 'in', value: [0, 1] })
+export const newCondLeaf = defaultLeaf
 
 export function ruleToForm(src) {
   const ov = src?.override || {}
@@ -279,15 +280,17 @@ function ValueInput({ cond, onChange }) {
 }
 
 // 字段下拉（分组，常用在前；支持自定义字段兜底）——CompactSelect 自绘菜单（无原生弹层黑闪）
-function FieldSelect({ value, onChange, className }) {
+function FieldSelect({ value, onChange, className, excludeFields }) {
   const known = ALL_FIELDS.includes(value)
+  // excludeFields：调用方不支持的字段（如运营规则页排除 device_name），从下拉中隐藏
+  const excludes = excludeFields || []
   return (
     <CompactSelect size="md" variant="input" className={className} value={value}
       onChange={(e) => onChange(e.target.value)}>
       {!value && <option value="">选择字段</option>}
       {FIELD_GROUPS.map((g) => (
         <optgroup key={g.label} label={g.label}>
-          {g.fields.map((f) => <option key={`${g.label}-${f}`} value={f}>{fieldLabel(f)}（{f}）</option>)}
+          {g.fields.filter((f) => !excludes.includes(f)).map((f) => <option key={`${g.label}-${f}`} value={f}>{fieldLabel(f)}（{f}）</option>)}
         </optgroup>
       ))}
       {!known && value && <optgroup label="自定义字段"><option value={value}>{value}</option></optgroup>}
@@ -301,7 +304,7 @@ const LEAF_OP_CLS = `${inputBaseCls} h-8 w-[160px] shrink-0`
 const DEL_BTN_CLS = 'flex h-8 w-8 shrink-0 items-center justify-center rounded-md text-muted-foreground transition hover:bg-accent hover:text-destructive'
 
 // 叶子行：字段 240 / 操作符 160 固定对齐；值+删除位成组自适应（窄屏整组换行，不溢出卡片）
-function CondLeaf({ leaf, onChange, onRemove, disableRemove }) {
+function CondLeaf({ leaf, onChange, onRemove, disableRemove, excludeFields }) {
   const set = (patch) => {
     const next = { ...leaf, ...patch }
     // 切到无需取值的操作符清空值；切字段时枚举值类型可能不匹配，重置值
@@ -313,7 +316,7 @@ function CondLeaf({ leaf, onChange, onRemove, disableRemove }) {
   }
   return (
     <div className="group flex w-full flex-wrap items-center gap-2 rounded-md px-1 py-1 transition hover:bg-accent">
-      <FieldSelect className={LEAF_FIELD_CLS} value={leaf.field} onChange={(v) => set({ field: v })} />
+      <FieldSelect className={LEAF_FIELD_CLS} value={leaf.field} excludeFields={excludeFields} onChange={(v) => set({ field: v })} />
       <CompactSelect size="md" className="w-[160px] shrink-0" value={leaf.op} onChange={(e) => set({ op: e.target.value })}>
         {OPS.map((o) => <option key={o.value} value={o.value}>{o.label}</option>)}
       </CompactSelect>
@@ -330,7 +333,8 @@ function CondLeaf({ leaf, onChange, onRemove, disableRemove }) {
 }
 
 // 条件组（递归；depth=1 顶层组、depth=2 第二层组；depth>=2 不允许再嵌组）
-function CondGroup({ group, depth, onChange, onRemove }) {
+// 导出供运营规则页复用同一套条件构建器；excludeFields 为调用方不支持、需从字段下拉隐藏的字段
+export function CondGroup({ group, depth, onChange, onRemove, excludeFields }) {
   const setItem = (idx, next) => onChange({ ...group, items: group.items.map((it, i) => (i === idx ? next : it)) })
   const removeItem = (idx) => onChange({ ...group, items: group.items.filter((_, i) => i !== idx) })
   const addLeaf = () => onChange({ ...group, items: [...group.items, defaultLeaf()] })
@@ -367,6 +371,7 @@ function CondGroup({ group, depth, onChange, onRemove }) {
               key={i} group={item} depth={depth + 1}
               onChange={(next) => setItem(i, next)}
               onRemove={() => removeItem(i)}
+              excludeFields={excludeFields}
             />
           ) : (
             <CondLeaf
@@ -374,6 +379,7 @@ function CondGroup({ group, depth, onChange, onRemove }) {
               onChange={(next) => setItem(i, next)}
               onRemove={() => removeItem(i)}
               disableRemove={false}
+              excludeFields={excludeFields}
             />
           )
         ))}
@@ -1200,26 +1206,32 @@ export default function AlertRuleEditPage() {
           </SectionCard>
 
           {/* ⑤ 告警聚合 */}
-          <SectionCard no="⑤" title="告警聚合" desc="告警生成侧去重：同键同窗的告警合并为一条，聚合计数累加（与统计触发不同）">
+          <SectionCard no="⑤" title="告警聚合" desc="系统默认按「同攻击手法 + 同目标（忽略源 IP）」自动合并；此处可自定义聚合键覆盖默认策略">
             {!aggEnabled ? (
-              <button type="button"
-                className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border py-2.5 text-xs text-muted-foreground transition hover:border-primary/50 hover:text-primary"
-                onClick={() => { setAggEnabled(true); setF({ aggregation: form.aggregation || { window: { value: 30, unit: 'minute' }, keys: [] } }) }}>
-                <Plus className="h-3.5 w-3.5" />启用告警聚合
-              </button>
+              <div className="space-y-2">
+                <div className="rounded-md border border-border bg-muted px-3 py-2 text-xs leading-relaxed text-muted-foreground">
+                  未自定义时使用系统默认合并：同一规则下，告警名称 / 威胁分类 / 攻击状态 / 风险等级 / 攻击目标 IP、端口 / 协议等相同（不比较源 IP、源端口），
+                  系统默认窗口（默认 30 分钟）内合并为一条，并累积展示不同源 IP。
+                </div>
+                <button type="button"
+                  className="flex w-full items-center justify-center gap-1.5 rounded-md border border-dashed border-border py-2.5 text-xs text-muted-foreground transition hover:border-primary/50 hover:text-primary"
+                  onClick={() => { setAggEnabled(true); setF({ aggregation: form.aggregation || { window: { value: 30, unit: 'minute' }, keys: [] } }) }}>
+                  <Plus className="h-3.5 w-3.5" />自定义聚合键（覆盖默认策略）
+                </button>
+              </div>
             ) : (
               <div className="space-y-4 rounded-lg border border-border bg-muted p-4">
                 <div className="flex items-center justify-between">
-                  <span className="text-xs text-foreground">满足以下条件的多条告警将聚合为一条，聚合计数在告警详情中展示</span>
+                  <span className="text-xs text-foreground">满足以下条件的多条告警将聚合为一条，聚合计数与源 IP 列表在告警详情中展示</span>
                   <button type="button"
                     className="flex h-7 items-center gap-1 rounded-md px-2 text-xs text-muted-foreground transition hover:bg-accent hover:text-destructive"
                     onClick={() => confirm({
-                      title: '停用告警聚合',
-                      message: '停用后，同键同窗的告警将各自产生独立记录。确认停用？',
+                      title: '恢复默认合并策略',
+                      message: '将清除当前自定义聚合键，恢复系统默认的「同攻击手法 + 同目标」合并策略。确认？',
                       variant: 'warning',
-                      confirmText: '停用',
+                      confirmText: '恢复默认',
                     }).then((ok) => { if (ok) { setAggEnabled(false); setF({ aggregation: null }) } })}>
-                    <Trash2 className="h-3.5 w-3.5" />停用
+                    <Trash2 className="h-3.5 w-3.5" />恢复默认
                   </button>
                 </div>
                 <div className="grid grid-cols-1 gap-4 md:grid-cols-2">
@@ -1292,7 +1304,7 @@ export default function AlertRuleEditPage() {
                 <SummaryRow k="分组" v={form.group || '--'} />
                 <SummaryRow k="作用范围" v={form.scope === 'global' ? '全部设备' : form.device_type || '未指定'} />
                 <SummaryRow k="条件数" v={`${treeLeafCount(tree)} 条`} />
-                <SummaryRow k="聚合" v={aggEnabled && form.aggregation?.keys?.length ? `${form.aggregation.window.value}${unitName(form.aggregation.window.unit)} / ${form.aggregation.keys.length} 键` : '未启用'} />
+                <SummaryRow k="聚合" v={aggEnabled && form.aggregation?.keys?.length ? `${form.aggregation.window.value}${unitName(form.aggregation.window.unit)} / ${form.aggregation.keys.length} 键` : '系统默认策略'} />
               </div>
             </div>
 

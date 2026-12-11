@@ -93,7 +93,7 @@ export const ENUM_FIELDS = {
 // ===== 字段类型（值输入联动：数字 / IP 支持 CIDR）=====
 export const NUMERIC_FIELDS = [
   'risk_level', 'severity', 'confidence', 'src_port', 'dst_port',
-  'direction', 'attack_state', 'stage', 'deal_status',
+  'direction', 'attack_state', 'stage', 'deal_status', 'http_status', 'login_success',
 ]
 export const IP_FIELDS = ['src_ip', 'dst_ip', 'host_ip']
 
@@ -117,6 +117,14 @@ export const FIELD_GROUPS = [
     fields: ['src_ip', 'src_port', 'dst_ip', 'dst_port', 'protocol', 'host_ip', 'device_type', 'device_name', 'user_name'],
   },
   {
+    label: 'HTTP 与应用层',
+    fields: ['url', 'domain', 'http_uri', 'http_method', 'http_status', 'referer', 'user_agent', 'request_content_type', 'response_content_type', 'request_head', 'request_body', 'response_head', 'response_body', 'packet_data'],
+  },
+  {
+    label: '文件与登录',
+    fields: ['file_name', 'file_path', 'virus_name', 'login_user', 'login_type', 'login_success'],
+  },
+  {
     label: '租户与来源',
     fields: ['tenant', 'customer'],
   },
@@ -131,6 +139,12 @@ export const fieldLabel = (f) => {
     severity: '原始严重度', confidence: '置信度', tenant: '租户', customer: '客户', description: '告警描述',
     direction: '方向', direction_name: '方向名', attack_state: '攻击状态', attack_state_name: '攻击状态名',
     deal_status: '处置状态', stage: '阶段', stage_name: '阶段名', threat_sub_type_alias: '威胁子类',
+    url: 'URL', domain: '域名', http_uri: 'URI', http_method: '请求方法', http_status: '响应状态码',
+    referer: 'Referer', user_agent: 'User-Agent', request_content_type: '请求内容类型',
+    response_content_type: '响应内容类型', request_head: '请求头', request_body: '请求体',
+    response_head: '响应头', response_body: '响应体', packet_data: '数据包',
+    file_name: '文件名', file_path: '文件路径', virus_name: '病毒名',
+    login_user: '登录用户', login_type: '登录类型', login_success: '登录结果',
   }
   return labels[f] || f
 }
@@ -184,10 +198,10 @@ const nodeSummary = (node) => {
   return `${fieldLabel(node.field)} ${opLabel(node.op)}${NO_VALUE_OPS.includes(node.op) ? '' : ` ${fmtCondValue(node.field, node.op, node.value)}`}`
 }
 
-// 条件树叶子计数
+// 条件树叶子计数（根节点是没有 type 的 {logic, items} 容器，需与条件组一样递归）
 export const treeLeafCount = (node) => {
   if (!node) return 0
-  if (node.type === 'group') return (node.items || []).reduce((acc, it) => acc + treeLeafCount(it), 0)
+  if (Array.isArray(node.items)) return node.items.reduce((acc, it) => acc + treeLeafCount(it), 0)
   return node.field ? 1 : 0
 }
 

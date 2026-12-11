@@ -238,6 +238,12 @@ def _sync_role_permission_modules(db) -> None:
     grant_new_actions = (
         db.query(SystemConfig).filter(SystemConfig.key == grant_key).first() is None
     )
+    # 运营规则（alert_ops_rule）是细粒度动作迁移之后才新增的模块，单独记一次性标记：
+    # 已做过上面迁移的库不会再进入 grant_new_actions，否则存量角色永远补不上运营规则权限
+    ops_rule_key = "permissions.alert_ops_rule_migrated"
+    grant_alert_ops_rule = (
+        db.query(SystemConfig).filter(SystemConfig.key == ops_rule_key).first() is None
+    )
     for role in roles:
         if role.name == "admin":
             if role.permissions != full:
@@ -248,7 +254,11 @@ def _sync_role_permission_modules(db) -> None:
         # 所有非 admin 角色（含系统内置 analyst / viewer）统一走迁移：
         # 升级后首个启动补新增动作并清理旧键，后续启动保留管理员对系统角色的显式调整
         perms = role.permissions if isinstance(role.permissions, dict) else {}
-        migrated = migrate_permissions(perms, grant_new_actions=grant_new_actions)
+        migrated = migrate_permissions(
+            perms,
+            grant_new_actions=grant_new_actions,
+            grant_alert_ops_rule=grant_alert_ops_rule,
+        )
         if migrated != perms:
             role.permissions = migrated
             db.add(role)
@@ -258,6 +268,13 @@ def _sync_role_permission_modules(db) -> None:
             key=grant_key,
             value="1",
             description="权限矩阵导入/导出等细粒度动作已完成一次性升级迁移",
+        ))
+        changed += 1
+    if grant_alert_ops_rule:
+        db.add(SystemConfig(
+            key=ops_rule_key,
+            value="1",
+            description="运营规则权限已沿用告警规则权限完成一次性升级迁移",
         ))
         changed += 1
     if changed:
@@ -366,6 +383,21 @@ async def lifespan(app: FastAPI):
             _db.close()
     except Exception as exc:  # noqa: BLE001
         logger.warning("IP 封禁研判智能体初始化失败（忽略，首次调用时惰性重试）: %s", exc)
+    # 告警综合分析智能体（安全GPT分析）幂等初始化 + 一次性停用旧「仅分析」规则
+    # （仅在告警综合分析自动触发开启时执行，每个库只执行一次）
+    try:
+        from app.core.alert_analyst.ensure import ensure_alert_analyst_agent
+        from app.database import SessionLocal
+        from app.workflow.trigger import disable_legacy_analysis_rule
+
+        _db = SessionLocal()
+        try:
+            ensure_alert_analyst_agent(_db)
+            disable_legacy_analysis_rule(_db)
+        finally:
+            _db.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("告警综合分析智能体初始化失败（忽略，首次调用时惰性重试）: %s", exc)
     # 推送系统更新通知（版本变化时广播到通知中心）
     try:
         from app.core.changelog import notify_system_update
@@ -378,13 +410,7 @@ async def lifespan(app: FastAPI):
             db.close()
     except Exception as exc:  # noqa: BLE001
         logger.warning("更新通知推送失败（忽略）: %s", exc)
-    # 启动备份调度器（按策略自动备份）
-    try:
-        from app.api.v1.backup import start_backup_scheduler
-
-        start_backup_scheduler()
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("备份调度器启动失败（忽略）: %s", exc)
+    # 定时备份由 Celery Beat 每分钟触发 scan_backup_schedule，不在 API 进程内启动线程
     # 启动模型健康检查调度器（每 5 分钟探测所有启用的配置）
     try:
         from app.core.model_health_scheduler import start_health_scheduler

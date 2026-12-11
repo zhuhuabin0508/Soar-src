@@ -2,7 +2,7 @@
 // 统一按钮 / 卡片 / 页面容器 / 页面标题 / 徽章 / 数据表格 / 状态组件
 // 所有组件遵循语义令牌（bg-background / text-foreground / border-border 等），
 // 明暗主题切换零改动。提炼自 soar-ui-design skill。
-import { isValidElement, createElement, Fragment, useState, useRef, useEffect, useMemo, Children } from 'react'
+import { isValidElement, createElement, Fragment, useState, useRef, useEffect, useLayoutEffect, useMemo, Children } from 'react'
 import { createPortal } from 'react-dom'
 import { ChevronDown, ChevronLeft, ChevronRight, Calendar, Clock, Search, X } from 'lucide-react'
 import { useDensityStore, DENSITY_CLASS } from '../store/densityStore'
@@ -514,6 +514,12 @@ export function DataTable({
   // 可展开行：expandedKeys 为展开的 rowKey 列表，renderExpandedRow(row) 渲染展开内容
   expandedKeys = [],
   renderExpandedRow,
+  // 列宽可拖拽调整：columnStorageKey 用于 localStorage 持久化每列宽度
+  resizable = false,
+  columnStorageKey = '',
+  // 列顺序可拖拽调整：拖动表头换位，落点后触发 onColumnReorder(起始下标, 目标下标)
+  columnDraggable = false,
+  onColumnReorder,
 }) {
   // 数据密度:全局 store,所有 DataTable 共享
   const density = useDensityStore((s) => s.density)
@@ -521,6 +527,117 @@ export function DataTable({
   // 拖拽排序状态：dragIndex=被拖起的行下标，dragOverIndex=悬停目标行下标
   const [dragIndex, setDragIndex] = useState(null)
   const [dragOverIndex, setDragOverIndex] = useState(null)
+  // 列拖拽状态：colDragKey=被拖起的列 key；colDrop=悬停落点 {key, edge}
+  const [colDragKey, setColDragKey] = useState(null)
+  const [colDrop, setColDrop] = useState(null)
+  const tableRef = useRef(null)
+  const colFlipRef = useRef(null)
+  const colDragKeyRef = useRef(null)
+  // 表头拖拽自动横向滚动：指针停在表格可视区左右边缘并停留片刻后，滚动表格以够到被裁剪的列
+  const colAutoScrollRef = useRef(0)
+  const colAutoScrollDirRef = useRef(0)
+  const colAutoScrollAtRef = useRef(0)
+  const stopColAutoScroll = () => {
+    cancelAnimationFrame(colAutoScrollRef.current)
+    colAutoScrollRef.current = 0
+    colAutoScrollDirRef.current = 0
+  }
+  const runColAutoScroll = (dir) => {
+    stopColAutoScroll()
+    colAutoScrollDirRef.current = dir
+    colAutoScrollAtRef.current = performance.now()
+    let last = performance.now()
+    const step = (now) => {
+      const el = tableRef.current
+      if (!el || colDragKeyRef.current === null) { colAutoScrollRef.current = 0; return }
+      if (now - colAutoScrollAtRef.current > 250) {
+        el.scrollLeft += dir * Math.min(24, ((now - last) / 1000) * 600)
+      }
+      last = now
+      colAutoScrollRef.current = requestAnimationFrame(step)
+    }
+    colAutoScrollRef.current = requestAnimationFrame(step)
+  }
+  useEffect(() => stopColAutoScroll, [])
+  const colKeys = columns.map((c) => c.key)
+  // 被拖列的插入位置：落点紧邻原位置时属于无效换位，不显示占位线
+  const colInsertAt = colDrop
+    ? colKeys.indexOf(colDrop.key) + (colDrop.edge === 'right' ? 1 : 0)
+    : -1
+  const colDropValid = columnDraggable && colDragKey !== null && colDrop !== null
+    && colInsertAt !== colKeys.indexOf(colDragKey) && colInsertAt !== colKeys.indexOf(colDragKey) + 1
+
+  // 列换位动画（FLIP）：换位前记录各受影响列单元格的位置，换位后先位移回原处再过渡到新位置
+  useLayoutEffect(() => {
+    const flip = colFlipRef.current
+    if (!flip || !tableRef.current) return
+    colFlipRef.current = null
+    const moved = []
+    flip.keys.forEach((key) => {
+      const olds = flip.rects.get(key)
+      if (!olds) return
+      tableRef.current.querySelectorAll(`[data-col-key="${key}"]`).forEach((el, i) => {
+        const dx = olds[i] - el.getBoundingClientRect().left
+        if (!dx) return
+        el.style.transition = 'none'
+        el.style.transform = `translateX(${dx}px)`
+        moved.push(el)
+      })
+    })
+    if (!moved.length) return
+    const raf = requestAnimationFrame(() => {
+      requestAnimationFrame(() => {
+        moved.forEach((el) => {
+          el.style.transition = 'transform 200ms cubic-bezier(0.33, 1, 0.68, 1)'
+          el.style.transform = ''
+        })
+      })
+    })
+    const timer = setTimeout(() => {
+      moved.forEach((el) => { el.style.transition = ''; el.style.transform = '' })
+    }, 240)
+    return () => {
+      cancelAnimationFrame(raf)
+      clearTimeout(timer)
+      moved.forEach((el) => { el.style.transition = ''; el.style.transform = '' })
+    }
+  }, [colKeys.join('\u0000')])
+  // 列宽：优先使用用户拖拽后的宽度（localStorage 持久化），否则用列定义默认值
+  const [colWidths, setColWidths] = useState(() => {
+    if (!resizable || !columnStorageKey) return {}
+    try {
+      const saved = JSON.parse(localStorage.getItem(columnStorageKey) || '{}')
+      return saved && typeof saved === 'object' ? saved : {}
+    } catch (_) {
+      return {}
+    }
+  })
+  useEffect(() => {
+    if (!resizable || !columnStorageKey) return
+    try {
+      localStorage.setItem(columnStorageKey, JSON.stringify(colWidths))
+    } catch (_) {
+      // localStorage 不可用时忽略，仅当前会话生效
+    }
+  }, [colWidths, columnStorageKey, resizable])
+  const startColResize = (e, col) => {
+    e.preventDefault()
+    e.stopPropagation()
+    const startX = e.clientX
+    const startWidth = e.currentTarget.parentElement?.getBoundingClientRect().width || 120
+    const onMove = (ev) => {
+      const next = Math.max(72, Math.min(720, startWidth + ev.clientX - startX))
+      setColWidths((prev) => ({ ...prev, [col.key]: Math.round(next) }))
+    }
+    const onUp = () => {
+      document.removeEventListener('mousemove', onMove)
+      document.removeEventListener('mouseup', onUp)
+      document.body.style.cursor = ''
+    }
+    document.body.style.cursor = 'col-resize'
+    document.addEventListener('mousemove', onMove)
+    document.addEventListener('mouseup', onUp)
+  }
   // 选择状态计算：selectedKeys 为跨页累计集合，表头全选只针对当前页 pageKeys
   const selectedSet = new Set(selectedKeys)
   const expandedSet = new Set(expandedKeys)
@@ -566,8 +683,23 @@ export function DataTable({
 
   return (
     <div
+      ref={tableRef}
       className={`table-wrap overflow-x-auto ${maxHeight ? 'overflow-y-auto' : ''} ${className}`}
       style={maxHeight ? { maxHeight: typeof maxHeight === 'number' ? `${maxHeight}px` : maxHeight } : undefined}
+      onDragOver={(e) => {
+        if (!columnDraggable || colDragKeyRef.current === null) return
+        const el = e.currentTarget
+        const rect = el.getBoundingClientRect()
+        const scrollable = el.scrollWidth > el.clientWidth + 1
+        const dir = scrollable && e.clientX > rect.right - 40 && el.scrollLeft + el.clientWidth < el.scrollWidth - 1 ? 1
+          : scrollable && e.clientX < rect.left + 40 && el.scrollLeft > 0 ? -1 : 0
+        if (dir !== colAutoScrollDirRef.current) {
+          if (dir) runColAutoScroll(dir)
+          else stopColAutoScroll()
+        }
+      }}
+      onDragEnd={stopColAutoScroll}
+      onDrop={stopColAutoScroll}
     >
       {/* table-fixed：列宽按 width 分配，超长内容配合单元格 overflow 截断，
           避免长描述把表格撑出横向滚动条 */}
@@ -602,15 +734,80 @@ export function DataTable({
               // 长字段名场景可由列配置 wrapHeader: true 显式开启换行
               <th
                 key={col.key}
-                className={`px-4 align-middle leading-snug ${dCls.header} font-semibold ${col.numeric ? 'text-right tabular-nums' : ''} ${col.wrapHeader ? 'break-words whitespace-normal' : 'truncate whitespace-nowrap'} ${col.className || ''} ${stickyCellCls(col, true)}`}
-                style={col.sticky || col.width ? {
-                  ...(col.width ? { width: col.width } : {}),
+                data-col-key={columnDraggable ? col.key : undefined}
+                draggable={columnDraggable}
+                onDragStart={(e) => {
+                  if (!columnDraggable) return
+                  colDragKeyRef.current = col.key
+                  setColDragKey(col.key)
+                  e.dataTransfer.effectAllowed = 'move'
+                  try { e.dataTransfer.setData('text/plain', col.key) } catch (_) {}
+                }}
+                onDragOver={(e) => {
+                  if (!columnDraggable || colDragKey === null) return
+                  e.preventDefault()
+                  e.dataTransfer.dropEffect = 'move'
+                  const rect = e.currentTarget.getBoundingClientRect()
+                  const edge = e.clientX - rect.left < rect.width / 2 ? 'left' : 'right'
+                  if (!colDrop || colDrop.key !== col.key || colDrop.edge !== edge) setColDrop({ key: col.key, edge })
+                }}
+                onDragLeave={() => {
+                  if (colDrop && colDrop.key === col.key) setColDrop(null)
+                }}
+                onDrop={(e) => {
+                  if (!columnDraggable || colDragKey === null) return
+                  e.preventDefault()
+                  if (colDropValid && onColumnReorder && tableRef.current) {
+                    const from = colKeys.indexOf(colDragKey)
+                    const to = colInsertAt > from ? colInsertAt - 1 : colInsertAt
+                    const [lo, hi] = from < to ? [from, to] : [to, from]
+                    const rects = new Map()
+                    // 只记录位置发生变化的列，减少测量开销
+                    colKeys.slice(lo, hi + 1).forEach((key) => {
+                      rects.set(key, [...tableRef.current.querySelectorAll(`[data-col-key="${key}"]`)].map((el) => el.getBoundingClientRect().left))
+                    })
+                    colFlipRef.current = { keys: colKeys.slice(lo, hi + 1), rects }
+                    onColumnReorder(from, to)
+                  }
+                  colDragKeyRef.current = null
+                  setColDragKey(null)
+                  setColDrop(null)
+                }}
+                onDragEnd={() => { colDragKeyRef.current = null; setColDragKey(null); setColDrop(null) }}
+                className={`relative px-4 align-middle leading-snug ${dCls.header} font-semibold ${col.numeric ? 'text-right tabular-nums' : ''} ${col.wrapHeader ? 'break-words whitespace-normal' : 'truncate whitespace-nowrap'} ${col.className || ''} ${stickyCellCls(col, true)} ${columnDraggable ? 'cursor-grab active:cursor-grabbing' : ''} ${columnDraggable && colDragKey === col.key ? 'opacity-40' : ''}`}
+                style={col.sticky || col.width || colWidths[col.key] ? {
+                  ...(colWidths[col.key] || col.width ? { width: colWidths[col.key] || col.width } : {}),
                   ...(col.sticky === 'left' ? { left: `${col.stickyOffset || 0}px` } : {}),
                   ...(col.sticky === 'right' ? { right: 0 } : {}),
                 } : undefined}
                 title={typeof col.header === 'string' ? col.header : undefined}
               >
                 {col.header}
+                {colDropValid && colDrop.key === col.key && (
+                  <span
+                    className={`absolute bottom-0 top-0 z-20 w-0.5 bg-primary ${colDrop.edge === 'left' ? 'left-0' : 'right-0'}`}
+                  />
+                )}
+                {resizable && (
+                  <span
+                    role="separator"
+                    aria-orientation="vertical"
+                    onMouseDown={(e) => startColResize(e, col)}
+                    onDoubleClick={(e) => {
+                      e.stopPropagation()
+                      setColWidths((prev) => {
+                        const next = { ...prev }
+                        delete next[col.key]
+                        return next
+                      })
+                    }}
+                    className="group absolute right-0 top-0 z-10 flex h-full w-2 cursor-col-resize select-none items-center justify-center"
+                    title="拖动调整列宽，双击恢复默认"
+                  >
+                    {/* 参考 XDR：默认仅一条极淡的细分隔线，悬停时整列高亮，不抢内容视觉 */}
+                    <span className="h-4 w-px bg-border/60 transition-all duration-150 group-hover:h-full group-hover:bg-primary/40" />
+                  </span>
+                )}
               </th>
             ))}
           </tr>
@@ -686,6 +883,7 @@ export function DataTable({
                   {columns.map((col) => (
                     <td
                       key={col.key}
+                      data-col-key={columnDraggable ? col.key : undefined}
                       className={`overflow-hidden text-ellipsis whitespace-nowrap px-4 ${dCls.cell} text-foreground ${col.numeric ? 'text-right tabular-nums' : ''} ${col.className || ''} ${stickyCellCls(col, false)}`}
                       style={
                         col.sticky === 'left' ? { left: `${col.stickyOffset || 0}px` }

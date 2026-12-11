@@ -633,6 +633,63 @@ def run_lightweight_migrations(engine) -> None:
                 "relate_asset_ip": "VARCHAR(64) NOT NULL DEFAULT ''",
             },
         )
+        # alert_events 表新增应用层标准字段（URL / 域名 / 请求响应、文件与病毒、登录）
+        # 新接入设备按这套标准字段解析映射。
+        # URL / 域名 / 请求头取值、文件信息、登录用户名来自被监控的请求或设备上报，
+        # 长度不受系统控制，用 TEXT（定长列会让整条告警入库失败）
+        ensure_columns(
+            engine,
+            "alert_events",
+            {
+                "url": "TEXT NOT NULL DEFAULT ''",
+                "http_uri": "TEXT NOT NULL DEFAULT ''",
+                "domain": "TEXT NOT NULL DEFAULT ''",
+                "http_method": "VARCHAR(16) NOT NULL DEFAULT ''",
+                "http_status": "INTEGER NOT NULL DEFAULT -1",
+                "referer": "TEXT NOT NULL DEFAULT ''",
+                "user_agent": "TEXT NOT NULL DEFAULT ''",
+                "request_content_type": "TEXT NOT NULL DEFAULT ''",
+                "response_content_type": "TEXT NOT NULL DEFAULT ''",
+                "request_head": "TEXT NOT NULL DEFAULT ''",
+                "request_body": "TEXT NOT NULL DEFAULT ''",
+                "response_head": "TEXT NOT NULL DEFAULT ''",
+                "response_body": "TEXT NOT NULL DEFAULT ''",
+                "packet_data": "TEXT NOT NULL DEFAULT ''",
+                "file_name": "TEXT NOT NULL DEFAULT ''",
+                "file_path": "TEXT NOT NULL DEFAULT ''",
+                "virus_name": "TEXT NOT NULL DEFAULT ''",
+                "login_user": "TEXT NOT NULL DEFAULT ''",
+                "login_type": "VARCHAR(32) NOT NULL DEFAULT ''",
+                "login_success": "INTEGER NOT NULL DEFAULT -1",
+            },
+        )
+        # 上述自由文本列由 VARCHAR 改为 TEXT：已按定长建列的库在这里升级，
+        # 幂等（已是 TEXT 则跳过）
+        try:
+            insp_alert_text = inspect(engine)
+            if insp_alert_text.has_table("alert_events"):
+                alert_text_cols = (
+                    "url", "http_uri", "domain", "referer", "user_agent",
+                    "request_content_type", "response_content_type",
+                    "file_name", "file_path", "virus_name", "login_user",
+                )
+                varchar_cols = [
+                    c["name"] for c in insp_alert_text.get_columns("alert_events")
+                    if c["name"] in alert_text_cols
+                    and getattr(c.get("type"), "length", None) is not None
+                ]
+                if varchar_cols:
+                    # 一条语句完成，只加一次表锁
+                    alters = ", ".join(
+                        f'ALTER COLUMN "{col}" TYPE TEXT' for col in varchar_cols
+                    )
+                    with engine.begin() as conn:
+                        conn.execute(text(f'ALTER TABLE "alert_events" {alters}'))
+                    logger.info(
+                        "轻量迁移: alert_events 自由文本列已改为 TEXT: %s", ", ".join(varchar_cols)
+                    )
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("轻量迁移: alert_events 自由文本列改 TEXT 失败（忽略）: %s", exc)
         # alert_rules 表新增 created_by / updated_by 列（规则操作人，列表展示）
         ensure_columns(
             engine,
@@ -695,8 +752,28 @@ def run_lightweight_migrations(engine) -> None:
                     'ON "alert_events" ("dedup_fingerprint") '
                     "WHERE \"dedup_fingerprint\" <> ''"
                 ))
+                # 默认告警合并查询：同规则 + 同聚合键 + 时间窗内
+                conn.execute(text(
+                    'CREATE INDEX IF NOT EXISTS "ix_alert_events_rule_agg_created" '
+                    'ON "alert_events" ("alert_rule_id", "aggregation_key", "created_at")'
+                ))
+                # XDR 分类 / 关联日志补全任务：按设备类型 + 入库时间扫描告警表
+                conn.execute(text(
+                    'CREATE INDEX IF NOT EXISTS "ix_alert_events_device_type_created" '
+                    'ON "alert_events" ("device_type", "created_at")'
+                ))
         except Exception:  # noqa: BLE001
             logger.exception("轻量迁移: alert_events 事件身份索引创建失败（不阻塞启动）")
+        # 工作流执行记录清理按 execution_id 删除子表记录：子表补索引
+        for _exec_table in ("execution_logs", "execution_traces"):
+            try:
+                with engine.begin() as conn:
+                    conn.execute(text(
+                        f'CREATE INDEX IF NOT EXISTS "ix_{_exec_table}_execution_id" '
+                        f'ON "{_exec_table}" ("execution_id")'
+                    ))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("轻量迁移: %s.execution_id 索引创建失败（忽略）: %s", _exec_table, exc)
         # ban_records 表新增工单同步来源列
         # （工单应急处置节点提交后同步封禁记录：来源工单 + 封禁设备信息）
         ensure_columns(
@@ -707,6 +784,8 @@ def run_lightweight_migrations(engine) -> None:
                 "ticket_no": "VARCHAR(32)",
                 "ticket_node": "VARCHAR(64)",
                 "ban_device": "VARCHAR(255)",
+                # 封禁操作人账号（历史记录为空，仅后续新记录写入）
+                "ban_operator": "VARCHAR(64)",
             },
         )
         # alert_rule_groups 表种子预置分组（表由 create_all 建立后补种子，幂等）
@@ -1408,6 +1487,7 @@ def run_lightweight_migrations(engine) -> None:
                         ("ix_ban_records_reason_trgm", "reason"),
                         ("ix_ban_records_ban_device_trgm", "ban_device"),
                         ("ix_ban_records_ticket_no_trgm", "ticket_no"),
+                        ("ix_ban_records_ban_operator_trgm", "ban_operator"),
                         ("ix_ban_records_unban_operator_trgm", "unban_operator"),
                     ):
                         conn.execute(text(

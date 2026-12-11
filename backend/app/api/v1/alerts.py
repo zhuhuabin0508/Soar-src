@@ -15,7 +15,7 @@ from typing import Any, Optional
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import func, or_
+from sqlalchemy import and_, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
@@ -24,6 +24,8 @@ from app.database import get_db
 from app.dependencies import get_current_user, require_permission
 from app.models.alert_event import AlertEvent
 from app.models.alert_handle_log import AlertHandleLog
+from app.models.alert_related_log import AlertRelatedLog
+from app.models.alert_agent_analysis import AlertAgentAnalysis
 from app.models.ingestion_metric import IngestionMetric
 from app.models.parse_error import ParseErrorQueue
 from app.models.user import User
@@ -40,6 +42,23 @@ SORTABLE_COLUMNS = {
     "created_at": AlertEvent.created_at,
 }
 
+# 列头统计（点击字段查看取值分布）：字段 → (展示名, 取值列)；gpt_verdict 由分析结果归一化派生
+FIELD_STATS_COLUMNS = {
+    "alert_name": ("告警名称", AlertEvent.alert_name),
+    "threat_type": ("威胁类型", AlertEvent.threat_type),
+    "threat_class": ("威胁分类", AlertEvent.threat_class),
+    "device_type": ("设备类型", AlertEvent.device_type),
+    "risk_level": ("风险等级", AlertEvent.risk_level_name),
+    "attack_state": ("攻击状态", AlertEvent.attack_state_name),
+    "deal_status": ("处置状态", AlertEvent.deal_status_name),
+    "stage": ("告警阶段", AlertEvent.stage_name),
+    "direction": ("访问方向", AlertEvent.direction_name),
+    "protocol": ("协议", AlertEvent.protocol),
+    "parse_status": ("解析状态", AlertEvent.parse_status),
+    "event_version": ("事件版本", AlertEvent.event_version),
+    "gpt_verdict": ("GPT研判结论", None),
+}
+
 # JSON 文本字段 → 反序列化（列表/详情共用，体积可控）
 _JSON_FIELDS = (
     "devices", "host_ip", "risk_tag", "src_ip", "dst_ip",
@@ -47,6 +66,9 @@ _JSON_FIELDS = (
 )
 # 详情专有 JSON 字段（体积大，列表模式不返回）
 _JSON_FIELDS_DETAIL = ("parse_warnings", "threat_define")
+
+# IP 列表字段：展示前按唯一值去重（XDR 聚合告警会重复上报同一 IP）
+_IP_LIST_FIELDS = ("src_ip", "dst_ip", "host_ip")
 
 
 def _load_json(raw: Any) -> Any:
@@ -57,6 +79,21 @@ def _load_json(raw: Any) -> Any:
         except (ValueError, TypeError):
             return raw
     return raw
+
+
+def _dedupe_ip_list(value: Any) -> Any:
+    """IP 数组去重（保留首次出现顺序）；非数组原样返回。"""
+    if not isinstance(value, list):
+        return value
+    seen = set()
+    out = []
+    for item in value:
+        key = "" if item is None else str(item).strip()
+        if not key or key in seen:
+            continue
+        seen.add(key)
+        out.append(item)
+    return out
 
 # 导出 CSV 列（表头 → 取值字段）
 _EXPORT_COLUMNS = [
@@ -114,6 +151,7 @@ def _build_query(
     keyword: str,
     parse_status: str,
     device_type: str,
+    field_filters: Optional[dict] = None,
 ):
     """构造告警列表筛选查询（列表/统计/导出共用）。"""
     query = db.query(AlertEvent)
@@ -146,6 +184,8 @@ def _build_query(
                 AlertEvent.dst_ip.ilike(like),
             )
         )
+    if field_filters:
+        query = _apply_field_filters(db, query, field_filters)
     return query
 
 
@@ -253,16 +293,41 @@ def _serialize(row: AlertEvent, *, full: bool = False, list_mode: bool = False) 
         "threat_type": row.threat_type,
         "threat_sub_type": row.threat_sub_type,
         "proof_type": row.proof_type,
+        # 应用层标准字段（URL / 域名 / 请求响应、文件与病毒、登录）
+        "url": row.url or "",
+        "http_uri": row.http_uri or "",
+        "domain": row.domain or "",
+        "http_method": row.http_method or "",
+        "http_status": row.http_status if row.http_status is not None else -1,
+        "referer": row.referer or "",
+        "user_agent": row.user_agent or "",
+        "request_content_type": row.request_content_type or "",
+        "response_content_type": row.response_content_type or "",
+        "file_name": row.file_name or "",
+        "file_path": row.file_path or "",
+        "virus_name": row.virus_name or "",
+        "login_user": row.login_user or "",
+        "login_type": row.login_type or "",
+        "login_success": row.login_success if row.login_success is not None else -1,
     })
     # 中等 JSON 字段：反序列化（列表/详情共用）
     for field in _JSON_FIELDS:
-        data[field] = _load_json(getattr(row, field, None))
+        value = _load_json(getattr(row, field, None))
+        if field in _IP_LIST_FIELDS:
+            value = _dedupe_ip_list(value)
+        data[field] = value
     if not full:
         return data
     # ===== 详情专有：超大文本字段 + 详情 JSON 字段 =====
     data.update({
         "proof_description": row.proof_description,
         "base_content": row.base_content,
+        # 请求/响应报文等长文本仅详情返回
+        "request_head": row.request_head or "",
+        "request_body": row.request_body or "",
+        "response_head": row.response_head or "",
+        "response_body": row.response_body or "",
+        "packet_data": row.packet_data or "",
     })
     for field in _JSON_FIELDS_DETAIL:
         data[field] = _load_json(getattr(row, field, None))
@@ -271,9 +336,349 @@ def _serialize(row: AlertEvent, *, full: bool = False, list_mode: bool = False) 
     return data
 
 
+# ===== GPT 研判结论（列表列）=====
+# 分析结论归一化到标准取值：等待GPT研判 / 真实攻击成功 / 真实攻击未成功 / 误报 /
+# 脆弱性访问 / 主机失陷活动 / 病毒木马活动 / 疑似攻击行为 / 数据不足
+GPT_VERDICT_WAITING = "等待GPT研判"
+GPT_VERDICT_INSUFFICIENT = "数据不足"
+# (标准取值, 命中关键词)：按顺序匹配结论原文，未命中时保留原文（自定义结论）
+_GPT_VERDICT_PATTERNS = (
+    (GPT_VERDICT_INSUFFICIENT, ("数据不足", "信息不足", "无法判定", "证据不足")),
+    ("误报", ("误报", "正常业务", "业务正常", "白名单", "爬虫", "公开文件", "公开站点", "sitemap", "正常访问")),
+    ("病毒木马活动", ("病毒", "木马", "恶意软件", "蠕虫")),
+    ("主机失陷活动", ("失陷", "被控", "后门")),
+    ("脆弱性访问", ("脆弱性", "漏洞扫描", "漏洞探测", "扫描探测", "敏感文件", "文件探测", "信息收集")),
+    ("疑似攻击行为", ("疑似", "可疑")),
+    ("真实攻击未成功", ("未成功", "失败", "未遂", "已阻断", "被拦截")),
+    ("真实攻击成功", ("成功",)),
+)
+# 无法归类的历史自由文本结论统一归入「疑似攻击行为」，保证列表与统计只出现标准结论档位
+GPT_VERDICT_FALLBACK = "疑似攻击行为"
+
+
+def _normalize_gpt_verdict(verdict: str) -> str:
+    """模型给出的结论 → 标准研判结论（仅限截图确认的档位，无法归类时归入疑似攻击行为）。"""
+    value = (verdict or "").strip()
+    for label, keywords in _GPT_VERDICT_PATTERNS:
+        if any(keyword in value for keyword in keywords):
+            return label
+    return GPT_VERDICT_FALLBACK
+
+
+def _attach_gpt_verdicts(db: Session, items: list[dict]) -> None:
+    """为列表行补充 GPT 研判结论：分析中/未分析显示「等待GPT研判」，分析失败显示「数据不足」。"""
+    ids = [item["id"] for item in items]
+    if not ids:
+        return
+    rows = (
+        db.query(AlertAgentAnalysis.alert_id, AlertAgentAnalysis.status, AlertAgentAnalysis.result)
+        .filter(AlertAgentAnalysis.alert_id.in_(ids))
+        .all()
+    )
+    by_alert = {alert_id: (status, result) for alert_id, status, result in rows}
+    for item in items:
+        status, result = by_alert.get(item["id"], (None, None))
+        verdict = ""
+        if status == "success" and isinstance(result, dict):
+            verdict = str(result.get("verdict") or "").strip()
+        if verdict:
+            item["gpt_verdict"] = _normalize_gpt_verdict(verdict)
+            item["gpt_verdict_raw"] = verdict
+        elif status == "failed" or status == "success":
+            item["gpt_verdict"] = GPT_VERDICT_INSUFFICIENT
+        else:
+            # 尚未分析 / 排队中 / 分析中
+            item["gpt_verdict"] = GPT_VERDICT_WAITING
+        item["gpt_analysis_status"] = status or "none"
+
+
+# ===== 列头统计 / 字段筛选 =====
+def _parse_field_filters(raw: str) -> dict:
+    """字段筛选 JSON → {field: {include: [...], exclude: [...]}}；非法内容直接忽略。"""
+    if not raw:
+        return {}
+    try:
+        data = json.loads(raw)
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    out: dict = {}
+    for field, rule in data.items():
+        if field not in FIELD_STATS_COLUMNS or not isinstance(rule, dict):
+            continue
+
+        def _values(key: str) -> list[str]:
+            values = rule.get(key)
+            if not isinstance(values, list):
+                return []
+            return [str(v) for v in values if v is not None][:200]
+
+        include, exclude = _values("include"), _values("exclude")
+        if include or exclude:
+            out[field] = {"include": include, "exclude": exclude}
+    return out
+
+
+def _gpt_verdict_categories(db: Session, query) -> dict[int, str]:
+    """查询范围内每条告警的研判结论档位（没有分析记录的告警不出现在结果中）。"""
+    ids_sub = query.with_entities(AlertEvent.id.label("id")).subquery()
+    verdict_expr = AlertAgentAnalysis.result["verdict"].as_string()
+    rows = (
+        db.query(AlertAgentAnalysis.alert_id, AlertAgentAnalysis.status, verdict_expr)
+        .join(ids_sub, ids_sub.c.id == AlertAgentAnalysis.alert_id)
+        .all()
+    )
+    out: dict[int, str] = {}
+    for alert_id, status, verdict in rows:
+        text = (verdict or "").strip()
+        if status == "success" and text:
+            out[alert_id] = _normalize_gpt_verdict(text)
+        elif status == "failed" or status == "success":
+            out[alert_id] = GPT_VERDICT_INSUFFICIENT
+        else:
+            out[alert_id] = GPT_VERDICT_WAITING
+    return out
+
+
+def _apply_field_filters(db: Session, query, field_filters: Optional[dict]):
+    """把列头统计卡片里的包含/排除条件应用到查询上。"""
+    for field, rule in (field_filters or {}).items():
+        include = rule.get("include") or []
+        exclude = rule.get("exclude") or []
+        if not include and not exclude:
+            continue
+        _, col = FIELD_STATS_COLUMNS[field]
+        if col is not None:
+            # 空值（NULL 或空串）在统计卡片里显示为「未知」，筛选时按同一口径处理
+            include_blank = "" in include
+            exclude_blank = "" in exclude
+            include_values = [v for v in include if v != ""]
+            exclude_values = [v for v in exclude if v != ""]
+            if include:
+                conds = []
+                if include_blank:
+                    conds.append(or_(col.is_(None), col == ""))
+                if include_values:
+                    conds.append(col.in_(include_values))
+                query = query.filter(or_(*conds))
+            if exclude:
+                conds = []
+                if exclude_blank:
+                    conds.append(and_(col.is_not(None), col != ""))
+                if exclude_values:
+                    conds.append(or_(col.is_(None), ~col.in_(exclude_values)))
+                query = query.filter(and_(*conds))
+            continue
+        # GPT研判结论：先解析查询范围内每条告警的结论档位，再按档位保留
+        categories = _gpt_verdict_categories(db, query)
+        alert_ids = [row[0] for row in query.with_entities(AlertEvent.id).all()]
+        keep = []
+        for alert_id in alert_ids:
+            category = categories.get(alert_id, GPT_VERDICT_WAITING)
+            if include and category not in include:
+                continue
+            if exclude and category in exclude:
+                continue
+            keep.append(alert_id)
+        query = query.filter(AlertEvent.id.in_(keep)) if keep else query.filter(False)
+    return query
+
+
+def _serialize_agent_analysis(row: Optional[AlertAgentAnalysis]) -> Optional[dict]:
+    """告警综合分析结果序列化（无记录返回 None）。"""
+    if row is None:
+        return None
+    return {
+        "id": row.id,
+        "status": row.status,
+        "trigger_source": row.trigger_source,
+        "agent_id": row.agent_id,
+        "model_name": row.model_name,
+        "run_id": row.run_id,
+        "result": row.result,
+        "thinking": row.thinking,
+        "input_tokens": row.input_tokens,
+        "output_tokens": row.output_tokens,
+        "duration_ms": row.duration_ms,
+        "error_msg": row.error_msg,
+        "started_at": row.started_at,
+        "finished_at": row.finished_at,
+    }
+
+
+# ===== IP 上下文：资产精确匹配 / 归属地区 =====
+# 资产卡片展示的扩展字段（assets.extra_fields）
+_ASSET_EXTRA_KEYS = ("操作系统", "实例名称", "业务区", "运维单位", "责任人", "资产一级分类", "资产二级分类")
+_IP_CTX_MAX_IPS = 5
+# IP 归属地区进程内缓存（地址库基本不变；同一 IP 在列表翻页/刷新时反复出现）
+_IP_REGION_CACHE: dict[str, str] = {}
+_IP_REGION_CACHE_MAX = 20000
+
+
+def _lookup_ip_regions(db: Session, ips: list[str]) -> dict[str, str]:
+    """批量查询 IP 归属地区：每个地址库只查一次，结果与逐个点查（``lookup_ip_region``）一致。
+
+    单个点查用 ``ip_range @> ip`` 取出各库命中的网段，再按地址库优先级取首个能拼出
+    归属地区的库；同一地址库内命中多个网段时取起始地址最大的网段。这里一次取回
+    包含任一待查地址的网段并按 IP 分组，沿用同一选取规则。
+    """
+    import ipaddress
+    from bisect import bisect_left
+
+    from sqlalchemy import BigInteger, bindparam, text as sa_text
+    from sqlalchemy.dialects.postgresql import ARRAY
+
+    from app.api.v1.ip_library import LIBRARY_DEFS, LIBRARY_MODELS, _exclude_hk_mo_overlap
+    from app.core.ip_region import _REGION_LIBRARY_PRIORITY, _compose_region_text
+
+    ip_by_value: dict[int, str] = {}
+    for ip in ips:
+        try:
+            addr = ipaddress.IPv4Address(str(ip or "").strip())
+        except ValueError:
+            continue
+        ip_by_value.setdefault(int(addr), ip)
+    if not ip_by_value:
+        return {}
+
+    values = sorted(ip_by_value)
+    matches: dict[int, list[dict]] = {value: [] for value in values}
+    # 包含任一待查地址的网段一次取回（GiST 索引支持 @> ANY，仍是每个地址一次索引探测）
+    contains_any = sa_text("ip_range @> ANY(CAST(:ips AS bigint[]))").bindparams(
+        bindparam("ips", value=values, type_=ARRAY(BigInteger))
+    )
+    for library_type, model in LIBRARY_MODELS.items():
+        query = db.query(model).filter(contains_any)
+        if library_type == "overseas":
+            # 港澳网段归属 hk_mo，点查不再重复返回 overseas 的同网段记录
+            query = query.filter(_exclude_hk_mo_overlap(model))
+        for record in query.order_by(model.ip_start).all():
+            match = {
+                "library_type": library_type,
+                "library_label": LIBRARY_DEFS[library_type]["label"],
+                **record.to_dict(),
+            }
+            # 网段为右开区间 [ip_start, ip_end)：二分找出落在该网段内的待查地址
+            for value in values[bisect_left(values, record.ip_start):bisect_left(values, record.ip_end)]:
+                matches[value].append(match)
+
+    regions: dict[str, str] = {}
+    for value, ip in ip_by_value.items():
+        by_type = {
+            match.get("library_type"): match
+            for match in matches[value]
+            if isinstance(match, dict) and match.get("library_type")
+        }
+        for library_type in _REGION_LIBRARY_PRIORITY:
+            match = by_type.get(library_type)
+            if not match:
+                continue
+            text = _compose_region_text(match)
+            if text:
+                regions[ip] = text
+                break
+    return regions
+
+
+def _attach_ip_context(db: Session, rows: list, items: list[dict]) -> None:
+    """为序列化结果补充 src_ip_info / dst_ip_info。
+
+    每个 IP 一项 {ip, region, asset}：asset 为本地资产库中「单个 IP 完全相同」的资产
+    （网段/区间包含不算匹配，按未匹配处理）；未匹配时 region 取 IP 地址库归属地区，
+    再回退告警自带的区域名。XDR 自带的关联资产名称作为目的侧兜底。
+    """
+    try:
+        from app.core.asset_index_cache import ensure_asset_index
+
+        single = ensure_asset_index(db).get("single") or {}
+    except Exception:  # noqa: BLE001
+        logger.warning("资产索引加载失败，IP 上下文按未匹配资产处理", exc_info=True)
+        single = {}
+
+    resolved: dict[str, dict] = {}
+    asset_ids: set[int] = set()
+
+    def resolve(ip: str) -> dict:
+        info = resolved.get(ip)
+        if info is None:
+            hit = single.get(ip)
+            info = {"ip": ip, "region": "", "asset": None, "asset_id": int(hit[0]) if hit else None}
+            resolved[ip] = info
+            if info["asset_id"]:
+                asset_ids.add(info["asset_id"])
+        return info
+
+    for row, data in zip(rows, items):
+        for side in ("src", "dst"):
+            raw = _dedupe_ip_list(_load_json(getattr(row, f"{side}_ip", None)))
+            ips = raw if isinstance(raw, list) else ([raw] if raw else [])
+            infos = []
+            for ip in ips[:_IP_CTX_MAX_IPS]:
+                text = "" if ip is None else str(ip).strip()
+                if not text:
+                    continue
+                info = resolve(text)
+                if (
+                    info["asset"] is None and info["asset_id"] is None
+                    and row.relate_asset_name and text == (row.relate_asset_ip or "").strip()
+                ):
+                    info["asset"] = {"id": None, "name": row.relate_asset_name, "type_code": "", "external": True}
+                infos.append(info)
+            data[f"{side}_ip_info"] = infos
+
+    if asset_ids:
+        from app.models.asset import Asset
+
+        for asset in db.query(Asset).filter(Asset.id.in_(asset_ids)).all():
+            extra = _load_json(asset.extra_fields) if asset.extra_fields else {}
+            info = {
+                "id": asset.id,
+                "name": asset.name or asset.identifier or "",
+                "type_code": asset.type_code or "",
+                "ip": asset.ip or asset.identifier or "",
+                "owner": asset.owner or "",
+                "department": asset.department or "",
+                "criticality": asset.criticality or "",
+                "status": asset.status or "",
+                "location": asset.location or "",
+                "extra": {k: extra[k] for k in _ASSET_EXTRA_KEYS if isinstance(extra, dict) and extra.get(k)},
+            }
+            for item in resolved.values():
+                if item["asset_id"] == asset.id:
+                    item["asset"] = info
+
+    if any(not i["asset"] for i in resolved.values()):
+        # 缓存未命中的地址一次批量查询（每个地址库只查一次），结果写回进程内缓存
+        uncached = sorted({
+            item["ip"] for item in resolved.values()
+            if item["asset"] is None and item["ip"] not in _IP_REGION_CACHE
+        })
+        if uncached:
+            try:
+                regions = _lookup_ip_regions(db, uncached)
+            except Exception:  # noqa: BLE001
+                logger.warning("IP 归属地区批量查询失败，按无归属地区处理", exc_info=True)
+                regions = {}
+            for ip in uncached:
+                if len(_IP_REGION_CACHE) >= _IP_REGION_CACHE_MAX:
+                    _IP_REGION_CACHE.clear()
+                _IP_REGION_CACHE[ip] = regions.get(ip, "")
+        for item in resolved.values():
+            if item["asset"] is None:
+                item["region"] = _IP_REGION_CACHE.get(item["ip"], "")
+    for row, data in zip(rows, items):
+        for side in ("src", "dst"):
+            fallback = data.get(f"{side}_region_name") or " ".join(
+                x for x in (data.get(f"{side}_country"), data.get(f"{side}_province")) if x
+            ).strip()
+            for info in data[f"{side}_ip_info"]:
+                info["region"] = info["region"] or fallback
+                info.pop("asset_id", None)
+
+
 @router.get("", dependencies=[Depends(require_permission("alert", "view"))])
-def list_alerts(
-    page: int = Query(1, ge=1),
+def list_alerts(    page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     sort: str = Query("occur_timestamp", description="排序字段：occur_timestamp/risk_level/severity/created_at"),
     order: str = Query("desc", description="asc / desc"),
@@ -287,6 +692,7 @@ def list_alerts(
     keyword: str = Query("", description="源IP/目的IP/告警名称模糊匹配"),
     parse_status: str = Query("", description="success/partial/fail"),
     device_type: str = Query("", description="设备类型"),
+    field_filters: str = Query("", description="列头统计卡片筛选 JSON"),
     db: Session = Depends(get_db),
 ) -> dict:
     """分页查询告警（深分页用延迟关联：先取 id 子查询再回表）。"""
@@ -306,6 +712,7 @@ def list_alerts(
         keyword=keyword.strip(),
         parse_status=parse_status,
         device_type=device_type,
+        field_filters=_parse_field_filters(field_filters),
     )
     total = query.count()
 
@@ -328,9 +735,12 @@ def list_alerts(
         .order_by(order_col, AlertEvent.id.desc())
         .all()
     )
+    items = [_serialize(r, list_mode=True) for r in rows]
+    _attach_ip_context(db, rows, items)
+    _attach_gpt_verdicts(db, items)
     return {
         "total": total,
-        "items": [_serialize(r, list_mode=True) for r in rows],
+        "items": items,
         "page": page,
         "page_size": page_size,
     }
@@ -396,13 +806,173 @@ def alert_stats(db: Session = Depends(get_db)) -> dict:
     }
 
 
+@router.get("/field-stats", dependencies=[Depends(require_permission("alert", "view"))])
+def alert_field_stats(
+    field: str = Query(..., description="统计字段"),
+    limit: int = Query(50, ge=1, le=200),
+    start_time: str = Query("", description="发生时间起（ISO），默认最近24小时"),
+    end_time: str = Query("", description="发生时间止（ISO）"),
+    risk_levels: str = Query("", description="风险等级多选，逗号分隔"),
+    attack_states: str = Query("", description="攻击状态多选，逗号分隔"),
+    deal_statuses: str = Query("", description="处置状态多选，逗号分隔"),
+    stages: str = Query("", description="告警阶段多选，逗号分隔"),
+    directions: str = Query("", description="访问方向多选，逗号分隔"),
+    keyword: str = Query(""),
+    parse_status: str = Query(""),
+    device_type: str = Query(""),
+    field_filters: str = Query("", description="其他列已应用的筛选 JSON"),
+    db: Session = Depends(get_db),
+) -> dict:
+    """列头统计卡片：按当前列表筛选条件统计某字段的取值分布（含条数与去重数）。"""
+    if field not in FIELD_STATS_COLUMNS:
+        raise HTTPException(status_code=400, detail=f"不支持的统计字段：{field}")
+    field_label, col = FIELD_STATS_COLUMNS[field]
+
+    st = _parse_dt(start_time)
+    et = _parse_dt(end_time)
+    if st is None and et is None:
+        st = beijing_now() - timedelta(hours=24)
+    filters = _parse_field_filters(field_filters)
+    # 统计某列时忽略该列自身的筛选，便于在已筛选结果上继续看全量分布
+    filters.pop(field, None)
+
+    query = _build_query(
+        db,
+        start_time=st, end_time=et,
+        risk_levels=_parse_int_list(risk_levels),
+        attack_states=_parse_int_list(attack_states),
+        deal_statuses=_parse_int_list(deal_statuses),
+        stages=_parse_int_list(stages),
+        directions=_parse_int_list(directions),
+        keyword=keyword.strip(),
+        parse_status=parse_status,
+        device_type=device_type,
+        field_filters=filters,
+    )
+    total = query.count()
+
+    if col is None:
+        # GPT研判结论：派生值，Python 端归一后计数；无分析记录的告警计入“等待GPT研判”
+        categories = _gpt_verdict_categories(db, query)
+        counter: dict[str, int] = {}
+        for category in categories.values():
+            counter[category] = counter.get(category, 0) + 1
+        # 无分析记录的告警计入“等待GPT研判”（没有则不展示 0 条档位）
+        waiting = max(0, total - len(categories))
+        if waiting:
+            counter[GPT_VERDICT_WAITING] = counter.get(GPT_VERDICT_WAITING, 0) + waiting
+        ordered = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        items = [{"value": value, "label": value, "count": count} for value, count in ordered[:limit]]
+        return {
+            "field": field,
+            "field_label": field_label,
+            "total": total,
+            "distinct": len(counter),
+            "items": items,
+            "truncated": len(counter) > len(items),
+        }
+
+    distinct = query.with_entities(col).distinct().count()
+    rows = (
+        query.with_entities(col, func.count())
+        .group_by(col)
+        .order_by(func.count().desc(), col.asc())
+        .limit(limit)
+        .all()
+    )
+    items = []
+    for value, count in rows:
+        raw = "" if value is None else str(value)
+        items.append({"value": raw, "label": raw or "未知", "count": count})
+    return {
+        "field": field,
+        "field_label": field_label,
+        "total": total,
+        "distinct": distinct,
+        "items": items,
+        "truncated": distinct > len(items),
+    }
+
+
 @router.get("/{alert_id}", dependencies=[Depends(require_permission("alert", "view"))])
 def get_alert(alert_id: int, db: Session = Depends(get_db)) -> dict:
     """告警详情：全部字段 + JSON 字段反序列化。"""
     row = db.query(AlertEvent).filter(AlertEvent.id == alert_id).first()
     if row is None:
         raise HTTPException(status_code=404, detail="告警不存在或已被删除")
-    return _serialize(row, full=True)
+    detail = _serialize(row, full=True)
+    _attach_ip_context(db, [row], [detail])
+    logs = (
+        db.query(AlertRelatedLog)
+        .filter(AlertRelatedLog.alert_id == alert_id)
+        .order_by(AlertRelatedLog.id.desc())
+        .limit(20)
+        .all()
+    )
+    detail["related_logs"] = [
+        {
+            "id": log.id,
+            "log_id": log.log_id,
+            "log_type": log.log_type,
+            "fetched_at": log.fetched_at,
+            "payload": _load_json(log.payload),
+        }
+        for log in logs
+    ]
+    analysis = (
+        db.query(AlertAgentAnalysis)
+        .filter(AlertAgentAnalysis.alert_id == alert_id)
+        .first()
+    )
+    detail["agent_analysis"] = _serialize_agent_analysis(analysis)
+    return detail
+
+
+@router.get(
+    "/{alert_id}/agent-analysis",
+    dependencies=[Depends(require_permission("alert", "view"))],
+)
+def get_alert_agent_analysis(alert_id: int, db: Session = Depends(get_db)) -> dict:
+    """查询告警综合分析结果（供前端轮询）。"""
+    exists = db.query(AlertEvent.id).filter(AlertEvent.id == alert_id).first()
+    if exists is None:
+        raise HTTPException(status_code=404, detail="告警不存在或已被删除")
+    row = (
+        db.query(AlertAgentAnalysis)
+        .filter(AlertAgentAnalysis.alert_id == alert_id)
+        .first()
+    )
+    if row is None:
+        return {"status": "none", "alert_id": alert_id}
+    return _serialize_agent_analysis(row)
+
+
+@router.post(
+    "/{alert_id}/agent-analysis",
+    dependencies=[Depends(require_permission("alert", "view"))],
+)
+def trigger_alert_agent_analysis(alert_id: int, db: Session = Depends(get_db)) -> dict:
+    """手动触发/重跑告警综合分析（只读分析，不改变告警状态）。
+
+    投递前先把分析记录置为排队中并清空上一次结论，读取接口即可返回排队状态；
+    已在排队中或分析中且未超时的分析不重复投递，直接返回当前状态。
+    """
+    exists = db.query(AlertEvent.id).filter(AlertEvent.id == alert_id).first()
+    if exists is None:
+        raise HTTPException(status_code=404, detail="告警不存在或已被删除")
+    try:
+        from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive, queue_manual_analysis
+
+        status, queued = queue_manual_analysis(db, alert_id)
+        if queued:
+            # 先投递后提交：投递失败时回滚，分析记录保持原状态
+            analyze_alert_comprehensive.delay(alert_id, trigger_source="manual")
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.exception("告警综合分析任务投递失败: alert=%s", alert_id)
+        raise HTTPException(status_code=503, detail="分析任务投递失败，请稍后重试") from exc
+    return {"status": "queued" if queued else status, "alert_id": alert_id}
 
 
 @router.post("/export", dependencies=[Depends(require_permission("alert", "export"))])
@@ -426,6 +996,7 @@ def export_alerts(
         keyword=str(body.get("keyword") or "").strip(),
         parse_status=str(body.get("parse_status") or ""),
         device_type=str(body.get("device_type") or ""),
+        field_filters=_parse_field_filters(str(body.get("field_filters") or "")),
     )
     sort = str(body.get("sort") or "occur_timestamp")
     col = SORTABLE_COLUMNS.get(sort, AlertEvent.occur_timestamp)
@@ -442,6 +1013,9 @@ def export_alerts(
             val = getattr(row, field, None)
             if isinstance(val, datetime):
                 val = val.strftime("%Y-%m-%d %H:%M:%S")
+            elif field in _IP_LIST_FIELDS:
+                parsed = _dedupe_ip_list(_load_json(val))
+                val = ", ".join(str(x) for x in parsed) if isinstance(parsed, list) else (parsed or "")
             elif val is None:
                 val = ""
             cells.append(str(val))

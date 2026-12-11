@@ -17,11 +17,12 @@ import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
 
 // 后端 /roles/modules 未及时热更新时，仍保证矩阵能画出这些行
 const LOCAL_MODULE_FALLBACK = {
-  asset_discovery: ['view', 'edit', 'delete'],
+  asset_discovery: ['view', 'edit', 'import', 'export'],
   bigscreen: ['view'],
   bigscreen2: ['view'],
   ticket_monitor: ['view'],
   open_api: ['view', 'edit'],
+  alert_ops_rule: ['view', 'edit'],
   file_receive: ['view', 'download', 'delete', 'manage'],
 }
 const LOCAL_MODULE_LABELS = {
@@ -30,6 +31,7 @@ const LOCAL_MODULE_LABELS = {
   bigscreen2: '盾立方指挥大屏',
   ticket_monitor: '工单监控大屏',
   open_api: 'API开放',
+  alert_ops_rule: '运营规则',
   file_receive: '文件接收',
 }
 
@@ -66,32 +68,32 @@ const MODULE_GROUPS = [
   {
     key: 'workspace',
     label: '运营中心',
-    modules: ['dashboard', 'bigscreen', 'bigscreen2', 'approval', 'ban_workflow', 'chat'],
+    modules: ['dashboard', 'bigscreen', 'bigscreen2', 'approval', 'chat', 'ban_workflow'],
   },
   {
     key: 'orchestration',
-    label: '智能体编排',
+    label: '工作室',
     modules: ['agent', 'workflow_list', 'workflow_editor', 'skill', 'tool', 'knowledge_base'],
+  },
+  {
+    key: 'threat',
+    label: '威胁分析',
+    modules: ['alert', 'alert_ops_rule'],
   },
   {
     key: 'resources',
     label: '资源管理',
-    modules: ['asset_overview', 'asset_list', 'asset_templates', 'asset_discovery', 'report', 'ip_library', 'deliverable'],
+    modules: ['asset_overview', 'asset_list', 'asset_templates', 'asset_discovery', 'deliverable', 'ip_library', 'report'],
   },
   {
     key: 'operations',
     label: '运营管理',
-    modules: ['duty_member', 'duty_schedule', 'duty_leave', 'duty_log', 'duty_dashboard', 'file_receive'],
-  },
-  {
-    key: 'ticket',
-    label: '工单',
-    modules: ['ticket', 'ticket_monitor', 'ticket_config'],
+    modules: ['duty_member', 'duty_schedule', 'duty_leave', 'duty_log', 'duty_dashboard', 'ticket', 'ticket_monitor', 'ticket_config', 'file_receive'],
   },
   {
     key: 'config',
     label: '连接配置',
-    modules: ['llm_config', 'device', 'strategy', 'alert', 'alert_rule', 'monitor'],
+    modules: ['llm_config', 'device', 'strategy', 'alert_rule', 'monitor'],
   },
   {
     key: 'monitor',
@@ -106,7 +108,7 @@ const MODULE_GROUPS = [
 ]
 
 // 所有动作列表（用于表头）
-const ALL_ACTIONS = ['view', 'edit', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'download', 'manage']
+const ALL_ACTIONS = ['view', 'edit', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'score', 'download', 'manage']
 
 // 检查是否拥有全部权限
 function hasAllPermissions(permissions, moduleDef) {

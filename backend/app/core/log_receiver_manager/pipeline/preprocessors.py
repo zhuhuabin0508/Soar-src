@@ -2,9 +2,9 @@
 
 ``parse_qingteng_syslog`` / ``_coerce_payload`` 函数体自原
 log_receiver_manager.py **原样迁入**（行为逐字节等价），并包装为注册表
-驱动的预处理器插件：默认链 json → qingteng_syslog → plain_message，
-与原 ``_coerce_payload`` 的优先级完全一致；新增厂商预处理只需注册新
-插件并在渠道 adapter_config.pipeline.preprocessors 中启用，无需改代码。
+驱动的预处理器插件：默认链 json → qingteng_syslog → syslog_json →
+plain_message，与原 ``_coerce_payload`` 的优先级一致；新增厂商预处理只需
+注册新插件并在渠道 adapter_config.pipeline.preprocessors 中启用，无需改代码。
 """
 import hashlib
 import json
@@ -138,10 +138,46 @@ def parse_qingteng_syslog(text: str) -> Optional[dict]:
     return flat
 
 
+# syslog PRI 头（RFC3164/RFC5424：<0>~<191>）
+_SYSLOG_PRI_RE = re.compile(r"^<\d{1,3}>")
+
+
+def parse_syslog_json(text: str) -> Optional[dict]:
+    """剥离 syslog 头并解析其后的 JSON 对象（如 XDR benthos 转发报文）。
+
+    严格判定，避免误吞普通文本中偶然出现的 JSON 片段：
+    - 报文必须以 syslog PRI（``<N>``）开头；
+    - 首个 ``{`` 之后到报文结尾必须是合法 JSON 对象；
+    - 对象须包含非空 ``type`` 且 ``data`` 为 dict（XDR 推送信封特征），
+      防止其他渠道 syslog 中偶然出现的 JSON 被误拆而绕过 plain_message。
+
+    Args:
+        text: 完整 syslog 报文，形如
+            ``<6> 2026-12-03T14:36:30+08:00 host app[1]: {"type": ...}``。
+
+    Returns:
+        解析后的 dict；非 syslog 包装 JSON 时返回 None。
+    """
+    text = (text or "").strip()
+    if not _SYSLOG_PRI_RE.match(text):
+        return None
+    start = text.find("{")
+    if start < 0:
+        return None
+    try:
+        parsed = json.loads(text[start:])
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(parsed, dict) or not parsed.get("type"):
+        return None
+    return parsed if isinstance(parsed.get("data"), dict) else None
+
+
 def _coerce_payload(raw: str):
     """把原始报文规整为解析管道可消费的 payload（list 或 dict）。
 
-    优先级：JSON（list/dict）→ 青藤 syslog 文本 → 纯文本兜底包装。
+    优先级：JSON（list/dict）→ 青藤 syslog 文本 → syslog 包装 JSON →
+    纯文本兜底包装。
     """
     try:
         parsed = json.loads(raw)
@@ -152,6 +188,9 @@ def _coerce_payload(raw: str):
     qt = parse_qingteng_syslog(raw)
     if qt:
         return qt
+    syslog_json = parse_syslog_json(raw)
+    if syslog_json:
+        return syslog_json
     return {"message": raw, "raw": raw}
 
 
@@ -183,12 +222,15 @@ _preprocess_plain_message.name = "plain_message"
 # 青藤预处理器（复用上面的解析函数）
 parse_qingteng_syslog.name = "qingteng_syslog"
 
+# syslog 包装 JSON 预处理器（复用上面的解析函数）
+parse_syslog_json.name = "syslog_json"
+
 
 def run_preprocessor_chain(chain: list[str], raw: str):
     """按注册表顺序执行预处理器链，首个非 None 结果生效。
 
-    默认链 ["json", "qingteng_syslog", "plain_message"] 与原
-    ``_coerce_payload`` 行为逐字节等价。
+    默认链 ["json", "qingteng_syslog", "syslog_json", "plain_message"] 与原
+    ``_coerce_payload`` 行为一致。
     """
     payload = None
     for name in chain or []:
@@ -209,7 +251,8 @@ def run_preprocessor_chain(chain: list[str], raw: str):
 # 注册内置预处理器
 preprocessor_registry.register(_preprocess_json)
 preprocessor_registry.register(parse_qingteng_syslog)
+preprocessor_registry.register(parse_syslog_json)
 preprocessor_registry.register(_preprocess_plain_message)
 
 # 默认预处理器链（与 _coerce_payload 优先级一致）
-DEFAULT_PREPROCESSOR_CHAIN = ["json", "qingteng_syslog", "plain_message"]
+DEFAULT_PREPROCESSOR_CHAIN = ["json", "qingteng_syslog", "syslog_json", "plain_message"]

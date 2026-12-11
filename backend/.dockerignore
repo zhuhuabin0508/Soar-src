@@ -25,3 +25,6 @@ env
 
 # 系统文件
 .DS_Store
+
+# 代码包的误拷贝副本（backend/app/app）
+app/app

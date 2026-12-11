@@ -16,6 +16,12 @@ from app.tasks.govcloud_sync_tasks import (
     sync_qingteng_hosts_task,
     sync_tianqing_endpoints_task,
 )
+from app.tasks.xdr_taxonomy_tasks import enrich_xdr_threat_taxonomy
+from app.tasks.xdr_related_log_tasks import enrich_xdr_alert_context, fetch_alert_related_log
+from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
+from app.tasks.alert_correction_tasks import process_alert_correction_turn
+from app.tasks.backup_tasks import scan_backup_schedule
+from app.tasks.disk_governance_tasks import disk_governance_check
 
 __all__ = [
     "execute_workflow",
@@ -31,4 +37,11 @@ __all__ = [
     "import_govcloud_excel_task",
     "sync_qingteng_hosts_task",
     "sync_tianqing_endpoints_task",
+    "enrich_xdr_threat_taxonomy",
+    "enrich_xdr_alert_context",
+    "fetch_alert_related_log",
+    "analyze_alert_comprehensive",
+    "process_alert_correction_turn",
+    "scan_backup_schedule",
+    "disk_governance_check",
 ]

@@ -66,6 +66,7 @@ from .pipeline.preprocessors import (
     _coerce_payload,
     _unescape_qt_value,
     parse_qingteng_syslog,
+    parse_syslog_json,
 )
 from .pipeline.sink import (
     ReceiverSink,
@@ -93,6 +94,7 @@ __all__ = [
     # 持久化 sink 与预处理器（防测试脚本/外部引用）
     "ReceiverSink",
     "parse_qingteng_syslog",
+    "parse_syslog_json",
     "_coerce_payload",
     "_unescape_qt_value",
     "_bump_counts",
