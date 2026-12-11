@@ -32,7 +32,7 @@ from app.dependencies import (
     require_any_permission,
     require_permission,
 )
-from app.models.org_node import OrgNode
+from app.models.org_node import OrgNode, UserOrgGrant
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -58,6 +58,15 @@ class OrgNodeUpdate(BaseModel):
     parent_id: int | None = None
     sort_order: int | None = None
     status: Literal["active", "disabled"] | None = None
+
+
+class OrgNodeGrantCreate(BaseModel):
+    """组织节点授权：给用户授予该节点的数据查看 / 节点维护能力。"""
+
+    user_id: int
+    can_view: bool = True
+    can_maintain: bool = False
+    include_descendants: bool = False
 
 
 def _clean_name(raw: str) -> str:
@@ -437,6 +446,178 @@ def delete_org_node(
         resource_type="org_node",
         resource_id=str(node_id),
         detail=detail,
+        ip_address=get_client_ip(request) if request else None,
+    )
+    db.commit()
+
+
+def _grant_payload(grant: UserOrgGrant, user: User | None) -> dict:
+    return {
+        "id": grant.id,
+        "user_id": grant.user_id,
+        "username": user.username if user else "",
+        "display_name": (user.display_name or "") if user else "",
+        "is_active": bool(user.is_active) if user else False,
+        "can_view": bool(grant.can_view),
+        "can_maintain": bool(grant.can_maintain),
+        "include_descendants": bool(grant.include_descendants),
+        "created_at": to_beijing_iso(grant.created_at),
+    }
+
+
+@router.get("/{node_id}/data-access")
+def get_node_data_access(
+    node_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("org", "view")),
+) -> dict:
+    """节点数据权限面板：所属用户 + 该节点的额外授权。
+
+    组织树统一管理数据查看权限；功能权限仍在角色管理中配置。
+    """
+    node = db.query(OrgNode).filter(OrgNode.id == node_id).first()
+    if node is None:
+        raise HTTPException(status_code=404, detail="组织节点不存在")
+
+    own_users = (
+        db.query(User)
+        .filter(User.org_node_id == node.id)
+        .order_by(User.username)
+        .all()
+    )
+    grants = (
+        db.query(UserOrgGrant)
+        .filter(UserOrgGrant.org_node_id == node.id)
+        .order_by(UserOrgGrant.id)
+        .all()
+    )
+    grant_user_ids = {grant.user_id for grant in grants}
+    users_map = (
+        {
+            user.id: user
+            for user in db.query(User).filter(User.id.in_(grant_user_ids)).all()
+        }
+        if grant_user_ids
+        else {}
+    )
+
+    return {
+        "node": {
+            "id": node.id,
+            "name": node.name,
+            "parent_id": node.parent_id,
+            "status": node.status,
+        },
+        "own_users": [
+            {
+                "id": user.id,
+                "username": user.username,
+                "display_name": user.display_name or "",
+                "role": user.role,
+                "is_active": bool(user.is_active),
+                "org_include_descendants": bool(user.org_include_descendants),
+            }
+            for user in own_users
+        ],
+        "grants": [_grant_payload(grant, users_map.get(grant.user_id)) for grant in grants],
+        # 与用户管理里的节点授权保持一致：仅超级管理员可增删授权
+        "can_grant": is_admin(current, db),
+    }
+
+
+@router.post("/{node_id}/grants", status_code=201)
+def create_node_grant(
+    node_id: int,
+    body: OrgNodeGrantCreate,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("org", "view")),
+) -> dict:
+    """给用户添加/更新该节点的数据权限（仅超级管理员）。"""
+    if not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可配置节点授权")
+
+    node = db.query(OrgNode).filter(OrgNode.id == node_id).first()
+    if node is None:
+        raise HTTPException(status_code=404, detail="组织节点不存在")
+    if node.status != "active":
+        raise HTTPException(status_code=400, detail="组织节点已停用，不能新增授权")
+
+    user = db.query(User).filter(User.id == body.user_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    if not body.can_view and not body.can_maintain:
+        raise HTTPException(status_code=400, detail="至少勾选「查看数据」或「维护节点」")
+
+    grant = (
+        db.query(UserOrgGrant)
+        .filter(UserOrgGrant.user_id == user.id, UserOrgGrant.org_node_id == node.id)
+        .first()
+    )
+    if grant is None:
+        grant = UserOrgGrant(
+            user_id=user.id,
+            org_node_id=node.id,
+            granted_by=current.id,
+        )
+        db.add(grant)
+    grant.can_view = body.can_view
+    grant.can_maintain = body.can_maintain
+    grant.include_descendants = body.include_descendants
+    db.commit()
+    db.refresh(grant)
+
+    log_audit(
+        db,
+        user_id=current.id,
+        username=current.username,
+        action="grant",
+        resource_type="org_node",
+        resource_id=str(node.id),
+        detail={
+            "user_id": user.id,
+            "username": user.username,
+            "can_view": grant.can_view,
+            "can_maintain": grant.can_maintain,
+            "include_descendants": grant.include_descendants,
+        },
+        ip_address=get_client_ip(request) if request else None,
+    )
+    db.commit()
+    return _grant_payload(grant, user)
+
+
+@router.delete("/{node_id}/grants/{grant_id}", status_code=204)
+def delete_node_grant(
+    node_id: int,
+    grant_id: int,
+    request: Request,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("org", "view")),
+) -> None:
+    """撤销该节点上的一条用户授权（仅超级管理员）。"""
+    if not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可配置节点授权")
+
+    grant = (
+        db.query(UserOrgGrant)
+        .filter(UserOrgGrant.id == grant_id, UserOrgGrant.org_node_id == node_id)
+        .first()
+    )
+    if grant is None:
+        raise HTTPException(status_code=404, detail="节点授权不存在")
+
+    user_id = grant.user_id
+    db.delete(grant)
+    db.commit()
+    log_audit(
+        db,
+        user_id=current.id,
+        username=current.username,
+        action="revoke_grant",
+        resource_type="org_node",
+        resource_id=str(node_id),
+        detail={"grant_id": grant_id, "user_id": user_id},
         ip_address=get_client_ip(request) if request else None,
     )
     db.commit()
