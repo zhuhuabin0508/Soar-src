@@ -1329,7 +1329,7 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
       .finally(() => setLoading(false))
     if (canHandle) {
       alertApi.handleLogs(alertId).then(setHandleLogs).catch(() => {})
-      usersApi.list().then((items) => setUsers((items || []).filter((u) => u.is_active !== false))).catch(() => {})
+      usersApi.options().then((items) => setUsers((items || []).filter((u) => u.is_active !== false))).catch(() => {})
     }
   }, [open, alertId])
 

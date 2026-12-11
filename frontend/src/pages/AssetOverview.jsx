@@ -219,8 +219,8 @@ export default function AssetOverview() {
     ],
   }
 
-  // 按部门 Top15（横向柱状图）
-  const deptEntries = Object.entries(data?.by_department || {}).sort((a, b) => b[1] - a[1])
+  // 按组织节点 Top15（横向柱状图；旧接口无 by_org_node 时回退部门文本）
+  const deptEntries = Object.entries(data?.by_org_node || data?.by_department || {}).sort((a, b) => b[1] - a[1])
   const deptBarOption = {
     tooltip: { trigger: 'axis', axisPointer: { type: 'shadow' } },
     grid: { left: 10, right: 30, top: 10, bottom: 20, containLabel: true },
@@ -449,7 +449,7 @@ export default function AssetOverview() {
         <ChartCard title="按重要性等级">
           <ReactECharts option={critBarOption} style={{ height: 280 }} />
         </ChartCard>
-        <ChartCard title="按部门 Top 15">
+        <ChartCard title="按组织节点 Top 15">
           {deptEntries.length > 0 ? (
             <ReactECharts option={deptBarOption} style={{ height: 320 }} />
           ) : (

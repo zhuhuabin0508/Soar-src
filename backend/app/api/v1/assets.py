@@ -15,10 +15,18 @@ import logging
 from fastapi import APIRouter, Depends, File, HTTPException, Query, Request, UploadFile
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import or_, text
+from sqlalchemy import func, or_, text
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip
+from app.core.data_access import (
+    DataScopeContext,
+    apply_org_node,
+    apply_scope,
+    get_scope_context,
+    resolve_write_org_node,
+)
+from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
 from app.core.ip_validation import (
     looks_like_ip_key,
     validate_extra_ip_fields,
@@ -28,8 +36,8 @@ from app.core.log_receiver_manager.pipeline.enricher_stage import invalidate_ass
 from app.core.timezone import beijing_now
 from app.database import get_db
 from app.dependencies import get_current_user, require_role, require_permission, require_any_permission
-from app.models.agent import Agent
 from app.models.asset import Asset, AssetChange, AssetCustomField, AssetTag, AssetTypeTemplate
+from app.models.org_node import OrgNode
 from app.models.user import User
 from app.schemas.common import to_dict
 
@@ -49,13 +57,13 @@ router = APIRouter(
 # Asset 可被记录变更的字段白名单（extra_fields 单独处理）
 _TRACKABLE_FIELDS = [
     "type_code", "identifier", "identifier_type", "name", "asset_type",
-    "department", "owner", "location", "ip", "criticality", "status",
+    "department", "org_node_id", "owner", "location", "ip", "criticality", "status",
 ]
 
 # 字段中文标签（用于变更摘要）
 _FIELD_LABELS = {
     "type_code": "资产类型", "identifier": "标识", "identifier_type": "标识类型", "name": "名称",
-    "asset_type": "类型", "department": "部门", "owner": "负责人",
+    "asset_type": "类型", "department": "部门", "org_node_id": "组织节点", "owner": "负责人",
     "location": "位置", "ip": "IP", "criticality": "重要性",
     "status": "状态", "extra_fields": "扩展字段",
 }
@@ -80,6 +88,7 @@ def _asset_snapshot(record: Asset) -> dict:
         "name": record.name,
         "asset_type": record.asset_type,
         "department": record.department,
+        "org_node_id": record.org_node_id,
         "owner": record.owner,
         "location": record.location,
         "ip": record.ip,
@@ -265,61 +274,69 @@ def _coerce_status(val) -> str:
     return val if val in _ASSET_STATUS_VALUES else "in_use"
 
 
+def _resolve_import_org_node(
+    db: Session,
+    user: User,
+    raw_value,
+) -> int:
+    """导入行组织节点：先按 code、再按 name 匹配活跃节点；空值走调用人默认节点。"""
+    value = str(raw_value or "").strip()
+    if not value:
+        return resolve_write_org_node(db, user, None, resource_label="资产")
+    node = (
+        db.query(OrgNode)
+        .filter(OrgNode.status == "active", func.lower(OrgNode.code) == value.lower())
+        .first()
+    )
+    if node is None:
+        node = (
+            db.query(OrgNode)
+            .filter(OrgNode.status == "active", func.lower(OrgNode.name) == value.lower())
+            .first()
+        )
+    if node is None:
+        raise ValueError(f"组织节点不存在或已停用: {value}")
+    if not assert_in_scope(node.id, resolve_org_scope(db, user)):
+        raise ValueError(f"组织节点不在权限范围: {value}")
+    return node.id
+
+
 def _check_identifier_conflict(
     db: Session,
     type_code: str,
     identifier: str,
-    department: str = "",
+    org_node_id: int | None,
     exclude_id: int | None = None,
     template: AssetTypeTemplate | None = None,
 ) -> Asset | None:
-    """根据模板 ``allow_aggregate`` 配置检测标识冲突。
+    """检测同一组织节点下的标识冲突。
 
-    唯一性规则：
-    - ``allow_aggregate=False``（默认）：``(type_code, identifier)`` 唯一
-    - ``allow_aggregate=True``（聚合模式）：``(type_code, identifier, department)`` 唯一
-      同一标识允许不同使用单位（department）共存，列表中按标识分组展开。
-
-    Args:
-        db: 数据库会话。
-        type_code: 资产类型模板代码。
-        identifier: 资产唯一标识（IP/CIDR/主机名等）。
-        department: 使用单位/部门（聚合模式下的第二唯一键）。
-        exclude_id: 排除自身 ID（更新时传入）。
-        template: 模板对象；None 时按非聚合模式处理。
-
-    Returns:
-        冲突的 Asset 记录；无冲突返回 None。
+    唯一性规则统一为 ``(type_code, identifier, org_node_id)``：
+    A、B 两个部门上传同一 IP 时各保留一条，互不冲突。
+    ``template`` 参数保留用于兼容调用方，不再参与唯一键判断。
     """
-    allow_agg = bool(template and template.allow_aggregate)
     q = db.query(Asset).filter(
         Asset.type_code == type_code,
         Asset.identifier == identifier,
     )
-    if allow_agg:
-        # 聚合模式：同标识 + 同部门才算冲突
-        # 部门为空时，空字符串与 NULL 视为相同（避免重复录入空部门）
-        dept = (department or "").strip()
-        if dept:
-            q = q.filter(Asset.department == dept)
-        else:
-            q = q.filter((Asset.department == "") | (Asset.department.is_(None)))
+    if org_node_id is None:
+        q = q.filter(Asset.org_node_id.is_(None))
+    else:
+        q = q.filter(Asset.org_node_id == int(org_node_id))
     if exclude_id is not None:
         q = q.filter(Asset.id != exclude_id)
     return q.first()
 
 
 def _conflict_detail(
-    type_code: str, identifier: str, department: str, template: AssetTypeTemplate | None
+    type_code: str,
+    identifier: str,
+    org_node_id: int | None,
+    template: AssetTypeTemplate | None = None,
 ) -> str:
-    """构造冲突错误详情文案，体现聚合模式下的部门维度。"""
-    allow_agg = bool(template and template.allow_aggregate)
-    if allow_agg:
-        return (
-            f"资产已存在（type={type_code}, identifier={identifier}, "
-            f"department={department or '(空)'}）"
-        )
-    return f"资产已存在（type_code={type_code}, identifier={identifier}）"
+    """构造标识冲突错误详情。"""
+    node_part = f"org_node_id={org_node_id}" if org_node_id is not None else "org_node_id=(空)"
+    return f"资产已存在（type_code={type_code}, identifier={identifier}, {node_part}）"
 
 
 # ============================================================================
@@ -343,6 +360,7 @@ class AssetCreateRequest(BaseModel):
     name: str = Field("", description="资产名称")
     asset_type: str = Field("", description="资产类型")
     department: str = Field("", description="归属部门")
+    org_node_id: int | None = Field(None, description="所属组织节点；未传时写入调用人所属节点")
     owner: str = Field("", description="负责人")
     location: str = Field("", description="物理位置")
     ip: str = Field("", description="IP 地址（作为资产唯一标识）")
@@ -367,6 +385,7 @@ class AssetUpdateRequest(BaseModel):
     name: str | None = Field(None, description="资产名称")
     asset_type: str | None = Field(None, description="资产类型")
     department: str | None = Field(None, description="归属部门")
+    org_node_id: int | None = Field(None, description="所属组织节点")
     owner: str | None = Field(None, description="负责人")
     location: str | None = Field(None, description="物理位置")
     ip: str | None = Field(None, description="IP 地址")
@@ -642,6 +661,9 @@ def _template_field_conditions(
 def _apply_asset_filters(
     query, kb_id, asset_type, department, criticality, source, keyword,
     status=None, tag_id=None, type_code=None, template=None, field_filters=None,
+    ctx: DataScopeContext | None = None,
+    org_node_id: int | None = None,
+    db: Session | None = None,
 ):
     """应用资产筛选条件（list_assets 与 /ids 共用，DRY）。
 
@@ -672,6 +694,11 @@ def _apply_asset_filters(
         query = query.filter(_keyword_condition(keyword, _template_keyword_columns(template)))
     for cond in _template_field_conditions(template, field_filters):
         query = query.filter(cond)
+    if org_node_id is not None and db is not None:
+        # 页面按组织节点筛选：选中父节点时同时包含其全部下级
+        query = apply_org_node(query, Asset.org_node_id, org_node_id, db)
+    if ctx is not None:
+        query = apply_scope(query, Asset, ctx)
     return query
 
 
@@ -761,7 +788,8 @@ def _filter_ids_by_ip_search(
     db: Session, search_ip, search_net,
     kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
     template, parsed_field_filters,
-    order_by=None, limit=None,
+    order_by=None, limit=None, ctx: DataScopeContext | None = None,
+    org_node_id: int | None = None,
 ):
     """IP/CIDR 智能搜索两阶段过滤（``GET /assets`` 与 ``GET /assets/ids`` 共用）。
 
@@ -785,7 +813,8 @@ def _filter_ids_by_ip_search(
     light_query = _apply_asset_filters(
         db.query(Asset.id, Asset.ip, Asset.identifier, Asset.name, Asset.type_code),
         kb_id, asset_type, department, criticality, source, "", status, tag_id, type_code,
-        template=template, field_filters=parsed_field_filters,
+        template=template, field_filters=parsed_field_filters, ctx=ctx,
+        org_node_id=org_node_id, db=db,
     )
     if order_by is not None:
         light_query = light_query.order_by(order_by)
@@ -804,7 +833,8 @@ def _filter_ids_by_ip_search(
     stage2_query = _apply_asset_filters(
         db.query(Asset.id, Asset.extra_fields),
         kb_id, asset_type, department, criticality, source, "", status, tag_id, type_code,
-        template=template, field_filters=parsed_field_filters,
+        template=template, field_filters=parsed_field_filters, ctx=ctx,
+        org_node_id=org_node_id, db=db,
     )
     key_cond = _stage2_extra_ip_key_condition(db, ip_extra_keys)
     if key_cond is not None:
@@ -861,6 +891,7 @@ def list_assets(
     status: str = Query("", description="按生命周期状态筛选：in_use/idle/repair/retired/lost"),
     source: str = Query("", description="按来源筛选：kb_ingest/agent_add/manual"),
     tag_id: int | None = Query(None, description="按标签 ID 筛选"),
+    org_node_id: int | None = Query(None, description="按组织节点筛选（含全部下级）"),
     keyword: str = Query("", description="模糊搜索 identifier/name/ip/owner/department 及模板扩展字段"),
     field_filters: str = Query("", description="模板字段筛选（JSON 字符串 {field_key: value}），配合 type_code 使用"),
     sort_by: str = Query("id", description="排序字段：id/identifier/name/asset_type/criticality/status/created_at/updated_at"),
@@ -868,6 +899,7 @@ def list_assets(
     page: int = Query(1, ge=1, description="页码"),
     page_size: int = Query(20, ge=1, le=200, description="每页条数"),
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_list", "view")),
 ) -> dict:
     """资产列表（分页 + 多维筛选 + 关键词搜索 + 排序）。
 
@@ -879,6 +911,7 @@ def list_assets(
     匹配、其余模糊匹配），标准列与 extra_fields JSON 自动路由。
     """
     # ===== 模板上下文（模板字段筛选 + 关键词覆盖 extra 字段） =====
+    ctx = get_scope_context(db, current)
     template = _get_template(db, type_code) if type_code else None
     parsed_field_filters = _parse_field_filters(field_filters)
 
@@ -901,7 +934,7 @@ def list_assets(
             db, search_ip, search_net,
             kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
             template, parsed_field_filters,
-            order_by=order_dir,
+            order_by=order_dir, ctx=ctx, org_node_id=org_node_id,
         )
         total = len(filtered_ids)
         start = (page - 1) * page_size
@@ -925,7 +958,8 @@ def list_assets(
         query = _apply_asset_filters(
             db.query(Asset), kb_id, asset_type,
             department, criticality, source, keyword, status, tag_id, type_code,
-            template=template, field_filters=parsed_field_filters,
+            template=template, field_filters=parsed_field_filters, ctx=ctx,
+            org_node_id=org_node_id, db=db,
         )
 
         # 排序（白名单校验，非法值回退 id）
@@ -999,15 +1033,31 @@ def _asset_tags_to_list(record: Asset) -> list[dict]:
 
 
 def to_dict_list_with_agent_name(records: list, db: Session) -> list[dict]:
-    """序列化资产列表，附加 tags 便于前端展示。"""
+    """序列化资产列表，附加 tags 与组织节点名称，便于前端展示。"""
     if not records:
         return []
+    nodes_map = org_name_map(db, [r.org_node_id for r in records])
     result = []
     for r in records:
         d = to_dict(r)
         d["tags"] = _asset_tags_to_list(r)
+        d["org_name"] = nodes_map.get(r.org_node_id) if r.org_node_id else None
         result.append(d)
     return result
+
+
+def _asset_to_dict(record: Asset, db: Session) -> dict:
+    d = to_dict(record)
+    d["tags"] = _asset_tags_to_list(record)
+    if record.org_node_id:
+        d["org_name"] = (
+            db.query(OrgNode.name)
+            .filter(OrgNode.id == record.org_node_id)
+            .scalar()
+        )
+    else:
+        d["org_name"] = None
+    return d
 
 
 @router.get("/ids", dependencies=[Depends(require_permission("asset_list", "view"))])
@@ -1020,9 +1070,11 @@ def list_asset_ids(
     status: str = Query("", description="按生命周期状态筛选"),
     source: str = Query("", description="按来源筛选"),
     tag_id: int | None = Query(None, description="按标签 ID 筛选"),
+    org_node_id: int | None = Query(None, description="按组织节点筛选（含全部下级）"),
     keyword: str = Query("", description="模糊搜索"),
     field_filters: str = Query("", description="模板字段筛选（JSON 字符串 {field_key: value}），配合 type_code 使用"),
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_list", "view")),
 ) -> dict:
     """返回当前筛选条件下所有匹配资产的 ID 列表（不分页，跨页全选用）。
 
@@ -1039,6 +1091,7 @@ def list_asset_ids(
     template = _get_template(db, type_code) if type_code else None
     parsed_field_filters = _parse_field_filters(field_filters)
     search_ip, search_net = _parse_search_ip(keyword)
+    ctx = get_scope_context(db, current)
     if search_ip or search_net:
         # 两阶段 IP 过滤与列表端点同一实现（结果集合一致，/ids 不排序、上限 10000），
         # 见 _filter_ids_by_ip_search
@@ -1046,13 +1099,14 @@ def list_asset_ids(
             db, search_ip, search_net,
             kb_id, asset_type, department, criticality, source, status, tag_id, type_code,
             template, parsed_field_filters,
-            limit=10000,
+            limit=10000, ctx=ctx, org_node_id=org_node_id,
         )
         return {"ids": ids, "total": len(ids)}
     query = _apply_asset_filters(
         db.query(Asset.id), kb_id, asset_type,
         department, criticality, source, keyword, status, tag_id, type_code,
-        template=template, field_filters=parsed_field_filters,
+        template=template, field_filters=parsed_field_filters, ctx=ctx,
+        org_node_id=org_node_id, db=db,
     )
     rows = query.limit(10000).all()
     ids = [r[0] for r in rows]
@@ -1064,6 +1118,7 @@ def get_field_options(
     type_code: str = Query("", description="按资产类型模板代码筛选"),
     field_key: str = Query("", description="模板字段 key；传入时额外返回该字段的去重值列表 field_values"),
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_list", "view")),
 ) -> dict:
     """返回部门/负责人/资产类型的去重值列表（供前端 datalist 补全）。
 
@@ -1076,6 +1131,7 @@ def get_field_options(
     返回 ``field_values`` 供模板字段筛选下拉补全选项。
     """
     base = db.query(Asset)
+    base = apply_scope(base, Asset, get_scope_context(db, current))
     if type_code:
         base = base.filter(Asset.type_code == type_code)
 
@@ -1112,9 +1168,11 @@ def get_field_options(
 def get_asset_stats(
     type_code: str = Query("", description="按资产类型模板代码筛选"),
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_overview", "view")),
 ) -> dict:
     """资产统计信息（总数 / 按类型 / 按来源 / 按重要性 / 按状态 / 按模板）。"""
     query = db.query(Asset)
+    query = apply_scope(query, Asset, get_scope_context(db, current))
     if type_code:
         query = query.filter(Asset.type_code == type_code)
 
@@ -1156,6 +1214,7 @@ def get_asset_stats(
 @router.get("/overview", dependencies=[Depends(require_permission("asset_overview", "view"))])
 def get_asset_overview(
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_overview", "view")),
 ) -> dict:
     """资产总览可视化数据（供资产总览页 ECharts 渲染）。
 
@@ -1172,6 +1231,7 @@ def get_asset_overview(
     from datetime import timedelta
 
     base = db.query(Asset)
+    base = apply_scope(base, Asset, get_scope_context(db, current))
     total = base.count()
 
     # 模板元信息 + 每个模板下资产数
@@ -1190,13 +1250,14 @@ def get_asset_overview(
     # 一次拉取聚合所需字段
     rows = base.with_entities(
         Asset.type_code, Asset.status, Asset.criticality,
-        Asset.department, Asset.extra_fields, Asset.created_at,
+        Asset.department, Asset.org_node_id, Asset.extra_fields, Asset.created_at,
     ).all()
 
     by_template: dict[str, int] = {}
     by_status: dict[str, int] = {}
     by_criticality: dict[str, int] = {}
     by_department: dict[str, int] = {}
+    by_org_node_id: dict[int, int] = {}
     by_cloud: dict[str, int] = {}
     today = beijing_now().date()
     date_idx = { (today - timedelta(days=i)).isoformat(): 0 for i in range(29, -1, -1) }
@@ -1211,6 +1272,8 @@ def get_asset_overview(
         dept = (r.department or "").strip()
         if dept:
             by_department[dept] = by_department.get(dept, 0) + 1
+        if r.org_node_id:
+            by_org_node_id[r.org_node_id] = by_org_node_id.get(r.org_node_id, 0) + 1
         # 主机资产所属云（extra_fields.cloud）
         if r.type_code == "host_asset" and r.extra_fields:
             cloud = (r.extra_fields.get("cloud") or "").strip()
@@ -1222,9 +1285,25 @@ def get_asset_overview(
             if dkey in date_idx:
                 date_idx[dkey] += 1
 
-    # 部门 Top 15
+    # 部门 Top 15（历史文本，保留兼容）
     dept_sorted = sorted(by_department.items(), key=lambda x: x[1], reverse=True)[:15]
     by_department_top = {k: v for k, v in dept_sorted}
+
+    # 组织节点 Top 15（当前权限与展示口径）
+    org_nodes = []
+    if by_org_node_id:
+        org_nodes = (
+            db.query(OrgNode.id, OrgNode.name)
+            .filter(OrgNode.id.in_(by_org_node_id.keys()))
+            .all()
+        )
+    org_name_map = {node_id: name for node_id, name in org_nodes}
+    by_org_node = {
+        org_name_map.get(node_id, f"节点 #{node_id}"): count
+        for node_id, count in by_org_node_id.items()
+    }
+    org_sorted = sorted(by_org_node.items(), key=lambda x: x[1], reverse=True)[:15]
+    by_org_node_top = {k: v for k, v in org_sorted}
 
     trend = [{"date": d, "count": c} for d, c in date_idx.items()]
 
@@ -1235,6 +1314,7 @@ def get_asset_overview(
         "by_status": by_status,
         "by_criticality": by_criticality,
         "by_department": by_department_top,
+        "by_org_node": by_org_node_top,
         "by_cloud": by_cloud,
         "trend": trend,
     }
@@ -1271,6 +1351,7 @@ def export_assets(
             if k:
                 selected_fields.add(k)
     query = db.query(Asset)
+    query = apply_scope(query, Asset, get_scope_context(db, user))
     if ids:
         # 解析逗号分隔的 ID，忽略非法值
         id_list = []
@@ -1491,12 +1572,20 @@ def download_import_template(
             template.fields or [],
             key=lambda f: (f.get("sort_order", 0), f.get("key", "")),
         )
-        # 表头用 field_label
-        headers = [f.get("label", f.get("key", "")) for f in field_defs]
+        # 表头用 field_label；组织节点列固定放在最前
+        headers = ["组织节点"] + [f.get("label", f.get("key", "")) for f in field_defs]
         writer.writerow(headers)
 
+        first_node = (
+            db.query(OrgNode)
+            .filter(OrgNode.status == "active")
+            .order_by(OrgNode.sort_order, OrgNode.id)
+            .first()
+        )
+        org_example = (first_node.code or first_node.name) if first_node else ""
+
         # 示例行：按字段类型/default/options 生成
-        example_row = []
+        example_row = [org_example]
         for f in field_defs:
             ftype = f.get("type", "text")
             if f.get("default"):
@@ -1556,15 +1645,23 @@ def download_import_template(
 
     # 标准列 + 自定义字段列（identifier 自动从 ip 派生，无需单独列）
     std_headers = [
-        "ip", "name", "asset_type",
+        "组织节点", "ip", "name", "asset_type",
         "department", "owner", "location", "criticality", "status",
     ]
     cf_labels = [f.field_label for f in custom_fields]
     writer.writerow(std_headers + cf_labels)
 
+    first_node = (
+        db.query(OrgNode)
+        .filter(OrgNode.status == "active")
+        .order_by(OrgNode.sort_order, OrgNode.id)
+        .first()
+    )
+    org_example = (first_node.code or first_node.name) if first_node else ""
+
     # 示例行：标准字段示例 + 自定义字段占位示例
     std_example = [
-        "192.0.2.10", "Web服务器-01", "服务器",
+        org_example, "192.0.2.10", "Web服务器-01", "服务器",
         "运维部", "张三", "机房A-01", "high", "in_use",
     ]
     # 为每个自定义字段生成示例值（select 类型取第一个选项，其他类型给占位文本）
@@ -1582,15 +1679,15 @@ def download_import_template(
 
     # 多 IP 格式示例行
     writer.writerow([
-        "192.0.2.0/24", "网段服务器", "服务器",
+        org_example, "192.0.2.0/24", "网段服务器", "服务器",
         "运维部", "李四", "机房B", "medium", "in_use",
     ] + [""] * len(cf_labels))
     writer.writerow([
-        "198.51.100.1-198.51.100.50", "办公终端", "工作站",
+        org_example, "198.51.100.1-198.51.100.50", "办公终端", "工作站",
         "行政部", "王五", "办公区", "low", "in_use",
     ] + [""] * len(cf_labels))
     writer.writerow([
-        "203.0.113.1-100", "内网设备", "网络设备",
+        org_example, "203.0.113.1-100", "内网设备", "网络设备",
         "网络部", "赵六", "机柜C", "high", "in_use",
     ] + [""] * len(cf_labels))
 
@@ -1834,6 +1931,15 @@ def import_assets(
                 fkey = label_to_key_tpl.get(col_str, col_str)
                 raw_fields[fkey] = val
 
+            # 组织节点列：先 code 后 name；空值走调用人默认节点
+            org_raw = raw_fields.pop("组织节点", "")
+            try:
+                org_node_id = _resolve_import_org_node(db, user, org_raw)
+            except ValueError as exc:
+                errors.append({"row": idx, "msg": str(exc)})
+                skipped += 1
+                continue
+
             # 取标识字段值
             id_expr_raw = raw_fields.get(id_field_key, "")
             id_expr = str(id_expr_raw).strip() if id_expr_raw is not None else ""
@@ -1886,11 +1992,9 @@ def import_assets(
                 skipped += 1
                 continue
 
-            # 冲突检测：按 allow_aggregate 区分
-            # 聚合模式下同标识+同部门才算冲突，允许不同使用单位共存
-            dept = std_fields.get("department", "")
+            # 冲突检测：同一组织节点下同标识才算冲突
             existing = _check_identifier_conflict(
-                db, type_code, identifier, dept, template=template,
+                db, type_code, identifier, org_node_id, template=template,
             )
             if existing:
                 if strategy == "skip":
@@ -1899,12 +2003,13 @@ def import_assets(
                 if strategy == "error":
                     errors.append({
                         "row": idx,
-                        "msg": _conflict_detail(type_code, identifier, dept, template),
+                        "msg": _conflict_detail(type_code, identifier, org_node_id, template),
                     })
                     skipped += 1
                     continue
                 # overwrite
                 before = _asset_snapshot(existing)
+                existing.org_node_id = org_node_id
                 for col, val in std_fields.items():
                     if col in ("identifier", "identifier_type"):
                         continue
@@ -1936,6 +2041,7 @@ def import_assets(
                     name=_truncate_field("name", base_name or std_fields.get("name", "")),
                     asset_type=_truncate_field("asset_type", std_fields.get("asset_type", "")),
                     department=_truncate_field("department", std_fields.get("department", "")),
+                    org_node_id=org_node_id,
                     owner=_truncate_field("owner", std_fields.get("owner", "")),
                     location=_truncate_field("location", std_fields.get("location", "")),
                     ip=_truncate_field("ip", std_fields.get("ip", ip_value if id_field_type == "ip" else "")),
@@ -1982,6 +2088,14 @@ def import_assets(
             skipped += 1
             continue
 
+        # 组织节点列：先 code 后 name；空值走调用人默认节点
+        try:
+            org_node_id = _resolve_import_org_node(db, user, row.get("组织节点", ""))
+        except ValueError as exc:
+            errors.append({"row": idx, "msg": str(exc)})
+            skipped += 1
+            continue
+
         # 构造资产字段（标准字段 + extra_fields）
         fields: dict = {}
         extra: dict = {}
@@ -1993,7 +2107,7 @@ def import_assets(
                 continue
             if col in _IMPORT_FIELD_MAP:
                 fields[_IMPORT_FIELD_MAP[col]] = val
-            elif col not in ("identifier", "identifier_type", "ip"):
+            elif col not in ("identifier", "identifier_type", "ip", "组织节点"):
                 # 自定义字段：列名可能是 field_label（中文）或 field_key（英文）
                 actual_key = label_to_key_cf.get(col, col)
                 extra[actual_key] = val
@@ -2010,20 +2124,19 @@ def import_assets(
 
         asset_name = fields.get("name", "")
 
-        # 冲突检测：identifier 唯一
-        existing = db.query(Asset).filter(
-            Asset.identifier == identifier
-        ).first()
+        # 冲突检测：同一组织节点下同标识才算冲突
+        existing = _check_identifier_conflict(db, "", identifier, org_node_id)
         if existing:
             if strategy == "skip":
                 skipped += 1
                 continue
             if strategy == "error":
-                errors.append({"row": idx, "msg": f"identifier={identifier} 已存在"})
+                errors.append({"row": idx, "msg": f"identifier={identifier} 在当前组织节点已存在"})
                 skipped += 1
                 continue
             # overwrite：更新已有记录
             before = _asset_snapshot(existing)
+            existing.org_node_id = org_node_id
             existing.name = _truncate_field("name", asset_name)
             existing.asset_type = _truncate_field("asset_type", fields.get("asset_type", existing.asset_type))
             existing.department = _truncate_field("department", fields.get("department", existing.department))
@@ -2052,6 +2165,7 @@ def import_assets(
                 name=_truncate_field("name", asset_name),
                 asset_type=_truncate_field("asset_type", fields.get("asset_type", "")),
                 department=_truncate_field("department", fields.get("department", "")),
+                org_node_id=org_node_id,
                 owner=_truncate_field("owner", fields.get("owner", "")),
                 location=_truncate_field("location", fields.get("location", "")),
                 ip=_truncate_field("ip", ip_value),
@@ -2254,6 +2368,7 @@ def delete_tag(
 def detect_duplicates(
     type_code: str = Query("", description="按资产类型模板代码筛选；为空则检测全部"),
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_list", "view")),
 ) -> dict:
     """检测疑似重复资产。
 
@@ -2267,8 +2382,6 @@ def detect_duplicates(
 
     此端点必须定义在 ``GET /{asset_id}`` 之前。
     """
-    from sqlalchemy import func
-
     # 预取所有模板的 allow_aggregate 配置：{code: bool}
     tpl_agg_map: dict[str, bool] = {
         t.code: bool(t.allow_aggregate)
@@ -2278,6 +2391,7 @@ def detect_duplicates(
     base = db.query(Asset).filter(
         Asset.identifier != "", Asset.identifier.isnot(None)
     )
+    base = apply_scope(base, Asset, get_scope_context(db, current))
     if type_code:
         base = base.filter(Asset.type_code == type_code)
 
@@ -2375,7 +2489,10 @@ def batch_update_assets(
         for t in db.query(AssetTag).filter(AssetTag.id.in_(all_tag_ids)).all():
             tag_map[t.id] = t
     # 查出受影响资产，逐条更新并记 diff（不用 bulk update 以便记录每条变更）
-    records = db.query(Asset).filter(Asset.id.in_(body.ids)).all()
+    ctx = get_scope_context(db, user)
+    records = apply_scope(
+        db.query(Asset).filter(Asset.id.in_(body.ids)), Asset, ctx
+    ).all()
     updated = 0
     for rec in records:
         before = _asset_snapshot(rec)
@@ -2413,14 +2530,16 @@ def batch_update_assets(
 
 
 @router.get("/{asset_id}", dependencies=[Depends(require_permission("asset_list", "view"))])
-def get_asset(asset_id: int, db: Session = Depends(get_db)) -> dict:
+def get_asset(
+    asset_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_list", "view")),
+) -> dict:
     """获取单个资产详情。"""
     record = db.query(Asset).filter(Asset.id == asset_id).first()
-    if record is None:
+    if record is None or not assert_in_scope(record.org_node_id, resolve_org_scope(db, current)):
         raise HTTPException(status_code=404, detail="资产不存在")
-    d = to_dict(record)
-    d["tags"] = _asset_tags_to_list(record)
-    return d
+    return _asset_to_dict(record, db)
 
 
 @router.get("/{asset_id}/changes", dependencies=[Depends(require_permission("asset_list", "view"))])
@@ -2428,11 +2547,20 @@ def list_asset_changes(
     asset_id: int,
     limit: int = Query(100, ge=1, le=500, description="最多返回条数"),
     db: Session = Depends(get_db),
+    current: User = Depends(require_permission("asset_list", "view")),
 ) -> list[dict]:
     """返回指定资产的变更历史（按时间倒序，用于详情抽屉时间线展示）。
 
     即使资产已被删除，历史记录仍保留（asset_id 不级联清理）。
+    已删除资产没有 org_node_id 可校验，普通用户不返回，只有全量范围可见。
     """
+    scope = resolve_org_scope(db, current)
+    asset = db.query(Asset).filter(Asset.id == asset_id).first()
+    if asset is not None:
+        if not assert_in_scope(asset.org_node_id, scope):
+            raise HTTPException(status_code=404, detail="资产不存在")
+    elif not scope.all:
+        raise HTTPException(status_code=404, detail="资产不存在")
     rows = (
         db.query(AssetChange)
         .filter(AssetChange.asset_id == asset_id)
@@ -2476,6 +2604,9 @@ def merge_asset(
         raise HTTPException(status_code=404, detail="源资产不存在")
     if target.id == source.id:
         raise HTTPException(status_code=422, detail="不能合并到自身")
+    scope = resolve_org_scope(db, user)
+    if not assert_in_scope(target.org_node_id, scope) or not assert_in_scope(source.org_node_id, scope):
+        raise HTTPException(status_code=404, detail="资产不存在")
 
     # 合并前校验：从 source 覆盖/并入的 IP 类值必须是合法 IP；非法直接 422，
     # 避免把源资产的脏 IP（主机名/待定/N/A）复制进目标资产。
@@ -2540,8 +2671,7 @@ def merge_asset(
     db.commit()
     db.refresh(target)
     logger.info("合并资产: source=%s → target=%s", body.source_id, target.id)
-    d = to_dict(target)
-    d["tags"] = _asset_tags_to_list(target)
+    d = _asset_to_dict(target, db)
     return {"ok": True, "merged_into": target.id, "deleted": body.source_id, "asset": d}
 
 
@@ -2589,15 +2719,15 @@ def create_asset(
             _check_asset_field_len(identifier, std_fields.get("ip", ""))
         except ValueError as exc:
             raise HTTPException(status_code=422, detail=str(exc))
-        # 查重：按 allow_aggregate 区分（聚合模式下同标识+同部门才算冲突）
-        department = std_fields.get("department", "")
+        # 查重：同一组织节点下同标识才算冲突（A/B 部门可各存一条）
+        org_node_id = resolve_write_org_node(db, user, body.org_node_id, resource_label="资产")
         existing = _check_identifier_conflict(
-            db, body.type_code, identifier, department, template=template,
+            db, body.type_code, identifier, org_node_id, template=template,
         )
         if existing is not None:
             raise HTTPException(
                 status_code=409,
-                detail=_conflict_detail(body.type_code, identifier, department, template)
+                detail=_conflict_detail(body.type_code, identifier, org_node_id, template)
                 + f", id={existing.id}",
             )
         record = Asset(
@@ -2608,6 +2738,7 @@ def create_asset(
             name=std_fields.get("name", ""),
             asset_type=std_fields.get("asset_type", ""),
             department=std_fields.get("department", ""),
+            org_node_id=org_node_id,
             owner=std_fields.get("owner", ""),
             location=std_fields.get("location", ""),
             ip=std_fields.get("ip", ""),
@@ -2633,9 +2764,7 @@ def create_asset(
         logger.info("手动新增资产(模板): id=%s, type=%s, identifier=%s",
                     record.id, body.type_code, record.identifier)
         invalidate_asset_index()
-        d = to_dict(record)
-        d["tags"] = _asset_tags_to_list(record)
-        return d
+        return _asset_to_dict(record, db)
 
     # ===== 兼容模式 =====
     identifier = body.identifier.strip() or body.ip.strip()
@@ -2652,14 +2781,16 @@ def create_asset(
     except ValueError as exc:
         raise HTTPException(status_code=422, detail=str(exc))
 
-    # 查重
-    existing = db.query(Asset).filter(
-        Asset.identifier == identifier,
-    ).first()
+    # 查重：同一组织节点下同标识才算冲突
+    org_node_id = resolve_write_org_node(db, user, body.org_node_id, resource_label="资产")
+    existing = _check_identifier_conflict(
+        db, body.type_code or "", identifier, org_node_id,
+    )
     if existing is not None:
         raise HTTPException(
             status_code=409,
-            detail=f"资产已存在（identifier={identifier}, id={existing.id}）",
+            detail=_conflict_detail(body.type_code or "", identifier, org_node_id)
+            + f", id={existing.id}",
         )
 
     record = Asset(
@@ -2670,6 +2801,7 @@ def create_asset(
         name=body.name,
         asset_type=body.asset_type,
         department=body.department,
+        org_node_id=org_node_id,
         owner=body.owner,
         location=body.location,
         ip=body.ip or identifier,
@@ -2695,9 +2827,7 @@ def create_asset(
     )
     logger.info("手动新增资产: id=%s, identifier=%s", record.id, record.identifier)
     invalidate_asset_index()
-    d = to_dict(record)
-    d["tags"] = _asset_tags_to_list(record)
-    return d
+    return _asset_to_dict(record, db)
 
 
 @router.put("/{asset_id}")
@@ -2718,8 +2848,12 @@ def update_asset(
     记录 AssetChange(action='update') 字段级 diff。
     """
     record = db.query(Asset).filter(Asset.id == asset_id).first()
-    if record is None:
+    if record is None or not assert_in_scope(record.org_node_id, resolve_org_scope(db, user)):
         raise HTTPException(status_code=404, detail="资产不存在")
+
+    org_node_id = record.org_node_id
+    if body.org_node_id is not None:
+        org_node_id = resolve_write_org_node(db, user, body.org_node_id, resource_label="资产")
 
     ip_addr = get_client_ip(request)
     before = _asset_snapshot(record)
@@ -2759,31 +2893,27 @@ def update_asset(
                 cur = dict(record.extra_fields or {})
                 cur.update(extra_fields)
                 record.extra_fields = cur
-            # 标识变更查重：按 allow_aggregate 区分
-            # 聚合模式下，部门变更也要查重（同标识+新部门可能已存在）
+            # 标识/组织归属变更查重：按 (type_code, identifier, org_node_id)
             effective_identifier = new_identifier or record.identifier
-            effective_department = (
-                std_fields["department"] if "department" in std_fields else record.department
-            )
             id_changed = bool(new_identifier) and new_identifier != record.identifier
-            dept_changed = "department" in std_fields and (
-                std_fields["department"] or ""
-            ) != (record.department or "")
-            if id_changed or (template.allow_aggregate and dept_changed):
+            org_changed = org_node_id != record.org_node_id
+            if id_changed or org_changed:
                 conflict = _check_identifier_conflict(
-                    db, record.type_code, effective_identifier, effective_department,
+                    db, record.type_code, effective_identifier, org_node_id,
                     exclude_id=record.id, template=template,
                 )
                 if conflict:
                     raise HTTPException(
                         status_code=409,
                         detail=_conflict_detail(
-                            record.type_code, effective_identifier, effective_department, template
+                            record.type_code, effective_identifier, org_node_id, template
                         ) + f"，与资产 #{conflict.id} 冲突",
                     )
                 if id_changed:
                     record.identifier = new_identifier
                     record.identifier_type = new_id_type
+            if org_changed:
+                record.org_node_id = org_node_id
         # 标签替换
         if body.tag_ids is not None:
             tags = db.query(AssetTag).filter(AssetTag.id.in_(body.tag_ids)).all()
@@ -2805,9 +2935,7 @@ def update_asset(
         db.refresh(record)
         logger.info("更新资产(模板): id=%s", asset_id)
         invalidate_asset_index()
-        d = to_dict(record)
-        d["tags"] = _asset_tags_to_list(record)
-        return d
+        return _asset_to_dict(record, db)
 
     # ===== 兼容模式：直接更新标准字段 =====
     # 入库前校验 + 列宽预检（防倒置范围/巨型网段等脏数据；超长不截断）
@@ -2848,6 +2976,22 @@ def update_asset(
     if body.tag_ids is not None:
         tags = db.query(AssetTag).filter(AssetTag.id.in_(body.tag_ids)).all()
         record.tags = tags
+    if org_node_id != record.org_node_id:
+        record.org_node_id = org_node_id
+
+    # 标识或组织归属变更后复查唯一性
+    if body.identifier is not None or body.type_code is not None or body.org_node_id is not None:
+        conflict = _check_identifier_conflict(
+            db, record.type_code or "", record.identifier, record.org_node_id,
+            exclude_id=record.id,
+        )
+        if conflict is not None:
+            raise HTTPException(
+                status_code=409,
+                detail=_conflict_detail(
+                    record.type_code or "", record.identifier, record.org_node_id
+                ) + f"，与资产 #{conflict.id} 冲突",
+            )
 
     after = _asset_snapshot(record)
     # diff 含 _TRACKABLE_FIELDS + extra_fields
@@ -2862,9 +3006,7 @@ def update_asset(
     db.refresh(record)
     logger.info("更新资产: id=%s", asset_id)
     invalidate_asset_index()
-    d = to_dict(record)
-    d["tags"] = _asset_tags_to_list(record)
-    return d
+    return _asset_to_dict(record, db)
 
 
 @router.delete("/{asset_id}")
@@ -2876,7 +3018,7 @@ def delete_asset(
 ) -> dict:
     """删除资产（需资产清单删除权限）。记录 AssetChange(action='delete')。"""
     record = db.query(Asset).filter(Asset.id == asset_id).first()
-    if record is None:
+    if record is None or not assert_in_scope(record.org_node_id, resolve_org_scope(db, user)):
         raise HTTPException(status_code=404, detail="资产不存在")
     identifier = record.identifier
     agent_id = record.agent_id
@@ -2911,7 +3053,10 @@ def batch_delete_assets(
     if not ids:
         return {"ok": True, "deleted": 0}
     ip = get_client_ip(request) if request else None
-    records = db.query(Asset).filter(Asset.id.in_(ids)).all()
+    ctx = get_scope_context(db, user)
+    records = apply_scope(
+        db.query(Asset).filter(Asset.id.in_(ids)), Asset, ctx
+    ).all()
     for rec in records:
         _record_asset_change(
             db, rec.id, rec.agent_id, "delete",

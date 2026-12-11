@@ -935,7 +935,7 @@ export default function AlertList() {
       setDeviceTypes([...new Set((items || []).filter((s) => s.status === 'enabled').map((s) => s.device_type).filter(Boolean))])
     }).catch(() => {})
     if (canHandle) {
-      usersApi.list().then((items) => {
+      usersApi.options().then((items) => {
         setUsers((items || []).filter((u) => u.is_active !== false))
       }).catch(() => {})
     }

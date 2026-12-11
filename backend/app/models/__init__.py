@@ -42,6 +42,7 @@ from app.models.ban_hit_daily import BanHitDaily
 from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
 from app.models.deliverable import ServiceCategory, Deliverable
+from app.models.department_asset import DepartmentAsset
 from app.models.device import Device, DeviceAction
 from app.models.device_template import DeviceTemplate, DeviceTemplateAction
 from app.models.duty import (
@@ -115,6 +116,7 @@ from app.models.model_call_log import ModelCallLog
 from app.models.notification import Notification
 from app.models.notification_rule import NotificationRule
 from app.models.open_api import OpenApiApp, OpenApiScope, OpenApiCallLog
+from app.models.org_node import OrgNode, UserOrgGrant
 from app.models.user_notification_pref import UserNotificationPref
 from app.models.parse_error import ParseErrorQueue
 from app.models.parse_strategy import ParseStrategy, ParseStrategyVersion
@@ -174,12 +176,15 @@ __all__ = [
     "AssetCustomField",
     "AssetChange",
     "AssetTag",
+    "DepartmentAsset",
     "AgentMemory",
     "KnowledgeBase",
     "KnowledgeDocument",
     "KnowledgeSegment",
     "User",
     "Role",
+    "OrgNode",
+    "UserOrgGrant",
     "Skill",
     "SystemConfig",
     "AuditLog",

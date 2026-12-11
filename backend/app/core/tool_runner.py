@@ -2118,17 +2118,36 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 仍引用 enabled_asset_types 传参；该参数现已被 execute_search_assets 忽略）
     namespace["enabled_asset_types"] = []
     try:
+        from functools import partial as _scope_partial
+
         from app.agent.decision import execute_search_assets
 
-        namespace["run_search_assets"] = execute_search_assets
+        # 绑定调用人：资产清单按调用人组织范围过滤（无调用人时清单为空并说明原因）
+        namespace["run_search_assets"] = _scope_partial(execute_search_assets, user_id=user_id)
     except ImportError:  # pragma: no cover
         logger.debug("decision 未安装，工具命名空间不注入 run_search_assets")
     try:
+        from functools import partial as _scope_partial
+
         from app.agent.discovery_search import execute_search_discovered_assets
 
-        namespace["run_search_discovered_assets"] = execute_search_discovered_assets
+        # 绑定调用人：工具内只校验 asset_discovery:view，不按组织树过滤
+        namespace["run_search_discovered_assets"] = _scope_partial(
+            execute_search_discovered_assets, user_id=user_id
+        )
     except ImportError:  # pragma: no cover
         logger.debug("discovery_search 未安装，工具命名空间不注入 run_search_discovered_assets")
+    try:
+        from functools import partial as _scope_partial
+
+        from app.agent.department_asset_search import execute_search_department_assets
+
+        # 绑定调用人：部门资产台账按 asset_department:view + 组织范围过滤
+        namespace["run_search_department_assets"] = _scope_partial(
+            execute_search_department_assets, user_id=user_id
+        )
+    except ImportError:  # pragma: no cover
+        logger.debug("department_asset_search 未安装，工具命名空间不注入 run_search_department_assets")
 
     # 数据库访问注入：允许工具查询已封禁 IP 表（query_banned_ip 等只读场景）
     # 注意：智能体只做研判与建议，不提供任何写入封禁记录的能力（record_ban 已禁用，
@@ -2143,7 +2162,6 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         from app.models.knowledge_base import KnowledgeBase, KnowledgeSegment
         from app.models.asset import Asset
         from app.models.device import Device, DeviceAction
-        from app.core.timezone import beijing_now
         namespace["SessionLocal"] = SessionLocal
         namespace["BannedIP"] = BannedIP
         namespace["BanRecord"] = BanRecord
@@ -2182,6 +2200,34 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 当前对话用户 ID：供工具生成文件归属 created_by（双层隔离）
     namespace["current_user_id"] = user_id
 
+    # 智能体工具数据权限公共扩展：工具代码无需各自实现身份/权限/范围解析。
+    # 用法：
+    #   scope = get_tool_data_scope("asset_list")
+    #   if scope.get("error"): return {"count": 0, "error": scope["error"]}
+    #   query = apply_data_scope(query, Asset, scope)
+    def get_tool_data_scope(module: str, action: str = "view", label: str | None = None) -> dict:
+        from app.core.data_access import resolve_tool_scope
+        from app.database import SessionLocal as _ToolScopeSession
+
+        db = _ToolScopeSession()
+        try:
+            result = resolve_tool_scope(
+                db, user_id, module=module, action=action, label=label
+            )
+            payload = result.payload()
+            payload["error"] = result.error
+            return payload
+        finally:
+            db.close()
+
+    namespace["get_tool_data_scope"] = get_tool_data_scope
+    try:
+        from app.core.data_access import apply_scope_dict
+
+        namespace["apply_data_scope"] = apply_scope_dict
+    except ImportError:  # pragma: no cover
+        logger.debug("data_access 未安装，工具命名空间不注入 apply_data_scope")
+
     try:
         exec(compile(code, f"<tool:{name}>", "exec"), namespace)  # noqa: S102
     except Exception as exc:
@@ -2198,7 +2244,10 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
 
 
 async def run_tool(
-    tool, parameters: dict, log_handler: LogHandler | None = None
+    tool,
+    parameters: dict,
+    log_handler: LogHandler | None = None,
+    user_id: int | None = None,
 ) -> dict:
     """执行工具的 ``run(**parameters)`` 并返回结果。
 
@@ -2224,7 +2273,7 @@ async def run_tool(
         params[_LOG_HANDLER_KWARG] = log_handler
     logger.info("执行工具: name=%s, params=%s", name, parameters)
     try:
-        run_fn = load_tool_function(tool)
+        run_fn = load_tool_function(tool, user_id=user_id)
         result = await run_fn(**params)
         logger.info("工具执行成功: name=%s, result=%s", name, result)
         return {"result": result}

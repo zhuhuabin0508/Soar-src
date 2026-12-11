@@ -8,7 +8,7 @@
  * - 规则列表：展示名称 / 事件类型 / 目标用户数 / 目标角色 / 启停开关 / 编辑 / 删除
  * - 新建 / 编辑规则弹窗：名称、事件类型（下拉）、目标用户（多选）、目标角色（多选）、说明、启用
  * - 事件类型清单来自后端 /notification-rules/event-types
- * - 用户清单来自 /users，角色清单来自 /roles
+ * - 用户清单来自 /users/options，角色清单来自 /roles
  */
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import {
@@ -62,7 +62,7 @@ export default function NotificationRulesPanel() {
       const [rulesRes, etRes, usersRes, rolesRes] = await Promise.all([
         notificationRulesApi.list(),
         notificationRulesApi.eventTypes(),
-        usersApi.list(),
+        usersApi.options(),
         rolesApi.list(),
       ])
       setRules(Array.isArray(rulesRes) ? rulesRes : (rulesRes?.items || []))

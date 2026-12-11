@@ -8,7 +8,7 @@ import {
   ChevronsRight, UserRound, PieChart, Boxes, Info, Bug, MessageSquareWarning, Inbox, PackageCheck,
   CalendarClock, CalendarRange, CalendarX, History, Monitor, FileJson, BellRing, Activity, Globe,
   ShieldBan, Filter, Library, Radio, ListTree, GitGraph, ClipboardCheck, TimerReset, KeyRound, PauseCircle,
-  ListChecks, SlidersHorizontal,
+  ListChecks, SlidersHorizontal, Network, Building2,
   FileText, Gauge, FolderInput,
 } from 'lucide-react'
 import { useAuthStore } from '../store/authStore'
@@ -71,6 +71,7 @@ export const NAV_GROUPS = [
         children: [
           { to: '/assets', icon: PieChart, label: '资产总览', end: true, perm: ['asset_overview', 'view'] },
           { to: '/assets/list', icon: ListIcon, label: '资产清单', end: true, perm: ['asset_list', 'view'] },
+          { to: '/assets/department', icon: Building2, label: '部门资产', end: true, perm: ['asset_department', 'view'] },
           { to: '/assets/templates', icon: Boxes, label: '类型模板', end: true, perm: ['asset_templates', 'view'] },
           { to: '/assets/discovery', icon: ListIcon, label: '资产发现', end: true, perm: ['asset_discovery', 'view'] },
         ],
@@ -161,6 +162,7 @@ export const NAV_GROUPS = [
     items: [
       { to: '/users', icon: Users, label: '用户管理', perm: ['user', 'view'] },
       { to: '/roles', icon: ShieldCheck, label: '角色管理', perm: ['role', 'view'] },
+      { to: '/org-nodes', icon: Network, label: '组织架构', perm: ['org', 'view'] },
       { to: '/system-settings', icon: Settings, label: '系统设置', perm: ['system_config', 'view'] },
       { to: '/system-monitor', icon: HeartPulse, label: '系统监控', perm: ['system_monitor', 'view'] },
       { to: '/audit-logs', icon: ScrollText, label: '审计日志', perm: ['audit_log', 'view'] },
@@ -232,6 +234,7 @@ const BREADCRUMB_MAP = {
   '/logs': ['运行监控', '日志中心'],
   '/assets': ['资源管理', '资产管理', '资产总览'],
   '/assets/list': ['资源管理', '资产管理', '资产清单'],
+  '/assets/department': ['资源管理', '资产管理', '部门资产'],
   '/assets/templates': ['资源管理', '资产管理', '类型模板'],
   '/assets/discovery': ['资源管理', '资产管理', '资产发现'],
   '/assets/legacy': ['资源管理', '资产管理'],
@@ -278,6 +281,7 @@ const BREADCRUMB_MAP = {
   '/agent-tutorial': ['智能体', '使用教程'],
   '/users': ['系统管理', '用户管理'],
   '/roles': ['系统管理', '角色管理'],
+  '/org-nodes': ['系统管理', '组织架构'],
   '/system-settings': ['系统管理', '系统设置'],
   '/system-monitor': ['系统管理', '系统监控'],
   '/audit-logs': ['系统管理', '审计日志'],

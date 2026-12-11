@@ -225,6 +225,8 @@ class Asset(Base):
     # 资产类型：服务器/工作站/网络设备/应用/账号等
     asset_type = Column(String(64), default="")
     department = Column(String(128), default="")
+    # 组织节点 ID（软引用 org_nodes.id）；本期数据权限的唯一归属字段
+    org_node_id = Column(Integer, index=True, nullable=True)
     owner = Column(String(128), default="")
     location = Column(String(128), default="")
     # IP/网段表达式：支持多值（逗号分隔的多 IP 或多 CIDR 列表）

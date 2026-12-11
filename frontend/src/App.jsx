@@ -34,6 +34,7 @@ import BigScreen2 from './pages/BigScreen2'
 import ChatPage from './pages/ChatPage'
 import UserManagement from './pages/UserManagement'
 import RoleManagement from './pages/RoleManagement'
+import OrgNodes from './pages/OrgNodes'
 import SystemSettings from './pages/SystemSettings'
 import SystemMonitor from './pages/SystemMonitor'
 import AuditLogs from './pages/audit/AuditLogs'
@@ -43,6 +44,7 @@ import ApiOpenManage from './pages/openapi/ApiOpenManage'
 import Assets from './pages/Assets'
 import AssetOverview from './pages/AssetOverview'
 import AssetList from './pages/AssetList'
+import DepartmentAssets from './pages/DepartmentAssets'
 import AssetTemplates from './pages/AssetTemplates'
 import Profile from './pages/Profile'
 import AgentTutorial from './pages/AgentTutorial'
@@ -177,6 +179,7 @@ const router = createBrowserRouter([
           { path: '/banned-ips', element: <HomeRedirect /> },
           { path: '/assets', element: <RequirePermission perm={['asset_overview', 'view']} label="资产总览"><AssetOverview /></RequirePermission> },
           { path: '/assets/list', element: <RequirePermission perm={['asset_list', 'view']} label="资产清单"><AssetList /></RequirePermission> },
+          { path: '/assets/department', element: <RequirePermission perm={['asset_department', 'view']} label="部门资产"><DepartmentAssets /></RequirePermission> },
           { path: '/assets/templates', element: <RequirePermission perm={['asset_templates', 'view']} label="类型模板"><AssetTemplates /></RequirePermission> },
           { path: '/assets/discovery', element: <RequirePermission perm={['asset_discovery', 'view']} label="资产发现"><GovCloudAssets /></RequirePermission> },
           { path: '/assets/legacy', element: <RequirePermission perm={['asset_list', 'view']} label="资产清单"><Assets /></RequirePermission> },
@@ -188,6 +191,7 @@ const router = createBrowserRouter([
           // 系统配置
           { path: '/users', element: <RequirePermission perm={['user', 'view']} label="用户管理"><UserManagement /></RequirePermission> },
           { path: '/roles', element: <RequirePermission perm={['role', 'view']} label="角色管理"><RoleManagement /></RequirePermission> },
+          { path: '/org-nodes', element: <RequirePermission perm={['org', 'view']} label="组织架构"><OrgNodes /></RequirePermission> },
           { path: '/system-settings', element: <RequirePermission perm={['system_config', 'view']} label="系统设置"><SystemSettings /></RequirePermission> },
           { path: '/system-monitor', element: <RequirePermission perm={['system_monitor', 'view']} label="系统监控"><SystemMonitor /></RequirePermission> },
           { path: '/audit-logs', element: <RequirePermission perm={['audit_log', 'view']} label="审计日志"><AuditLogs /></RequirePermission> },

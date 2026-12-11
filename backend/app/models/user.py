@@ -30,6 +30,12 @@ class User(Base):
     role = Column(String(32), nullable=False, default="analyst")
     # 关联 roles 表 ID（可配置权限矩阵），为空时 fallback 到 role 字段
     role_id = Column(Integer, nullable=True, index=True)
+    # 所属组织节点（软引用 org_nodes.id）；每人至多一个
+    org_node_id = Column(Integer, nullable=True, index=True)
+    # 所属节点的数据是否包含全部下级；默认只看本节点，需要时在用户管理里勾选
+    org_include_descendants = Column(Boolean, nullable=False, default=False, server_default="false")
+    # 是否查看全部已挂节点数据；只对 admin 生效，默认由初始化种子置 true
+    data_scope_all = Column(Boolean, nullable=False, default=False, server_default="false")
     is_active = Column(Boolean, nullable=False, default=True)
     created_at = Column(DateTime, server_default=func.now())
     last_login_at = Column(DateTime, nullable=True)

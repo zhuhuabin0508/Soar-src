@@ -8,7 +8,9 @@ import {
   Save, Bookmark, MoreVertical, SearchX, MapPin, Columns3,
 } from 'lucide-react'
 import { assetsApi } from '../api/assets'
+import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
+import DataScopeHint, { useDataScopeSummary } from '../components/DataScopeHint'
 import { inputCls, inputBaseCls, labelCls } from '../components/property/FormControls'
 import {
   PageContainer, PageHeader, Card, DataTable, Pagination, Badge, StatusBadge,
@@ -19,6 +21,8 @@ import { confirm } from '../components/ConfirmDialog'
 import useLockBackgroundScroll from '../hooks/useLockBackgroundScroll'
 import { validateIPExpression, isIPFieldDef } from '../utils/ipValidation'
 import { hasPermission } from '../utils/permissions'
+import { flattenOrgNodes } from '../utils/orgNodes'
+import { dataErrorText } from '../utils/apiError'
 import { toggleKeysInSet } from '../utils/selection'
 
 // ===== 常量映射 =====
@@ -63,7 +67,7 @@ function getFieldValue(rec, fdef) {
 // 动态表单字段渲染
 // text / ip / cidr / textarea 均使用 AutoGrowTextarea：内容一长普通 input 只能
 // 横向滚动看不全，自适应框体 + 自动换行后长内容（多 IP 列表、长描述）完整可见。
-function FieldInput({ fdef, value, onChange, fieldOptions, invalid, onBlur }) {
+function FieldInput({ fdef, value, onChange, invalid, onBlur }) {
   const ftype = fdef.type || 'text'
   const placeholder = fdef.placeholder || ''
   if (ftype === 'select') {
@@ -108,10 +112,11 @@ function FieldInput({ fdef, value, onChange, fieldOptions, invalid, onBlur }) {
 }
 
 // ===== 动态表单弹窗 =====
-function AssetFormModal({ open, template, templates, initial, onClose, onSubmit, fieldOptions }) {
+function AssetFormModal({ open, template, templates, initial, onClose, onSubmit, orgNodes }) {
   const [fields, setFields] = useState({})
   const [tagIds, setTagIds] = useState([])
   const [tags, setTags] = useState([])
+  const [orgNodeId, setOrgNodeId] = useState(null)
   const [saving, setSaving] = useState(false)
   const [err, setErr] = useState('')
   const [fieldErrors, setFieldErrors] = useState({})
@@ -133,11 +138,12 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
     }
     setFields(init)
     setTagIds(initial?.tags?.map((t) => t.id) || [])
+    setOrgNodeId(initial?.org_node_id ?? (orgNodes?.[0]?.id ?? null))
     setErr('')
     setFieldErrors({})
     // 加载标签列表
     assetsApi.listTags().then(setTags).catch(() => {})
-  }, [open, effTemplate, initial])
+  }, [open, effTemplate, initial, orgNodes])
 
   const fieldDefs = useMemo(
     () => (effTemplate?.fields || []).slice().sort((a, b) => (a.sort_order || 0) - (b.sort_order || 0)),
@@ -165,10 +171,10 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
         throw new Error(Object.values(ipErrors)[0])
       }
       setFieldErrors({})
-      await onSubmit({ fields, tag_ids: tagIds })
+      await onSubmit({ fields, tag_ids: tagIds, org_node_id: orgNodeId })
       onClose()
     } catch (e) {
-      setErr(e.message || '保存失败')
+      setErr(dataErrorText(e, '保存失败'))
     } finally {
       setSaving(false)
     }
@@ -196,6 +202,19 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
           {err}
         </div>
       )}
+      <div className="mb-3">
+        <label className={labelCls}>组织节点</label>
+        <select
+          className={inputCls}
+          value={orgNodeId ?? ''}
+          onChange={(e) => setOrgNodeId(e.target.value ? Number(e.target.value) : null)}
+        >
+          <option value="">默认（按当前账号所属节点）</option>
+          {(orgNodes || []).map((node) => (
+            <option key={node.id} value={node.id}>{node.name}</option>
+          ))}
+        </select>
+      </div>
       <div className="grid grid-cols-2 gap-x-4 gap-y-3">
         {fieldDefs.map((f) => (
           <div key={f.key} className={f.width === 'full' ? 'col-span-2' : ''}>
@@ -219,7 +238,6 @@ function AssetFormModal({ open, template, templates, initial, onClose, onSubmit,
                 const msg = validateIPExpression(fields[f.key], f.label || f.key)
                 setFieldErrors((p) => ({ ...p, [f.key]: msg || '' }))
               }}
-              fieldOptions={fieldOptions}
             />
             {fieldErrors[f.key] && (
               <div className="mt-1 text-xs text-destructive">{fieldErrors[f.key]}</div>
@@ -325,6 +343,12 @@ function DetailDrawer({ open, record, template, templates, onClose, onEdit, onDe
                   style={{ overflowWrap: 'anywhere' }}
                 >
                   {record.identifier || '-'}
+                </span>
+              </div>
+              <div className="flex flex-col">
+                <span className="text-xs text-muted-foreground">组织节点</span>
+                <span className="mt-0.5 break-all text-sm text-foreground">
+                  {record.org_name || '-'}
                 </span>
               </div>
               {fieldDefs.map((f) => {
@@ -914,6 +938,7 @@ function FragmentGroup({
 
 // ===== 主页面 =====
 export default function AssetList() {
+  const scopeSummary = useDataScopeSummary()
   const [searchParams, setSearchParams] = useSearchParams()
   const urlTypeCode = searchParams.get('type_code') || ''
 
@@ -939,20 +964,25 @@ export default function AssetList() {
   const [fStatus, setFStatus] = useState('')
   const [fCrit, setFCrit] = useState('')
   const [fDept, setFDept] = useState('')
+  const [fOrg, setFOrg] = useState('')
   const [fTag, setFTag] = useState('')
   // 模板字段筛选：{field_key: value}，随资产类型模板动态变化（不同模板不同筛选项）
   const [fieldFilters, setFieldFilters] = useState({})
   const [tags, setTags] = useState([])
   const [deptOptions, setDeptOptions] = useState([])
+  const [orgNodes, setOrgNodes] = useState([])
+  const orgFilterOptions = useMemo(() => flattenOrgNodes(orgNodes), [orgNodes])
+  // 完全没有任何可见节点：空列表要提示联系管理员，而不是显示「暂无数据」
+  const noScope = Boolean(scopeSummary && !scopeSummary.all && scopeSummary.node_count === 0)
   // 高级筛选面板折叠状态（默认收起，只留搜索框 + 筛选按钮）
   const [filterOpen, setFilterOpen] = useState(false)
   // 当前模板各 select 字段的数据去重值（筛选下拉选项，与模板预设 options 合并）
   const [fieldValuesMap, setFieldValuesMap] = useState({})
   // 已激活的高级筛选项数量（不含 keyword，keyword 由搜索框直接体现）
   const activeFieldFilterCount = Object.values(fieldFilters).filter(Boolean).length
-  const activeFilterCount = [fStatus, fCrit, fDept, fTag].filter(Boolean).length + activeFieldFilterCount
+  const activeFilterCount = [fStatus, fCrit, fDept, fOrg, fTag].filter(Boolean).length + activeFieldFilterCount
   const resetFilters = () => {
-    setKeywordInput(''); setKeyword(''); setFStatus(''); setFCrit(''); setFDept(''); setFTag(''); setFieldFilters({}); setPage(1)
+    setKeywordInput(''); setKeyword(''); setFStatus(''); setFCrit(''); setFDept(''); setFOrg(''); setFTag(''); setFieldFilters({}); setPage(1)
   }
 
   // 头部「数据」下拉菜单（ref + document 监听实现点击外部关闭，不用全屏遮罩避免拦截交互）
@@ -1014,7 +1044,7 @@ export default function AssetList() {
   const saveCurrentView = () => {
     const name = viewName.trim()
     if (!name) { toast.warning('请输入视图名称'); return }
-    const view = { name, type_code: activeTypeCode, keyword, fStatus, fCrit, fDept, fTag, fieldFilters }
+    const view = { name, type_code: activeTypeCode, keyword, fStatus, fCrit, fDept, fOrg, fTag, fieldFilters }
     const exists = savedViews.some((v) => v.name === name)
     if (exists) {
       persistViews(savedViews.map((v) => v.name === name ? view : v))
@@ -1027,7 +1057,7 @@ export default function AssetList() {
   }
   const applyView = (v) => {
     setKeywordInput(v.keyword || ''); setKeyword(v.keyword || ''); setFStatus(v.fStatus || ''); setFCrit(v.fCrit || '')
-    setFDept(v.fDept || ''); setFTag(v.fTag || ''); setFieldFilters(v.fieldFilters || {})
+    setFDept(v.fDept || ''); setFOrg(v.fOrg || ''); setFTag(v.fTag || ''); setFieldFilters(v.fieldFilters || {})
     setPage(1)
     switchType(v.type_code || '')
     setViewDropdownOpen(false)
@@ -1068,6 +1098,7 @@ export default function AssetList() {
     assetsApi.listTemplates().then(setTemplates).catch(() => {})
     assetsApi.listTags().then(setTags).catch(() => {})
     assetsApi.overview().then(setOverview).catch(() => {})
+    orgNodesApi.options().then((r) => setOrgNodes(r.items || [])).catch(() => {})
   }, [])
 
   // URL ↔ activeTypeCode 同步
@@ -1129,6 +1160,7 @@ export default function AssetList() {
         status: fStatus || undefined,
         criticality: fCrit || undefined,
         department: fDept || undefined,
+        org_node_id: fOrg || undefined,
         tag_id: fTag || undefined,
         field_filters: activeFieldFilterCount > 0 ? fieldFilters : undefined,
         page, page_size: pageSize,
@@ -1141,7 +1173,7 @@ export default function AssetList() {
       setError(e.message || '加载失败')
       setSuggestions([])
     } finally { setLoading(false) }
-  }, [activeTypeCode, keyword, fStatus, fCrit, fDept, fTag, fieldFilters, activeFieldFilterCount, page, pageSize])
+  }, [activeTypeCode, keyword, fStatus, fCrit, fDept, fOrg, fTag, fieldFilters, activeFieldFilterCount, page, pageSize])
 
   useEffect(() => { load() }, [load])
 
@@ -1152,9 +1184,10 @@ export default function AssetList() {
     status: fStatus,
     criticality: fCrit,
     department: fDept,
+    org_node_id: fOrg,
     tag_id: fTag,
     ...(activeFieldFilterCount > 0 ? { field_filters: fieldFilters } : {}),
-  }), [activeTypeCode, keyword, fStatus, fCrit, fDept, fTag, fieldFilters, activeFieldFilterCount])
+  }), [activeTypeCode, keyword, fStatus, fCrit, fDept, fOrg, fTag, fieldFilters, activeFieldFilterCount])
 
   // 加载部门选项（按当前类型）
   useEffect(() => {
@@ -1324,7 +1357,7 @@ export default function AssetList() {
       cols.push({ key: 'identifier', header: '标识', sticky: 'left', stickyOffset: IDENTIFIER_COL_STICKY_OFFSET, render: (r) => <TruncateCell text={r.identifier} maxWidth={140} mono /> })
       cols.push({ key: 'name', header: '名称', render: (r) => <TruncateCell text={r.name} maxWidth={140} /> })
       cols.push({ key: 'ip', header: 'IP', render: (r) => <TruncateCell text={r.ip} maxWidth={130} mono /> })
-      cols.push({ key: 'department', header: '部门', render: (r) => <TruncateCell text={r.department} maxWidth={160} /> })
+      cols.push({ key: 'org_name', header: '组织节点', render: (r) => <TruncateCell text={r.org_name || r.department || '-'} maxWidth={160} /> })
       cols.push({ key: 'owner', header: '负责人', render: (r) => <TruncateCell text={r.owner} maxWidth={100} /> })
       cols.push({
         key: 'status', header: '状态',
@@ -1370,11 +1403,11 @@ export default function AssetList() {
   }, [activeTemplate, items, selected, selectAllMode, handleHeaderSelectAll, hiddenFieldKeys])
 
   // 新增/编辑提交
-  const handleSubmit = async ({ fields, tag_ids }) => {
+  const handleSubmit = async ({ fields, tag_ids, org_node_id }) => {
     if (editing) {
-      await assetsApi.update(editing.id, { type_code: editing.type_code, fields, tag_ids: tag_ids })
+      await assetsApi.update(editing.id, { type_code: editing.type_code, fields, tag_ids: tag_ids, org_node_id })
     } else {
-      await assetsApi.create({ type_code: activeTypeCode, fields, tag_ids: tag_ids })
+      await assetsApi.create({ type_code: activeTypeCode, fields, tag_ids: tag_ids, org_node_id })
     }
     setFormOpen(false); setEditing(null)
     load()
@@ -1384,8 +1417,13 @@ export default function AssetList() {
   const handleDelete = async (rec) => {
     const ok = await confirm({ message: `确认删除资产「${rec.name || rec.identifier}」？此操作不可恢复。`, variant: 'danger', confirmText: '确定删除' })
     if (!ok) return
-    await assetsApi.remove(rec.id)
-    setDetail(null); load()
+    try {
+      await assetsApi.remove(rec.id)
+      setDetail(null); load()
+    } catch (e) {
+      // 403 已由请求客户端弹出具体原因，这里不再覆盖成第二条提示
+      if (e?.status !== 403) toast.error(dataErrorText(e, '删除失败'))
+    }
   }
   const handleBatchDelete = async () => {
     let ids = [...selected]
@@ -1416,17 +1454,21 @@ export default function AssetList() {
     toast.success('导出已开始')
   }
 
-  // 空态文案与操作（DataTable props；区分「无数据」与「筛选无结果」两种场景）
-  const hasActiveFilters = Boolean(keyword || fStatus || fCrit || fDept || fTag || activeFieldFilterCount > 0)
+  // 空态文案与操作（DataTable props；区分「无数据」「筛选无结果」「无数据范围」三种场景）
+  const hasActiveFilters = Boolean(keyword || fStatus || fCrit || fDept || fOrg || fTag || activeFieldFilterCount > 0)
   const emptyProps = {
     emptyIcon: Boxes,
-    emptyText: hasActiveFilters
-      ? '未找到匹配的资产'
-      : activeTemplate ? `暂无${activeTemplate.name}` : '暂无资产',
-    emptyDescription: hasActiveFilters
-      ? '调整关键词或清除筛选条件后再试'
-      : activeTemplate ? '新增或导入第一批资产数据' : '请先在类型模板页创建资产类型',
-    emptyAction: hasActiveFilters ? (
+    emptyText: noScope
+      ? '当前账号暂无数据范围'
+      : hasActiveFilters
+        ? '未找到匹配的资产'
+        : activeTemplate ? `暂无${activeTemplate.name}` : '暂无资产',
+    emptyDescription: noScope
+      ? '请联系管理员分配组织节点或数据授权后查看'
+      : hasActiveFilters
+        ? '调整关键词或清除筛选条件后再试'
+        : activeTemplate ? '新增或导入第一批资产数据' : '请先在类型模板页创建资产类型',
+    emptyAction: noScope ? null : hasActiveFilters ? (
       <button type="button" onClick={resetFilters} className="btn-secondary btn-sm">清除筛选</button>
     ) : activeTemplate && canManage ? (
       <div className="flex items-center gap-2">
@@ -1527,6 +1569,8 @@ export default function AssetList() {
           />
         }
       />
+
+      <DataScopeHint summary={scopeSummary} className="mb-3" />
 
       {/* 工具栏：搜索 + 筛选触发（新增/导入/导出/刷新已上移至页面头部操作区） */}
       <Card className="mb-4">
@@ -1655,6 +1699,20 @@ export default function AssetList() {
               <option value="">全部部门</option>
               {deptOptions.map((d) => <option key={d} value={d}>{d}</option>)}
             </CompactSelect>
+            <CompactSelect
+              value={fOrg}
+              onChange={(e) => { setFOrg(e.target.value); setPage(1) }}
+              size="lg"
+              className="w-36"
+              title="按组织节点筛选（含全部下级）"
+            >
+              <option value="">全部组织节点</option>
+              {orgFilterOptions.map((node) => (
+                <option key={node.id} value={String(node.id)}>
+                  {'　'.repeat(node.depth || 0)}{node.name}
+                </option>
+              ))}
+            </CompactSelect>
             <CompactSelect value={fTag} onChange={(e) => { setFTag(e.target.value); setPage(1) }} size="lg" className="w-36">
               <option value="">全部标签</option>
               {tags.map((t) => <option key={t.id} value={t.id}>{t.name}</option>)}
@@ -1686,7 +1744,7 @@ export default function AssetList() {
               <button
                 type="button"
                 onClick={resetFilters}
-                disabled={!keyword && !fStatus && !fCrit && !fDept && !fTag && activeFieldFilterCount === 0}
+                disabled={!keyword && !fStatus && !fCrit && !fDept && !fOrg && !fTag && activeFieldFilterCount === 0}
                 className="btn-secondary btn-sm flex items-center gap-1 disabled:opacity-40 disabled:cursor-not-allowed"
               >
                 <RotateCcw className="h-3.5 w-3.5" /> 一键重置
@@ -1721,7 +1779,7 @@ export default function AssetList() {
           </div>
         )}
         {/* 已选筛选条件可视化（Tag 形式，支持单个删除和一键清空） */}
-        {(keyword || fStatus || fCrit || fDept || fTag || activeFieldFilterCount > 0) && (
+        {(keyword || fStatus || fCrit || fDept || fOrg || fTag || activeFieldFilterCount > 0) && (
           <div className="flex flex-wrap items-center gap-1.5 border-t border-border bg-muted p-2.5">
             <span className="text-xs text-muted-foreground">当前筛选：</span>
             {keyword && (
@@ -1735,6 +1793,12 @@ export default function AssetList() {
             )}
             {fDept && (
               <FilterChip label={`部门: ${fDept}`} onRemove={() => { setFDept(''); setPage(1) }} />
+            )}
+            {fOrg && (
+              <FilterChip
+                label={`组织节点: ${orgFilterOptions.find((n) => String(n.id) === fOrg)?.name || fOrg}`}
+                onRemove={() => { setFOrg(''); setPage(1) }}
+              />
             )}
             {fTag && (
               <FilterChip label={`标签: ${tags.find((t) => String(t.id) === fTag)?.name || fTag}`} onRemove={() => { setFTag(''); setPage(1) }} />
@@ -1948,6 +2012,7 @@ export default function AssetList() {
         initial={editing}
         onClose={() => { setFormOpen(false); setEditing(null) }}
         onSubmit={handleSubmit}
+        orgNodes={orgNodes}
       />
 
       {/* 详情抽屉 */}

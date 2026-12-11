@@ -811,7 +811,9 @@ async def test_tool(
     def log_handler(level: str, message: str) -> None:
         logs.append({"level": level, "message": message})
 
-    result = await run_tool(tool, body.parameters, log_handler=log_handler)
+    result = await run_tool(
+        tool, body.parameters, log_handler=log_handler, user_id=current_user.id
+    )
     if "error" in result:
         logs.append({"level": "error", "message": f"执行失败: {result['error']}"})
     else:

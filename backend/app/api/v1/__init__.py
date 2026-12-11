@@ -22,7 +22,9 @@ from app.api.v1 import (
     backup,
     bigscreen,
     dashboard,
+    data_scope,
     deliverables,
+    department_assets,
     device_templates,
     devices,
     disk_governance,
@@ -48,6 +50,7 @@ from app.api.v1 import (
     notifications,
     open_api,
     open_api_admin,
+    org_nodes,
     reports,
     resource_shares,
     roles,
@@ -108,6 +111,10 @@ api_router.include_router(skills.router)
 # 用户与角色管理
 api_router.include_router(users.router)
 api_router.include_router(roles.router)
+# 组织架构（数据权限的组织树主数据）
+api_router.include_router(org_nodes.router)
+# 数据范围摘要（页面范围提示）
+api_router.include_router(data_scope.router)
 # 系统配置
 api_router.include_router(system_config.router)
 # 系统监控（健康检查/性能指标/审计日志）
@@ -126,6 +133,8 @@ api_router.include_router(disk_governance.router)
 api_router.include_router(banned_ips.router)
 # 资产管理
 api_router.include_router(assets.router)
+# 部门资产（部门自维护台账，演示版字段）
+api_router.include_router(department_assets.router)
 # 资产类型模板
 api_router.include_router(asset_templates.router)
 # 资源共享授权管理（owner 把资源编辑权限共享给其他用户）
