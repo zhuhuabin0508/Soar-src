@@ -911,6 +911,25 @@ def run_lightweight_migrations(engine) -> None:
             "users",
             {"must_change_password": "BOOLEAN NOT NULL DEFAULT FALSE"},
         )
+        # users 表新增组织数据范围字段（组织树与全量范围）
+        ensure_columns(
+            engine,
+            "users",
+            {
+                "org_node_id": "INTEGER",
+                "org_include_descendants": "BOOLEAN NOT NULL DEFAULT FALSE",
+                "data_scope_all": "BOOLEAN NOT NULL DEFAULT FALSE",
+            },
+        )
+        # user_org_grants 增加节点级能力开关：查看数据 / 维护节点
+        ensure_columns(
+            engine,
+            "user_org_grants",
+            {
+                "can_view": "BOOLEAN NOT NULL DEFAULT TRUE",
+                "can_maintain": "BOOLEAN NOT NULL DEFAULT FALSE",
+            },
+        )
         # resource_shares 表新增权限级别字段（view/edit）
         ensure_columns(
             engine,
@@ -1291,6 +1310,28 @@ def run_lightweight_migrations(engine) -> None:
             "assets",
             {"type_code": "VARCHAR(64)"},
         )
+        # assets 表新增组织节点列（本期数据权限唯一归属字段）
+        ensure_columns(
+            engine,
+            "assets",
+            {"org_node_id": "INTEGER"},
+        )
+        # 组织树相关索引（新表由 create_all 建，老库/新列在此补齐）
+        try:
+            with engine.begin() as conn:
+                for stmt in (
+                    "CREATE INDEX IF NOT EXISTS ix_users_org_node_id ON users (org_node_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_assets_org_node_id ON assets (org_node_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_org_nodes_parent_id ON org_nodes (parent_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_org_nodes_status ON org_nodes (status)",
+                    "CREATE INDEX IF NOT EXISTS idx_org_nodes_parent_sort ON org_nodes (parent_id, sort_order)",
+                    "CREATE INDEX IF NOT EXISTS ix_user_org_grants_user_id ON user_org_grants (user_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_user_org_grants_org_node_id ON user_org_grants (org_node_id)",
+                    "CREATE INDEX IF NOT EXISTS ix_user_org_grants_expires_at ON user_org_grants (expires_at)",
+                ):
+                    conn.execute(text(stmt))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("组织树索引创建失败（忽略）: %s", exc)
         # assets.ip 列扩宽：多 IP/网段逗号列表合并存储可超 256 字符
         # （实测导入单条可达 800+ 字符），模型已改为 String(2048)，
         # 此处为老库把 varchar(<2048) 扩到 varchar(2048)，幂等（已达标则跳过）

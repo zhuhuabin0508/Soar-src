@@ -40,6 +40,8 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     "asset_list": ["view", "edit", "delete", "import", "export"],
     "asset_templates": ["view", "edit", "delete", "import", "export"],
     "asset_discovery": ["view", "edit", "import", "export"],
+    # 部门资产：部门自维护台账（系统/运维/安全责任字段），演示版字段后续调整
+    "asset_department": ["view", "edit", "delete", "import", "export"],
     "deliverable": ["view", "edit", "delete", "export"],
     # IP地址库（独立菜单项：4 库 IPv4 数据源查询/导入）
     "ip_library": ["view", "import", "export"],
@@ -47,6 +49,7 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     # view=查看模板与报告、edit=编辑模板与配置、execute=触发运行、
     # publish=发布模板/配置/审核通过并归档、export=下载报告文件、delete=删除
     "report": ["view", "edit", "delete", "execute", "publish", "export"],
+
     # 运营管理（值班管理拆分为二级权限：人员/值班表/请假/调班/大屏）
     "duty_member": ["view", "edit", "delete", "import"],
     "duty_schedule": ["view", "edit", "delete", "export"],
@@ -74,6 +77,8 @@ PERMISSION_MODULES: dict[str, list[str]] = {
     # 系统管理
     "user": ["view", "edit", "delete", "import", "export"],
     "role": ["view", "edit", "delete"],
+    # 组织架构：view=查看整棵树，edit=全局维护；节点级维护权走用户授权（user_org_grants）
+    "org": ["view", "edit"],
     "feedback": ["view", "edit", "delete"],
     "system_config": ["view", "edit"],
     "system_monitor": ["view"],
@@ -106,6 +111,7 @@ MODULE_LABELS: dict[str, str] = {
     "asset_list": "资产清单",
     "asset_templates": "类型模板",
     "asset_discovery": "资产发现",
+    "asset_department": "部门资产",
     "deliverable": "材料管理",
     "ip_library": "IP地址库",
     "report": "报告中心",
@@ -132,6 +138,7 @@ MODULE_LABELS: dict[str, str] = {
     # 系统管理
     "user": "用户管理",
     "role": "角色管理",
+    "org": "组织架构",
     "feedback": "反馈管理",
     "system_config": "系统设置",
     "system_monitor": "系统监控",
@@ -329,6 +336,7 @@ DEFAULT_ROLES: list[dict[str, Any]] = [
             "asset_list": ["view", "edit", "delete", "import", "export"],
             "asset_templates": ["view", "edit", "delete", "import", "export"],
             "asset_discovery": ["view", "edit", "import", "export"],
+            "asset_department": ["view", "edit", "delete", "import", "export"],
             "deliverable": ["view", "edit", "export"],
             "report": ["view", "edit", "execute", "export"],
             "ip_library": ["view", "import", "export"],
@@ -374,6 +382,7 @@ DEFAULT_ROLES: list[dict[str, Any]] = [
             "asset_list": ["view", "export"],
             "asset_templates": ["view", "export"],
             "asset_discovery": ["view", "export"],
+            "asset_department": ["view", "export"],
             "deliverable": ["view", "export"],
             "report": ["view", "export"],
             "ip_library": ["view", "export"],

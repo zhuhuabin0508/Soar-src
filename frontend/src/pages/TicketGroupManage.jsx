@@ -41,7 +41,7 @@ export default function TicketGroupManage() {
 
   useEffect(() => {
     load()
-    usersApi.list().then((res) => setUsers(res.items || res || [])).catch(() => {})
+    usersApi.options().then((res) => setUsers(res.items || res || [])).catch(() => {})
   }, [])
 
   const userById = useMemo(() => {

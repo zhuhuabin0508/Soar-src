@@ -398,7 +398,26 @@ async def execute_search_discovered_assets(
     keyword: str = "",
     resource_type: str = "",
     limit: int = _DEFAULT_LIMIT,
+    user_id: int | None = None,
 ) -> dict:
+    """检索资产发现原始数据（接口同步数据，不按组织树过滤）。
+
+    通过工具数据权限公共扩展只校验调用人的 ``asset_discovery:view``
+    功能权限；无调用人时返回空结果并说明原因，避免智能体绕过登录身份读取数据。
+    """
+    from app.core.data_access import resolve_tool_scope
+    from app.database import SessionLocal
+
+    db = SessionLocal()
+    try:
+        scope_result = resolve_tool_scope(
+            db, user_id, module="asset_discovery", label="资产发现"
+        )
+    finally:
+        db.close()
+    if scope_result.error:
+        return {"error": scope_result.error, "count": 0, "assets": []}
+
     text_keyword = (keyword or "").strip()
     if not text_keyword:
         return {"error": "请提供 IP、CMDB ID、实例名或部门", "count": 0, "assets": []}

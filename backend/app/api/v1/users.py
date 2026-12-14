@@ -17,6 +17,12 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.security import hash_password
+from app.core.data_scope import (
+    expand_descendants,
+    resolve_org_maintain_scope,
+    resolve_org_scope,
+)
+from app.core.timezone import BEIJING_TZ, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, is_admin, require_permission
 from app.models.agent_memory import AgentMemory
@@ -25,14 +31,18 @@ from app.models.chat_session import ChatSession
 from app.models.feedback import Feedback
 from app.models.notification import Notification
 from app.models.notification_rule import NotificationRule
+from app.models.org_node import OrgNode, UserOrgGrant
 from app.models.resource_share import ResourceShare
 from app.models.role import Role
 from app.models.ticket import TicketCc, TicketGroupMember
 from app.models.user import User
 from app.models.user_notification_pref import UserNotificationPref
 from app.schemas.user import (
+    DataScopeAllUpdate,
+    OrgGrantUpdate,
     ResetPasswordRequest,
     UserCreate,
+    UserOptionOut,
     UserOut,
     UserUpdate,
 )
@@ -76,6 +86,119 @@ def _is_username_integrity_error(exc: IntegrityError) -> bool:
     return "username" in str(getattr(exc, "orig", exc)).lower()
 
 
+def _root_org_node(db: Session) -> OrgNode:
+    root = (
+        db.query(OrgNode)
+        .filter(OrgNode.parent_id.is_(None))
+        .order_by(OrgNode.id)
+        .first()
+    )
+    if root is None:
+        raise HTTPException(status_code=400, detail="请先在组织架构中创建根节点")
+    return root
+
+
+def _active_org_node(db: Session, node_id: int | None) -> OrgNode | None:
+    if node_id is None:
+        return None
+    node = db.query(OrgNode).filter(OrgNode.id == node_id).first()
+    if node is None:
+        raise HTTPException(status_code=400, detail="所属组织节点不存在")
+    if node.status != "active":
+        raise HTTPException(status_code=400, detail="所属组织节点已停用")
+    return node
+
+
+def _allowed_org_node_ids(db: Session, current: User) -> set[int] | None:
+    """当前操作人可管理/分配用户的节点集合；``None`` 表示不限制。
+
+    口径与“维护范围”一致：
+    - admin、``org:edit``（整棵树维护）不限制；
+    - 其余账号为本人所属节点（按含下级开关展开）+ 未过期的 ``can_maintain``
+      授权节点。仅 ``can_view`` 的授权不授予用户管理能力。
+    """
+    if is_admin(current, db):
+        return None
+    maintain_scope = resolve_org_maintain_scope(db, current)
+    if maintain_scope.all:
+        return None
+    allowed = set(maintain_scope.node_ids)
+    own_node_id = getattr(current, "org_node_id", None)
+    if own_node_id is not None:
+        allowed.add(int(own_node_id))
+        if bool(getattr(current, "org_include_descendants", False)):
+            allowed.update(expand_descendants(db, [own_node_id]))
+    return allowed
+
+
+def _scope_user_query(db: Session, current: User):
+    """按可分配节点过滤用户查询。
+
+    admin、全量数据范围、``org:edit``（整棵树维护）保持不限制。
+    其余账号只能看到这些节点上的用户；未归属节点的账号仅全量操作人可见。
+    """
+    query = db.query(User)
+    allowed = _allowed_org_node_ids(db, current)
+    if allowed is None:
+        return query
+    return query.filter(User.org_node_id.in_(allowed))
+
+
+def _get_scoped_user(db: Session, current: User, user_id: int) -> User:
+    """读取操作人可见的用户；不存在或范围外统一 404。"""
+    user = _scope_user_query(db, current).filter(User.id == user_id).first()
+    if user is None:
+        raise HTTPException(status_code=404, detail="用户不存在")
+    return user
+
+
+def _validate_org_node_for_current(
+    db: Session,
+    current: User,
+    node_id: int | None,
+    *,
+    required: bool = False,
+) -> OrgNode | None:
+    if node_id is None:
+        if required:
+            raise HTTPException(status_code=422, detail="新建用户必须指定所属组织节点")
+        return None
+    node = _active_org_node(db, node_id)
+    allowed = _allowed_org_node_ids(db, current)
+    if allowed is not None and node_id not in allowed:
+        raise HTTPException(status_code=403, detail="不能在权限范围外分配所属组织节点")
+    return node
+
+
+def _org_node_name(db: Session, node_id: int | None) -> str | None:
+    if node_id is None:
+        return None
+    return (
+        db.query(OrgNode.name)
+        .filter(OrgNode.id == node_id)
+        .scalar()
+    )
+
+
+def _attach_org_node_name(db: Session, user: User) -> User:
+    """给 ORM 实例挂一个非持久化展示字段，供 UserOut 序列化。"""
+    setattr(user, "org_node_name", _org_node_name(db, user.org_node_id))
+    return user
+
+
+def _role_name_for_user(db: Session, user: User) -> str | None:
+    if not user.role_id:
+        return None
+    role = db.query(Role).filter(Role.id == user.role_id).first()
+    return role.name if role else None
+
+
+def _to_beijing_naive(dt):
+    if dt is None or dt.tzinfo is None:
+        return dt
+    return dt.astimezone(BEIJING_TZ).replace(tzinfo=None)
+
+
 def _purge_if_table_exists(db: Session, inspector, model, *criteria) -> int:
     """按条件清理用户关联数据；表尚未创建时跳过，避免旧库上删除用户报错。
 
@@ -90,19 +213,27 @@ def _purge_if_table_exists(db: Session, inspector, model, *criteria) -> int:
 @router.get("", response_model=list[UserOut])
 def list_users(
     db: Session = Depends(get_db),
-    _: User = Depends(require_permission("user", "view")),
+    current: User = Depends(require_permission("user", "view")),
 ) -> list[UserOut]:
-    """列出所有用户（含角色显示名与冻结状态）。"""
+    """列出当前操作人可见的用户（含角色显示名与冻结状态）。
+
+    admin 与整棵树维护者看到全部账号；其余账号只看到自己可分配节点上的用户。
+    """
     from app.core.security_policy import get_security_policy, is_account_locked
 
-    logger.info("列出所有用户")
-    users = db.query(User).order_by(User.id).all()
-    # 批量查询角色名，避免 N+1
+    logger.info("列出用户: operator=%s", current.username)
+    users = _scope_user_query(db, current).order_by(User.id).all()
+    # 批量查询角色名和组织节点名，避免 N+1
     role_ids = {u.role_id for u in users if u.role_id}
     roles_map: dict[int, str] = {}
     if role_ids:
         roles = db.query(Role).filter(Role.id.in_(role_ids)).all()
         roles_map = {r.id: r.name for r in roles}
+    org_node_ids = {u.org_node_id for u in users if u.org_node_id}
+    org_nodes_map: dict[int, str] = {}
+    if org_node_ids:
+        org_nodes = db.query(OrgNode).filter(OrgNode.id.in_(org_node_ids)).all()
+        org_nodes_map = {n.id: n.name for n in org_nodes}
     # 按当前安全策略计算冻结状态（「需人工解锁」模式下 locked_until
     # 过期仍视为冻结，需管理员调用解锁接口）
     policy = get_security_policy(db)
@@ -110,9 +241,32 @@ def list_users(
     for u in users:
         data = UserOut.model_validate(u)
         data.role_name = roles_map.get(u.role_id) if u.role_id else None
+        data.org_node_name = org_nodes_map.get(u.org_node_id) if u.org_node_id else None
         data.is_locked = is_account_locked(u, policy)[0]
         result.append(data)
     return result
+
+
+@router.get("/options", response_model=list[UserOptionOut])
+def list_user_options(
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("user", "view")),
+) -> list[UserOptionOut]:
+    """协作用户选择器：返回当前操作人可见范围内的账号。
+
+    与用户管理列表区分：这里按“数据查看范围”过滤（含 ``can_view`` 授权），
+    供资源共享、工单分组成员、通知对象、告警处理人等选择场景使用，
+    仅用于选择，不授予对用户账号的修改权限。包含停用账号（带 ``is_active``），
+    由各选择器按需过滤；既有共享关系也能解析出用户名。
+    """
+    scope = resolve_org_scope(db, current)
+    query = db.query(User)
+    if not scope.all:
+        query = query.filter(User.org_node_id.in_(scope.node_ids))
+    return [
+        UserOptionOut.model_validate(user)
+        for user in query.order_by(User.id).all()
+    ]
 
 
 @router.post("", response_model=UserOut, status_code=201)
@@ -143,12 +297,26 @@ def create_user(
     if errors:
         raise HTTPException(status_code=400, detail="；".join(errors))
 
-    # 根据 role 名称解析 role_id
+    # 根据 role 名称解析 role_id；同时确定目标角色名，用于判断新用户是否 admin
     role_id = body.role_id
-    if not role_id and body.role:
+    role_name = body.role
+    if role_id:
+        role = db.query(Role).filter(Role.id == role_id).first()
+        if role:
+            role_name = role.name
+    elif body.role:
         role = db.query(Role).filter(Role.name == body.role).first()
         if role:
             role_id = role.id
+    target_is_admin = role_name == "admin"
+
+    # 组织归属：admin 新建 admin 可不传，默认根节点；其他情况必须显式指定
+    if is_admin(current, db) and body.org_node_id is None and target_is_admin:
+        org_node = _root_org_node(db)
+    else:
+        org_node = _validate_org_node_for_current(
+            db, current, body.org_node_id, required=True
+        )
 
     user = User(
         username=username,
@@ -157,6 +325,10 @@ def create_user(
         email=body.email,
         role=body.role,
         role_id=role_id,
+        org_node_id=org_node.id if org_node else None,
+        # 数据范围开关属于敏感配置，非 admin 创建用户时强制关闭
+        org_include_descendants=bool(body.org_include_descendants) if is_admin(current, db) else False,
+        data_scope_all=target_is_admin,
         is_active=body.is_active,
         allowed_login_methods=body.allowed_login_methods,
         # 新建用户首次登录需改密
@@ -172,6 +344,7 @@ def create_user(
         logger.warning("用户创建失败（完整性约束冲突）: username=%s", username, exc_info=True)
         raise HTTPException(status_code=400, detail="用户数据校验失败，请检查输入")
     db.refresh(user)
+    _attach_org_node_name(db, user)
     logger.info("用户创建: id=%s, username=%s", user.id, user.username)
     return user
 
@@ -331,6 +504,25 @@ async def import_users(
     policy = get_security_policy(db)
     strategy = conflict_strategy if conflict_strategy in ("skip", "overwrite") else "skip"
     admin_op = is_admin(current, db)
+    operator_allowed = _allowed_org_node_ids(db, current)
+    # 有节点范围的操作人：新用户统一落到自己的所属节点（须启用且仍在范围内），
+    # 避免出现导入后自己看不到、或数据落到停用节点的情况。
+    import_org_id: int | None = None
+    import_org_error: str | None = None
+    if operator_allowed is not None:
+        try:
+            import_org_id = _validate_org_node_for_current(
+                db, current, current.org_node_id, required=True
+            ).id
+        except HTTPException as exc:
+            import_org_error = (
+                exc.detail if isinstance(exc.detail, str) else "当前账号没有可归属的组织节点"
+            )
+
+    def _user_visible(user: User) -> bool:
+        if operator_allowed is None:
+            return True
+        return user.org_node_id is not None and int(user.org_node_id) in operator_allowed
 
     def cell(row: list, key: str) -> str:
         i = idx[key]
@@ -401,6 +593,9 @@ async def import_users(
 
         if existing:
             # ===== 覆盖更新 =====
+            if not _user_visible(existing):
+                fail("不能修改权限范围外的用户")
+                continue
             if not admin_op and is_admin(existing, db):
                 fail("仅管理员可覆盖管理员账号")
                 continue
@@ -451,6 +646,9 @@ async def import_users(
                 fail("；".join(pwd_errors))
                 continue
             final_role = role_name or "analyst"
+            if operator_allowed is not None and import_org_error:
+                fail(import_org_error)
+                continue
             user = User(
                 username=username,
                 password_hash=hash_password(password),
@@ -458,6 +656,7 @@ async def import_users(
                 email=email or None,
                 role=final_role,
                 role_id=role_id,
+                org_node_id=import_org_id,
                 is_active=is_active_val if is_active_val is not None else True,
                 allowed_login_methods=allowed_methods,
                 phone=phone or None,
@@ -491,12 +690,12 @@ def export_users(
 ) -> StreamingResponse:
     """导出用户列表为 xlsx（不含密码等敏感字段）。
 
-    - 未传 ``ids``：导出全部用户；
-    - 传 ``ids``：只导出选中的用户（用于「导出选中」）。
+    - 未传 ``ids``：导出当前操作人可见的全部用户；
+    - 传 ``ids``：只导出选中且在可见范围内的用户（用于「导出选中」）。
     """
     from app.core.audit import get_client_ip, log_audit
 
-    query = db.query(User)
+    query = _scope_user_query(db, current)
     if ids:
         id_list = [int(p) for p in ids.split(",") if p.strip().isdigit()]
         if id_list:
@@ -558,9 +757,7 @@ def update_user(
     权限的非 admin 用户只能更新 ``display_name``/``email``/``allowed_login_methods``
     等非敏感资料字段，杜绝通过批量更新把普通账号提升为管理员。
     """
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 角色/启用状态为敏感字段：仅 admin 可修改（防特权升级 / Mass Assignment）
     sensitive_fields = ("role", "role_id", "is_active")
@@ -575,7 +772,28 @@ def update_user(
     ):
         raise HTTPException(status_code=403, detail="仅管理员可修改用户登录用户名")
 
+    was_admin = is_admin(user, db)
+    org_node_id_provided = "org_node_id" in body.model_fields_set
+    org_node = None
+    if org_node_id_provided:
+        if not is_admin(current, db):
+            if current.id == user.id:
+                raise HTTPException(status_code=403, detail="不能修改自己的所属组织节点")
+            if is_admin(user, db):
+                raise HTTPException(status_code=403, detail="不能修改管理员用户的所属组织节点")
+        if body.org_node_id is None:
+            raise HTTPException(status_code=400, detail="所属组织节点不能为空")
+        org_node = _validate_org_node_for_current(
+            db, current, body.org_node_id, required=True
+        )
+
+    org_include_provided = "org_include_descendants" in body.model_fields_set
+    if org_include_provided and not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可修改组织数据范围")
+
     update_data = body.model_dump(exclude_unset=True)
+    update_data.pop("org_node_id", None)
+    update_data.pop("org_include_descendants", None)
 
     # 用户名可改：统一去空格、校验长度与唯一性（避免数据库唯一约束抛 500）
     if "username" in update_data:
@@ -588,6 +806,22 @@ def update_user(
     old_username = user.username
     for key, value in update_data.items():
         setattr(user, key, value)
+
+    if org_node is not None:
+        user.org_node_id = org_node.id
+    if org_include_provided:
+        user.org_include_descendants = bool(body.org_include_descendants)
+
+    # 角色在 admin 与普通角色之间变化时，同步全量范围默认值：
+    # 新 admin 默认看全部；降级后关闭全量，避免旧标记继续生效。
+    now_admin = is_admin(user, db)
+    if now_admin and not was_admin:
+        user.data_scope_all = True
+        if user.org_node_id is None:
+            user.org_node_id = _root_org_node(db).id
+    elif was_admin and not now_admin:
+        user.data_scope_all = False
+
     try:
         db.commit()
     except IntegrityError as exc:
@@ -597,6 +831,7 @@ def update_user(
         logger.warning("用户更新失败（完整性约束冲突）: id=%s", user_id, exc_info=True)
         raise HTTPException(status_code=400, detail="用户数据校验失败，请检查输入")
     db.refresh(user)
+    _attach_org_node_name(db, user)
     logger.info("用户更新: id=%s", user_id)
     if user.username != old_username:
         # 用户名是审计身份标识：除普通 logger 外，落一条带 old→new 明细的审计日志
@@ -615,6 +850,149 @@ def update_user(
     return user
 
 
+@router.get("/{user_id}/org-grants")
+def get_user_org_grants(
+    user_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("user", "view")),
+) -> dict:
+    """读取用户的额外组织节点授权（仅 admin 可见）。"""
+    if not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可查看额外组织授权")
+    _get_scoped_user(db, current, user_id)
+    return {"items": _org_grant_items(db, user_id)}
+
+
+@router.put("/{user_id}/org-grants")
+def update_user_org_grants(
+    user_id: int,
+    body: OrgGrantUpdate,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("user", "edit")),
+) -> dict:
+    """替换用户的额外组织节点授权（仅 admin）。"""
+    if not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可配置额外组织授权")
+    _get_scoped_user(db, current, user_id)
+
+    node_ids = [item.org_node_id for item in body.grants]
+    if len(node_ids) != len(set(node_ids)):
+        raise HTTPException(status_code=400, detail="节点授权不能重复")
+    if any(not (item.can_view or item.can_maintain) for item in body.grants):
+        raise HTTPException(status_code=400, detail="每条授权至少选择「查看数据」或「维护节点」")
+    if node_ids:
+        nodes = db.query(OrgNode).filter(OrgNode.id.in_(node_ids)).all()
+        nodes_map = {node.id: node for node in nodes}
+        missing = [node_id for node_id in node_ids if node_id not in nodes_map]
+        if missing:
+            raise HTTPException(status_code=400, detail=f"组织节点不存在: {missing}")
+        disabled = [node.name for node in nodes if node.status != "active"]
+        if disabled:
+            raise HTTPException(status_code=400, detail=f"组织节点已停用: {', '.join(disabled)}")
+
+    db.query(UserOrgGrant).filter(UserOrgGrant.user_id == user_id).delete()
+    for item in body.grants:
+        db.add(UserOrgGrant(
+            user_id=user_id,
+            org_node_id=item.org_node_id,
+            include_descendants=item.include_descendants,
+            can_view=item.can_view,
+            can_maintain=item.can_maintain,
+            granted_by=current.id,
+            reason=item.reason,
+            expires_at=_to_beijing_naive(item.expires_at),
+        ))
+    db.commit()
+
+    from app.core.audit import log_audit
+
+    log_audit(
+        db,
+        user_id=current.id,
+        username=current.username,
+        action="update_org_grants",
+        resource_type="user",
+        resource_id=str(user_id),
+        detail={"grants": [
+            {
+                "org_node_id": item.org_node_id,
+                "include_descendants": item.include_descendants,
+                "can_view": item.can_view,
+                "can_maintain": item.can_maintain,
+                "reason": item.reason,
+                "expires_at": to_beijing_iso(_to_beijing_naive(item.expires_at)),
+            }
+            for item in body.grants
+        ]},
+    )
+    db.commit()
+    return {"items": _org_grant_items(db, user_id)}
+
+
+@router.patch("/{user_id}/data-scope-all")
+def update_user_data_scope_all(
+    user_id: int,
+    body: DataScopeAllUpdate,
+    db: Session = Depends(get_db),
+    current: User = Depends(require_permission("user", "edit")),
+) -> dict:
+    """设置 admin 用户是否查看全部已挂节点数据（仅 admin）。"""
+    if not is_admin(current, db):
+        raise HTTPException(status_code=403, detail="仅管理员可修改全量数据范围")
+    user = _get_scoped_user(db, current, user_id)
+    if not is_admin(user, db):
+        raise HTTPException(status_code=400, detail="仅 admin 用户支持全量数据范围")
+    if body.data_scope_all and user.org_node_id is None:
+        user.org_node_id = _root_org_node(db).id
+    user.data_scope_all = body.data_scope_all
+    db.commit()
+    db.refresh(user)
+    _attach_org_node_name(db, user)
+
+    from app.core.audit import log_audit
+
+    log_audit(
+        db,
+        user_id=current.id,
+        username=current.username,
+        action="update_data_scope_all",
+        resource_type="user",
+        resource_id=str(user_id),
+        detail={"data_scope_all": body.data_scope_all},
+    )
+    db.commit()
+    return {"data_scope_all": user.data_scope_all}
+
+
+def _org_grant_items(db: Session, user_id: int) -> list[dict]:
+    grants = (
+        db.query(UserOrgGrant)
+        .filter(UserOrgGrant.user_id == user_id)
+        .order_by(UserOrgGrant.id)
+        .all()
+    )
+    node_ids = {grant.org_node_id for grant in grants}
+    nodes_map: dict[int, OrgNode] = {}
+    if node_ids:
+        nodes = db.query(OrgNode).filter(OrgNode.id.in_(node_ids)).all()
+        nodes_map = {node.id: node for node in nodes}
+    return [
+        {
+            "id": grant.id,
+            "org_node_id": grant.org_node_id,
+            "org_node_name": nodes_map.get(grant.org_node_id).name if nodes_map.get(grant.org_node_id) else None,
+            "include_descendants": grant.include_descendants,
+            "can_view": grant.can_view,
+            "can_maintain": grant.can_maintain,
+            "reason": grant.reason,
+            "expires_at": to_beijing_iso(grant.expires_at),
+            "granted_by": grant.granted_by,
+            "created_at": to_beijing_iso(grant.created_at),
+        }
+        for grant in grants
+    ]
+
+
 @router.delete("/{user_id}", status_code=204)
 def delete_user(
     user_id: int,
@@ -625,9 +1003,7 @@ def delete_user(
     if current.id == user_id:
         raise HTTPException(status_code=400, detail="不可删除当前登录账号")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 保护最后一个管理员（role 字段或 role_id 指向 admin 角色均计入）
     if is_admin(user, db):
@@ -676,6 +1052,10 @@ def delete_user(
         db, inspector, TicketCc,
         TicketCc.target_type == "user", TicketCc.target_id == user_id,
     )
+    # 节点授权随用户删除清理：避免孤儿授权让组织节点无法删除
+    purged += _purge_if_table_exists(
+        db, inspector, UserOrgGrant, UserOrgGrant.user_id == user_id
+    )
 
     # 反馈记录属于业务数据需保留：清空该用户的处理人，避免继续指向已删除账号
     if inspector.has_table(Feedback.__tablename__):
@@ -722,9 +1102,7 @@ def reset_password(
     重置即解冻：被冻结账户多因密码连续错误，重置后同步清零失败计数、
     清空锁定截止时间，用户可直接用新密码登录（首登仍强制改密）。
     """
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 目标是管理员账号时仅 admin 可重置（防垂直越权接管）
     if is_admin(user, db) and not is_admin(current, db):
@@ -763,9 +1141,7 @@ def toggle_active(
     if current.id == user_id:
         raise HTTPException(status_code=400, detail="不可禁用当前登录账号")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 禁用/启用管理员账号为高敏感操作：仅 admin 可执行
     if is_admin(user, db) and not is_admin(current, db):
@@ -778,7 +1154,6 @@ def toggle_active(
             r.id for r in db.query(_Role.id).filter(_Role.name == "admin").all()
         ]
         if admin_role_ids:
-            from sqlalchemy import or_
             conds.append(User.role_id.in_(admin_role_ids))
         from sqlalchemy import or_ as _or
         admin_count = db.query(User).filter(_or(*conds)).count()
@@ -822,9 +1197,7 @@ def unlock_user(
     from app.core.audit import get_client_ip, log_audit
     from app.core.security_policy import get_security_policy, is_account_locked
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     # 解锁管理员账号为高敏感操作：仅 admin 可执行（防越权解除管理员锁定）
     if is_admin(user, db) and not is_admin(current, db):
@@ -893,9 +1266,7 @@ def force_logout(
     if current.id == user_id:
         raise HTTPException(status_code=400, detail="不可强制下线当前登录账号，请使用「退出登录」")
 
-    user = db.query(User).filter(User.id == user_id).first()
-    if not user:
-        raise HTTPException(status_code=404, detail="用户不存在")
+    user = _get_scoped_user(db, current, user_id)
 
     revoked = revoke_all_sessions(user_id)
     ip = get_client_ip(request)

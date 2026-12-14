@@ -18,21 +18,32 @@ import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
 // 后端 /roles/modules 未及时热更新时，仍保证矩阵能画出这些行
 const LOCAL_MODULE_FALLBACK = {
   asset_discovery: ['view', 'edit', 'import', 'export'],
+  asset_department: ['view', 'edit', 'delete', 'import', 'export'],
   bigscreen: ['view'],
   bigscreen2: ['view'],
   ticket_monitor: ['view'],
   open_api: ['view', 'edit'],
   alert_ops_rule: ['view', 'edit'],
   file_receive: ['view', 'download', 'delete', 'manage'],
+  org: ['view', 'edit'],
 }
 const LOCAL_MODULE_LABELS = {
   asset_discovery: '资产发现',
+  asset_department: '部门资产',
   bigscreen: '盾立方W',
   bigscreen2: '盾立方指挥大屏',
   ticket_monitor: '工单监控大屏',
   open_api: 'API开放',
   alert_ops_rule: '运营规则',
   file_receive: '文件接收',
+  org: '组织架构',
+}
+const LOCAL_ACTION_LABELS = {}
+
+// 页面只读依赖：勾选左侧模块的查看权限时，自动带出支撑页面所需的只读模块，
+// 避免账号能进页面、但页面依赖的统计/模板接口 403。
+const MODULE_VIEW_DEPENDENCIES = {
+  asset_list: ['asset_overview', 'asset_templates'],
 }
 
 function mergeModuleDef(modData) {
@@ -41,7 +52,7 @@ function mergeModuleDef(modData) {
   return {
     modules,
     module_labels,
-    action_labels: modData?.action_labels || {},
+    action_labels: { ...LOCAL_ACTION_LABELS, ...(modData?.action_labels || {}) },
   }
 }
 
@@ -103,7 +114,7 @@ const MODULE_GROUPS = [
   {
     key: 'system',
     label: '系统管理',
-    modules: ['user', 'role', 'feedback', 'system_config', 'system_monitor', 'audit_log', 'open_api'],
+    modules: ['user', 'role', 'org', 'feedback', 'system_config', 'system_monitor', 'audit_log', 'open_api'],
   },
 ]
 
@@ -578,6 +589,20 @@ function RoleManagement() {
     setEditOpen(true)
   }
 
+  // 勾选页面模块的查看权限时，自动补齐其只读依赖模块（如资产清单依赖总览与模板）
+  const withViewDependencies = (permissions, moduleName, action, willSelect, nextActions) => {
+    const nextPermissions = { ...permissions, [moduleName]: nextActions }
+    if (!willSelect || action !== 'view') return nextPermissions
+    for (const dep of MODULE_VIEW_DEPENDENCIES[moduleName] || []) {
+      const depActions = nextPermissions[dep] || []
+      if (!((moduleDef.modules || {})[dep] || []).includes('view')) continue
+      if (!depActions.includes('view')) {
+        nextPermissions[dep] = [...depActions, 'view']
+      }
+    }
+    return nextPermissions
+  }
+
   // 切换某个模块的某个动作（含权限依赖：勾选 edit/delete/execute/approve 时自动勾选 view）
   const togglePermission = (moduleName, action) => {
     setForm((prev) => {
@@ -602,7 +627,7 @@ function RoleManagement() {
       }
       return {
         ...prev,
-        permissions: { ...prev.permissions, [moduleName]: nextActions },
+        permissions: withViewDependencies(prev.permissions, moduleName, action, willSelect, nextActions),
       }
     })
     setDirty(true)
@@ -611,10 +636,13 @@ function RoleManagement() {
   const setModuleAll = (moduleName, actions, selectAll) => {
     setForm((prev) => ({
       ...prev,
-      permissions: {
-        ...prev.permissions,
-        [moduleName]: selectAll ? [...actions] : [],
-      },
+      permissions: withViewDependencies(
+        prev.permissions,
+        moduleName,
+        'view',
+        selectAll,
+        selectAll ? [...actions] : [],
+      ),
     }))
     setDirty(true)
   }

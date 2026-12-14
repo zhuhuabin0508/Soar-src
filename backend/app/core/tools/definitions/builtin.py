@@ -199,6 +199,45 @@ HERMES_BUILTIN_TOOLS: list[dict[str, Any]] = [
         "enabled": True,
     },
     {
+        "name": "search_department_assets",
+        "description": (
+            "查询部门资产台账（系统/子系统、资产名称、IP、部署环境、分类、"
+            "运维责任部门/负责人、网络安全责任部门/安全负责人、云资源、网段）。"
+            "仅只读检索，不改数据；结果自动按调用人所属组织范围过滤，"
+            "跨部门数据不可见。用于研判资产归属、责任部门与安全负责人。"
+            "keyword 模糊匹配系统名/子系统/资产名/IP/运维负责人/安全负责人/部门；"
+            "org_node_id 可按组织节点筛选（自动包含下级，且不会超出调用人可见范围）。"
+        ),
+        "parameters_schema": [
+            {"name": "keyword", "type": "String", "required": False, "description": "关键字：系统名/子系统/资产名/IP/运维负责人/安全负责人/部门"},
+            {"name": "system_name", "type": "String", "required": False, "description": "按系统名称模糊筛选"},
+            {"name": "ip", "type": "String", "required": False, "description": "按 IP 模糊筛选（支持 IP 片段）"},
+            {"name": "deploy_env", "type": "String", "required": False, "description": "按部署环境精确筛选（如 生产/测试/开发）"},
+            {"name": "category_l1", "type": "String", "required": False, "description": "按一级分类精确筛选"},
+            {"name": "category_l2", "type": "String", "required": False, "description": "按二级分类精确筛选"},
+            {"name": "cloud", "type": "String", "required": False, "description": "按云资源/云环境精确筛选"},
+            {"name": "org_node_id", "type": "Number", "required": False, "description": "按组织节点筛选（包含全部下级；超出调用人范围时不返回数据）"},
+            {"name": "limit", "type": "Number", "required": False, "description": "返回条数上限，默认 20，最大 50"},
+        ],
+        "code": (
+            "async def run(**kwargs):\n"
+            "    return await run_search_department_assets(\n"
+            "        keyword=(kwargs.get('keyword') or '').strip(),\n"
+            "        system_name=(kwargs.get('system_name') or '').strip(),\n"
+            "        ip=(kwargs.get('ip') or '').strip(),\n"
+            "        deploy_env=(kwargs.get('deploy_env') or '').strip(),\n"
+            "        category_l1=(kwargs.get('category_l1') or '').strip(),\n"
+            "        category_l2=(kwargs.get('category_l2') or '').strip(),\n"
+            "        cloud=(kwargs.get('cloud') or '').strip(),\n"
+            "        org_node_id=kwargs.get('org_node_id'),\n"
+            "        limit=int(kwargs.get('limit') or 20),\n"
+            "    )\n"
+        ),
+        "tool_type": "code",
+        "category": "asset",
+        "enabled": True,
+    },
+    {
         "name": "check_subnet",
         "description": "查询 IP 所在子网信息（/24 网段 + 网关地址）",
         "parameters_schema": [

@@ -1355,7 +1355,7 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
     // 处置时间线只需查看权限：只读用户同样展示处置记录；指派下拉才需要处置权限
     refreshHandleLogs()
     if (canHandle) {
-      usersApi.list().then((items) => {
+      usersApi.options().then((items) => {
         if (!isStale(id)) setUsers((items || []).filter((u) => u.is_active !== false))
       }).catch(() => {})
     }

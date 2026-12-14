@@ -133,6 +133,9 @@ class Settings(BaseSettings):
     XDR_OPENAPI_VERIFY_SSL: bool = True
     # 是否允许非查询类方法（PUT/PATCH/DELETE），默认禁止
     XDR_OPENAPI_ALLOW_WRITE: bool = False
+    # 测绘设备代理（可选）：SOAR 服务器无法直连内网测绘平台时配置，
+    # 例如 http://172.19.0.1:8999；为空表示直连。仅作用于 Foeye3 测绘请求。
+    FOEYE3_PROXY: str = ""
     # XDR 接口文档目录（search_xdr_api_docs / query_xdr_api_doc 工具读取）
     XDR_DOCS_DIR: str = str(BASE_DIR / "app" / "data" / "xdr_skill_reference")
 

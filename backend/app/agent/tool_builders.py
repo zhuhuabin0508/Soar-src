@@ -7,6 +7,8 @@ from typing import Any, Optional
 
 from pydantic import BaseModel, Field, create_model
 
+from app.core.data_scope import build_scope_payload, org_name_map
+
 logger = logging.getLogger(__name__)
 
 _TYPE_MAP = {
@@ -344,22 +346,42 @@ def _merge_discovery_results(payload: dict, discovery: dict) -> dict:
     return payload
 
 
+def _asset_scope_context(db, user_id) -> dict:
+    """解析调用人的资产清单查看范围（复用工具数据权限公共扩展）。
+
+    Returns:
+        ``{"error": str|None, "scope": OrgScope|None, "user_id": int|None,
+        "roles": list[str], "can_view": bool}``。
+    """
+    from app.core.data_access import resolve_tool_scope
+
+    result = resolve_tool_scope(
+        db, user_id, module="asset_list", label="资产清单"
+    )
+    return {
+        "error": result.error,
+        "scope": result.scope,
+        "user_id": result.user_id,
+        "roles": list(result.roles),
+        "can_view": result.allowed,
+    }
+
+
 async def execute_search_assets(
     keyword: str = "",
     department: str = "",
     type_code: str | None = None,
     limit: int = 20,
-    type_codes: list[str] | None = None,
+    user_id: int | None = None,
 ):
     """供工具沙箱 / 测试页调用的资产检索入口。
 
     行为与运行时 ``search_assets`` 一致：keyword 含 IPv4/CIDR 时，
     除资产清单外同时检索资产发现数据并合并返回（见 ``_build_asset_tool``）。
+    ``user_id`` 为调用人，用于资产清单组织范围过滤；为空时清单为空并返回原因。
+    ``type_code`` 为历史参数，当前检索覆盖全部资产类型，传值不生效。
     """
-    # type_codes 参数已废弃：search_assets 始终检索全部资产类型 + 资产发现，
-    # 不再按智能体勾选的资产类型过滤（工具注册与否见 tool_engine._register_asset_tools）
-    _ = type_codes  # 兼容旧调用方签名
-    tool = _build_asset_tool()
+    tool = _build_asset_tool(user_id=user_id)
     if tool is None:
         return {"error": "资产检索工具不可用", "count": 0}
     result = await tool.coroutine(
@@ -371,12 +393,8 @@ async def execute_search_assets(
     return result if isinstance(result, dict) else {"count": len(result or []), "assets": result or []}
 
 
-def _build_asset_tool(enabled_asset_types: list[str] | None = None):
+def _build_asset_tool(*, user_id: int | None = None):
     """构造资产检索工具（检索全部资产类型 + 资产发现，不按类型勾选过滤）。
-
-    ``enabled_asset_types`` 参数已废弃（保留仅为兼容旧调用方/测试）：
-    工具注册后始终检索**全部**资产清单类型（含未分类记录），
-    同一 IP 在主机/网段/出口/自定义类型等多类下的命中都会返回。
 
     IP 匹配策略（ip 列可能存储单 IP / IP 范围 / CIDR 三种格式）：
     - keyword 为单个 IPv4 时：做 **IP 包含判断**（查询 IP 是否落在存储值的
@@ -420,14 +438,17 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
 
     type_labels = _asset_type_labels()
 
-    def _serialize(r) -> dict:
+    def _serialize(r, org_names: dict[int, str] | None = None) -> dict:
         extra = r.extra_fields if isinstance(r.extra_fields, dict) else {}
         code = r.type_code or "(uncategorized)"
         # 标签用于 IP 资产查询结果展示（Agent 技能要求资产清单结果必须带标签列）
         tags = [t.name for t in (getattr(r, "tags", None) or []) if getattr(t, "name", "")]
+        org_node_id = getattr(r, "org_node_id", None)
         return {
             "id": r.id, "name": r.name, "ip": r.ip, "identifier": r.identifier,
             "department": r.department, "owner": r.owner,
+            "org_node_id": org_node_id,
+            "org_name": (org_names or {}).get(int(org_node_id)) if org_node_id else None,
             "asset_type": r.asset_type, "location": r.location,
             "type_code": code,
             "type_name": type_labels.get(code, code),
@@ -441,7 +462,7 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
             "extra_fields": extra or None,
         }
 
-    def _pack(rows) -> dict:
+    def _pack(rows, org_names: dict[int, str] | None = None) -> dict:
         """按资产类型分组返回，顶层 key 为类型中文名（如 出口地址 / 主机资产）。"""
         # filter_by_types 恒为 None：按当前全部类型模板分组
         bucket_codes = list(type_labels.keys())
@@ -454,7 +475,7 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
             code = r.type_code or "(uncategorized)"
             if code not in grouped:
                 grouped[code] = []
-            grouped[code].append(_serialize(r))
+            grouped[code].append(_serialize(r, org_names))
 
         result: dict = {"count": len(rows)}
         for code in bucket_codes:
@@ -462,34 +483,42 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
             result[label] = grouped.get(code, [])
         return result
 
-    def _similar_assets(db, ti: int, serialize, limit: int = 3) -> list[dict]:
+    def _similar_assets(db, ti: int, serialize, scope, limit: int = 3) -> list[dict]:
         """单 IP 未命中资产时的相似 IP 兜底：返回距离最近的若干资产记录。
 
-        与资产发现查询一样是「尽力而为」的补充信息——索引表未就绪或查询异常时
-        只记日志、返回空列表，不影响资产清单主结果。
+        只返回调用人组织范围内的记录；索引表未就绪或查询异常时只记日志、
+        返回空列表，不影响资产清单主结果。
         """
         import ipaddress
 
+        from app.core.data_scope import scope_filter
         from app.models.asset import Asset
 
         try:
-            nearest = query_nearest_asset_ids_by_ip(db, ti, limit=limit)
+            nearest = query_nearest_asset_ids_by_ip(db, ti, limit=limit * 5)
         except Exception as exc:  # noqa: BLE001
             logger.warning("search_assets 相似 IP 查询失败（忽略）: %s", exc)
             return []
         if not nearest:
             return []
-        rows = db.query(Asset).filter(Asset.id.in_([a for a, _, _ in nearest])).all()
+        rows = (
+            db.query(Asset)
+            .filter(Asset.id.in_([a for a, _, _ in nearest]), scope_filter(Asset.org_node_id, scope))
+            .all()
+        )
         by_id = {r.id: r for r in rows}
+        org_names = org_name_map(db, [r.org_node_id for r in rows])
         out: list[dict] = []
         for aid, closest_ip, dist in nearest:
             r = by_id.get(aid)
             if r is None:
                 continue
-            item = serialize(r)
+            item = serialize(r, org_names)
             item["closest_ip"] = str(ipaddress.IPv4Address(closest_ip))
             item["distance"] = dist
             out.append(item)
+            if len(out) >= limit:
+                break
         return out
 
     def _run_query_sync(keyword: str, department: str, limit: int):
@@ -497,12 +526,22 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
 
         Session 在本函数内创建并关闭，不跨线程传递。
         """
+        from app.core.data_scope import scope_filter
         from app.database import SessionLocal
         from app.models.asset import Asset
         db = SessionLocal()
         try:
             max_limit = min(max(limit, 1), 50)
             ip_hit_cap = 500
+
+            # 调用人范围：无调用人 / 无 asset_list:view / 无节点范围时返回空清单
+            ctx = _asset_scope_context(db, user_id)
+            if ctx["error"]:
+                return {"count": 0, "error": ctx["error"], "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))}
+            scope = ctx["scope"]
+            if scope.is_empty:
+                return {"count": 0, "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))}
+            scope_cond = scope_filter(Asset.org_node_id, scope)
 
             # token 分类：单 IP / CIDR / 文本
             tokens = _split_tokens(keyword)
@@ -522,7 +561,7 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
                         pass
                 text_toks.append(t)
 
-            q = db.query(Asset)
+            q = db.query(Asset).filter(scope_cond)
             if filter_by_types is not None:
                 q = q.filter(Asset.type_code.in_(filter_by_types))
             if department:
@@ -545,10 +584,10 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
                 # 替代旧的全表扫描 + 内存缓存（冷查询 2.2s → 索引查找 ~1ms 级）。
                 # 索引行由 ORM 事件在资产写入时同步，查询结果始终实时。
                 def _load_rows(hit_ids: list[int]) -> list:
-                    """命中资产 id → 资产行（应用 department 过滤，截断至 ip_hit_cap）。"""
+                    """命中资产 id → 资产行（应用组织范围与 department 过滤，截断至 ip_hit_cap）。"""
                     if not hit_ids:
                         return []
-                    q2 = db.query(Asset).filter(Asset.id.in_(hit_ids))
+                    q2 = db.query(Asset).filter(Asset.id.in_(hit_ids), scope_cond)
                     if department:
                         q2 = q2.filter(Asset.department == department)
                     return q2.order_by(Asset.id.desc()).all()
@@ -562,7 +601,9 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
                     per_token.append((str(ip), rows))
                     # 单 IP 未命中资产：返回数值最接近的 3 个 IP 地址记录（相似 IP）
                     if not rows and ip.version == 4:
-                        similar_map[str(ip)] = _similar_assets(db, int(ip), _serialize)
+                        similar_map[str(ip)] = _similar_assets(
+                            db, int(ip), _serialize, scope
+                        )
                 for net in net_toks:
                     ns = int(net.network_address)
                     ne = int(net.broadcast_address)
@@ -574,12 +615,75 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
             for t in text_toks:
                 per_token.append((t, _text_query(t)))
 
+            # 返回前兜底校验：清单记录的 org_node_id 必须仍在调用人范围内。
+            # SQL 已按范围过滤，此处做防御性二次校验；发现越界记录时剔除，
+            # 不交给模型，并写审计（调用人、工具名、越界资产/节点 ID）。
+            if not scope.all:
+                allowed = {int(n) for n in scope.node_ids}
+                leaked: list[dict] = []
+
+                def _in_scope_row(row) -> bool:
+                    node_id = getattr(row, "org_node_id", None)
+                    if node_id is not None and int(node_id) not in allowed:
+                        leaked.append({
+                            "asset_id": getattr(row, "id", None),
+                            "org_node_id": int(node_id),
+                        })
+                        return False
+                    return True
+
+                for idx, (tok, rows) in enumerate(per_token):
+                    kept_rows = [r for r in rows if _in_scope_row(r)]
+                    if len(kept_rows) != len(rows):
+                        per_token[idx] = (tok, kept_rows)
+                for tok, items in list(similar_map.items()):
+                    kept_items = []
+                    for item in items:
+                        node_id = item.get("org_node_id")
+                        if node_id is not None and int(node_id) not in allowed:
+                            leaked.append({
+                                "asset_id": item.get("id"),
+                                "org_node_id": int(node_id),
+                                "source": "similar_ips",
+                            })
+                            continue
+                        kept_items.append(item)
+                    if len(kept_items) != len(items):
+                        similar_map[tok] = kept_items
+                if leaked:
+                    from app.core.audit import log_audit
+                    from app.models.user import User
+
+                    user_row = (
+                        db.query(User.username).filter(User.id == int(user_id)).first()
+                        if user_id
+                        else None
+                    )
+                    log_audit(
+                        db,
+                        user_id=int(user_id) if user_id else None,
+                        username=user_row[0] if user_row else None,
+                        action="execute",
+                        resource_type="asset_scope_violation",
+                        detail={
+                            "tool": "search_assets",
+                            "caller_user_id": int(user_id) if user_id else None,
+                            "out_of_scope": leaked,
+                        },
+                        result="failed",
+                    )
+
             if not per_token:
                 # 空 keyword：返回空分组（与原行为一致）
-                return _pack([])
+                result = _pack([])
+                result["scope"] = build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))
+                return result
+            org_names = org_name_map(
+                db, [r.org_node_id for _, rows in per_token for r in rows]
+            )
             if len(per_token) == 1:
                 # 单一查询目标：保持原有按类型分组的返回结构
-                result = _pack(per_token[0][1])
+                result = _pack(per_token[0][1], org_names)
                 tok = per_token[0][0]
                 similar = similar_map.get(tok)
                 if similar:
@@ -587,6 +691,7 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
                     result["matched"] = False
                     result["similar_ips"] = similar
                     result["similar_ips_count"] = len(similar)
+                result["scope"] = build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))
                 return result
 
             # 批量：按查询目标分组返回，方便 LLM 逐 IP 对应命中结果
@@ -594,12 +699,17 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
             total = 0
             queries: list[dict] = []
             for tok, rows in per_token:
-                queries.append({"query": tok, "matched": bool(rows), **_pack(rows)})
+                queries.append({"query": tok, "matched": bool(rows), **_pack(rows, org_names)})
                 for r in rows:
                     if r.id not in seen_ids:
                         seen_ids.add(r.id)
                         total += 1
-            return {"batch": True, "count": total, "queries": queries}
+            return {
+                "batch": True,
+                "count": total,
+                "queries": queries,
+                "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles")),
+            }
         finally:
             db.close()
 
@@ -625,7 +735,7 @@ def _build_asset_tool(enabled_asset_types: list[str] | None = None):
                 from app.agent.discovery_search import execute_search_discovered_assets
 
                 return await execute_search_discovered_assets(
-                    keyword=",".join(disc_tokens), limit=10
+                    keyword=",".join(disc_tokens), limit=10, user_id=user_id
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("search_assets 资产发现查询失败（忽略）: %s", exc)
