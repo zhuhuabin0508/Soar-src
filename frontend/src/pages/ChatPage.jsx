@@ -1198,7 +1198,7 @@ export default function ChatPage() {
   // ----- 高危工具审批：确认/拒绝 → 调审批接口 → 重新发送让智能体继续 -----
   const handleApprove = useCallback(async (approval) => {
     try {
-      await apiRequest(`/ban-workflow/approvals/${approval.ticket_id}/approve`, {
+      await apiRequest(`/tools/approvals/${approval.ticket_id}/approve`, {
         method: 'POST',
         body: JSON.stringify({ comment: '已在对话中确认执行' }),
       })
@@ -1211,7 +1211,7 @@ export default function ChatPage() {
 
   const handleReject = useCallback(async (approval) => {
     try {
-      await apiRequest(`/ban-workflow/approvals/${approval.ticket_id}/reject`, {
+      await apiRequest(`/tools/approvals/${approval.ticket_id}/reject`, {
         method: 'POST',
         body: JSON.stringify({ reason: '用户在对话中拒绝' }),
       })

@@ -7,6 +7,7 @@
 """
 import asyncio
 import logging
+import time
 from collections import deque
 from datetime import datetime
 from app.core.timezone import beijing_now, beijing_now_iso
@@ -152,6 +153,39 @@ def execute_workflow(
     except Exception as exc:  # noqa: BLE001
         logger.warning("加载环境变量失败（忽略继续）: %s", exc)
 
+    # P0-1 修复：执行租约——审批通过后原任务（brpop 被信号唤醒）与重投任务并存，
+    # 用 Redis SETNX 保证同一 execution 只有一份在执行（防重复封禁/重复副作用）。
+    # 租约在正常结束/超时/异常时释放（_release_lease），Redis 异常时放行不阻断。
+    # 紧急停止：新流程不触发（总闸开启时拒绝执行）
+    if execution_id is not None:
+        from app.core.kill_switch import is_kill_switch_on
+
+        if is_kill_switch_on():
+            logger.warning(
+                "紧急停止已开启，拒绝执行新工作流: execution_id=%s", execution_id
+            )
+            _finalize_execution(
+                execution_id,
+                status="failed",
+                result={"error": "emergency_stop", "reason": "紧急停止开关已开启"},
+            )
+            return {"status": "failed", "reason": "emergency_stop"}
+
+    _lease_key = f"workflow:exec:{execution_id}" if execution_id is not None else None
+    if _lease_key is not None:
+        _lease_redis = get_redis()
+        if _lease_redis is not None:
+            try:
+                _got_lease = _lease_redis.set(_lease_key, "1", nx=True, ex=600)
+            except Exception:  # noqa: BLE001
+                _got_lease = True  # Redis 异常放行，不阻断主流程
+            if not _got_lease:
+                logger.warning(
+                    "执行租约被占用，跳过重复执行: execution_id=%s", execution_id
+                )
+                return {"status": "skipped", "reason": "execution_lease_busy"}
+
+    resume_mode: bool = False
     db = SessionLocal()
     execution: Optional[Execution] = None
     if execution_id is not None:
@@ -159,6 +193,20 @@ def execute_workflow(
             db.query(Execution).filter(Execution.id == execution_id).first()
         )
         if execution is not None:
+            # P5-修复：审批后恢复——status 为 waiting_for_approval 且 result 含完整
+            # context 时，从断点恢复（不重放已执行节点，避免副作用重复）。
+            if (
+                execution.status == "waiting_for_approval"
+                and (execution.result or {}).get("context")
+            ):
+                resume_context = execution.result["context"]
+                context = dict(resume_context)
+                context["execution_id"] = execution_id
+                context["workflow_id"] = workflow_id
+                resume_mode = True
+                logger.info(
+                    "审批后恢复执行，从断点继续: execution_id=%s, resume=True", execution_id
+                )
             execution.status = "running"
             db.commit()
             logger.info("Execution 状态更新为 running: id=%s", execution_id)
@@ -170,6 +218,20 @@ def execute_workflow(
 
     try:
         while queue:
+            # 紧急停止：在途流程尽快停止（每轮检查，开关一开即停）
+            from app.core.kill_switch import is_kill_switch_on
+
+            if is_kill_switch_on():
+                logger.warning(
+                    "紧急停止已开启，终止在途工作流: execution_id=%s", execution_id
+                )
+                _persist_logs(execution_id, logs)
+                _finalize_execution(
+                    execution_id,
+                    status="failed",
+                    result={"error": "emergency_stop", "reason": "紧急停止开关已开启"},
+                )
+                return {"status": "failed", "reason": "emergency_stop"}
             node_id = queue.popleft()
             if node_id in visited:
                 continue
@@ -185,6 +247,29 @@ def execute_workflow(
             # 执行前解析节点 data 中的 ${var} 变量引用（深拷贝后替换，不污染原图）
             node_data = resolve_variables(node_data, context)
             node_label: Optional[str] = node_data.get("label") or node.get("label")
+
+            # P5-修复：恢复模式跳过已执行节点（context 中已有输出）或审批节点
+            # （human_review，审批已通过，不重复执行避免重复建工单）。
+            if resume_mode and (node_id in context or node_type == "human_review"):
+                if node_type == "human_review":
+                    logger.info(
+                        "恢复模式，审批节点已通过，跳过: id=%s, type=%s",
+                        node_id,
+                        node_type,
+                    )
+                    context["human_review_decision"] = "approve"
+                else:
+                    logger.info(
+                        "恢复模式，跳过已执行节点: id=%s, type=%s", node_id, node_type
+                    )
+                decision_value = None
+                if node_type == "condition_branch":
+                    decision_value = context.get("decision")
+                next_ids = find_next_nodes(edges, node_id, decision_value)
+                for _nid in next_ids:
+                    if _nid not in visited:
+                        queue.append(_nid)
+                continue
 
             logger.info(
                 "执行节点: id=%s, type=%s, label=%s", node_id, node_type, node_label
@@ -279,47 +364,74 @@ def execute_workflow(
             )
             if need_approval and not approval_handled:
                 approval_handled = True
-                logger.info(
-                    "进入人工审批阻塞: execution_id=%s, node=%s, type=%s",
-                    execution_id,
-                    node_id,
-                    node_type,
-                )
-                log(node_id, "info", "进入人工审批阻塞，等待审批信号")
-                # 节点级元数据（标题/说明）一并写入工单，便于工作台展示
-                node_meta = {
-                    "title": node_data.get("title") or node_data.get("label") or "",
-                    "description": node_data.get("description") or "",
-                    "instructions": node_data.get("instructions") or "",
-                }
-                signal = _wait_for_approval(
-                    execution_id, context, db, execution, node_meta
-                )
-                if signal == "reject":
+                if resume_mode:
+                    # 恢复模式：审批已通过，跳过审批节点（不重复执行 human_review，
+                    # 避免重复创建审批工单 / 副作用重放）。
                     logger.info(
-                        "审批被拒绝（忽略），工作流结束: execution_id=%s", execution_id
+                        "恢复模式，审批节点已通过，跳过: id=%s, type=%s",
+                        node_id,
+                        node_type,
                     )
-                    log(node_id, "info", "工作人员选择忽略，工作流结束")
-                    _persist_logs(execution_id, logs)
-                    _finalize_execution(
+                    log(node_id, "info", "审批已通过，跳过审批节点")
+                    context["human_review_decision"] = "approve"
+                else:
+                    logger.info(
+                        "进入人工审批阻塞: execution_id=%s, node=%s, type=%s",
                         execution_id,
-                        status="success",
-                        result={
+                        node_id,
+                        node_type,
+                    )
+                    log(node_id, "info", "进入人工审批阻塞，等待审批信号")
+                    # 节点级元数据（标题/说明）一并写入工单，便于工作台展示
+                    node_meta = {
+                        "title": node_data.get("title") or node_data.get("label") or "",
+                        "description": node_data.get("description") or "",
+                        "instructions": node_data.get("instructions") or "",
+                    }
+                    signal = _wait_for_approval(
+                        execution_id, context, db, execution, node_meta, node_id=node_id,
+                        graph_config=graph_config,
+                    )
+                    if signal == "reject":
+                        logger.info(
+                            "审批被拒绝（忽略），工作流结束: execution_id=%s", execution_id
+                        )
+                        log(node_id, "info", "工作人员选择忽略，工作流结束")
+                        _persist_logs(execution_id, logs)
+                        _finalize_execution(
+                            execution_id,
+                            status="success",
+                            result={
+                                "context": _safe_context(context),
+                                "outcome": "rejected",
+                                "review_node_id": node_id,
+                            },
+                        )
+                        return {
+                            "status": "success",
                             "context": _safe_context(context),
                             "outcome": "rejected",
-                            "review_node_id": node_id,
-                        },
+                        }
+                    if signal == "timeout":
+                        # 审批超时：任务结束释放 worker 槽位，execution 保持
+                        # waiting_for_approval，由审批人 approve/reject 时重新拉起。
+                        logger.info(
+                            "审批等待超时，任务结束释放 worker（exec 保持 waiting_for_approval）: id=%s",
+                            execution_id,
+                        )
+                        log(node_id, "info", "审批等待超时，任务结束释放 worker，等待审批人后续处理")
+                        _persist_logs(execution_id, logs)
+                        _release_lease(execution_id)  # P0-1：释放租约，让重投任务能抢到
+                        return {
+                            "status": "success",
+                            "context": _safe_context(context),
+                            "outcome": "waiting",
+                        }
+                    logger.info(
+                        "审批通过（同意封禁），继续执行: execution_id=%s", execution_id
                     )
-                    return {
-                        "status": "success",
-                        "context": _safe_context(context),
-                        "outcome": "rejected",
-                    }
-                logger.info(
-                    "审批通过（同意封禁），继续执行: execution_id=%s", execution_id
-                )
-                log(node_id, "info", "工作人员同意封禁，继续执行下游")
-                context["human_review_decision"] = "approve"
+                    log(node_id, "info", "工作人员同意封禁，继续执行下游")
+                    context["human_review_decision"] = "approve"
 
             # 入队下游节点
             for nid in next_ids:
@@ -455,6 +567,15 @@ def _execute_node(
         return {"status": "ended", "end_type": node_data.get("end_type", "success")}
 
     if node_type == "human_review":
+        # P1-9 补充：每个审批节点开始执行前清掉上一审批的防重锁
+        # （多审批节点流程：第一个审批通过后 approval:done 锁还在，第二个审批节点会被拦死）
+        try:
+            _hr_redis = get_redis()
+            if _hr_redis is not None:
+                _hr_redis.delete(f"approval:done:{execution_id}")
+                _hr_redis.delete(f"approval:done:{str(execution_id)}")
+        except Exception:  # noqa: BLE001
+            pass
         from app.core.node_executors import execute_human_review_node
 
         async def _run_human_review():
@@ -516,6 +637,8 @@ def _wait_for_approval(
     db,
     execution: Optional[Execution],
     node_meta: Optional[dict] = None,
+    node_id: Optional[str] = None,
+    graph_config: Optional[dict] = None,
 ) -> str:
     """阻塞等待人工审批信号。
 
@@ -534,7 +657,7 @@ def _wait_for_approval(
     Returns:
         审批信号字符串（"approve" 或 "reject"）。
     """
-    redis_client = get_redis()
+    redis_client = _get_redis_long_poll()  # 长连接：brpop 等审批
     node_meta = node_meta or {}
 
     if execution is not None:
@@ -548,6 +671,10 @@ def _wait_for_approval(
             "agent_decision": context.get("agent_decision", {}),
             # 节点级元数据
             "review_meta": node_meta,
+            # 触发审批的节点 id（恢复执行时定位断点）
+            "review_node_id": node_id,
+            # ⑤：执行时的图快照，审批恢复时按快照跑，避免等待期间流程被改后跑错版本
+            "graph_config": graph_config,
         }
         db.commit()
         logger.info(
@@ -555,18 +682,39 @@ def _wait_for_approval(
         )
 
     if execution_id is not None:
-        redis_client.lpush("approval_queue", execution_id)
+        _requeue_approval(execution_id)  # 去重入队（P5-修复）
         logger.info("已推入审批队列: approval_queue <- %s", execution_id)
 
     logger.info("开始阻塞等待审批信号: approval:%s", execution_id)
-    result = redis_client.brpop(f"approval:{execution_id}", timeout=0)
-    signal: str = result[1] if result else "reject"
+    # P1-5: brpop 不永久阻塞（timeout=0 → 300s 一轮）；Redis 故障/超时都置回
+    # pending 并重投，避免 task retries=0 时工单永久卡死在 waiting_for_approval。
+    signal = None
+    while signal is None:
+        try:
+            # P1-7 修复：brpop 260s < 任务 soft_time_limit 300s，让超时先走正常
+            # 分支（返回 None），不依赖 Celery 软超时异常兜底。
+            result = redis_client.brpop(f"approval:{execution_id}", timeout=260)
+        except Exception as exc:  # noqa: BLE001
+            # P5-修复：Redis 不可用不再原地无限重等（会占着 worker 槽位），
+            # 置回队列后本任务结束释放 worker，由审批人 approve/reject 时重新拉起。
+            logger.error("等待审批信号失败（Redis 不可用），置回队列并结束任务: %s", exc)
+            _requeue_approval(execution_id)
+            return "timeout"
+        if result is None:
+            # 300 秒无审批信号：任务结束释放 worker 槽位，execution 保持
+            # waiting_for_approval，由审批人 approve/reject 时重新拉起执行。
+            logger.warning("审批等待超时（300s），任务结束释放 worker: execution_id=%s", execution_id)
+            _requeue_approval(execution_id)
+            return "timeout"
+        signal = result[1]
     logger.info(
         "收到审批信号: execution_id=%s, signal=%s", execution_id, signal
     )
 
-    # 恢复执行状态
-    if execution is not None:
+    # 恢复执行状态（仅审批通过时；reject 时 status 已是 success 终态，不回 running）
+    if signal == "reject":
+        logger.info("审批被拒绝，保持终态: execution_id=%s", execution_id)
+    elif execution is not None:
         execution.status = "running"
         db.commit()
         logger.info(
@@ -574,6 +722,62 @@ def _wait_for_approval(
         )
 
     return signal
+
+
+def _get_redis_long_poll():
+    """审批阻塞专用 Redis 连接：brpop 需要远大于共享单例 socket_timeout=3 的读超时，
+    否则 brpop 会在 3 秒后抛超时（等不到审批），所以用独立连接池（socket_timeout=300）。
+    连接由连接池复用，Celery worker 为长驻进程，无需显式 close。
+    """
+    from redis import Redis
+    from app.config import settings
+
+    return Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_timeout=300,
+        socket_connect_timeout=1,
+    )
+
+
+def _release_lease(execution_id: Optional[int]) -> None:
+    """释放执行租约（正常结束/超时/异常时调用），让后续重投任务能抢到。
+
+    审批通过后原任务与重投任务并存，租约保证同一 execution 只有一份执行；
+    任务结束必须释放，否则重投任务会因租约被占而永远跳过。
+    """
+    if execution_id is None:
+        return
+    try:
+        redis_client = get_redis()
+        if redis_client is not None:
+            redis_client.delete(f"workflow:exec:{execution_id}")
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("释放执行租约失败: %s", exc)
+
+
+def _requeue_approval(execution_id: Optional[int]) -> None:
+    """把审批执行重新放回审批队列（Redis 故障/超时后置回 pending）。
+
+    Redis 不可用时 lpush 可能同样失败，这里单独捕获，避免二次异常
+    把整个 worker 任务打崩。Redis 恢复后由审批信号（approval:{id}）直接唤醒。
+    """
+    if execution_id is None:
+        return
+    try:
+        redis_client = get_redis()
+        # P5-修复：去重——用 seen 集合标记已入队，避免 300s 超时反复入队堆积
+        if not redis_client.sismember("approval_queue:seen", execution_id):
+            redis_client.lpush("approval_queue", execution_id)
+            # ⑨：队列只写不读（真正消费走 approval:{id}），限长+过期防无限增长
+            redis_client.ltrim("approval_queue", 0, 199)
+            redis_client.expire("approval_queue", 86400)
+            redis_client.sadd("approval_queue:seen", execution_id)
+            redis_client.expire("approval_queue:seen", 86400)
+        else:
+            logger.info("审批队列已存在，跳过重复入队: execution_id=%s", execution_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("重新入队审批失败（Redis 仍不可用）: %s", exc)
 
 
 def _finalize_execution(
@@ -598,10 +802,32 @@ def _finalize_execution(
                 "Finalize 时未找到 Execution: id=%s", execution_id
             )
             return
+        # P1-5 修复：保留审批人字段（approve/reject 写入的 handled_by/handled_at），
+        # 不整体覆盖，保证审批可追溯不断链。
+        old_result = execution.result or {}
+        if isinstance(old_result, dict):
+            merged = dict(result)
+            for _k in ("handled_by", "handled_at", "handled_by_id", "outcome"):
+                if _k in old_result and _k not in merged:
+                    merged[_k] = old_result[_k]
+            result = merged
         execution.status = status
         execution.result = result
         execution.finished_at = beijing_now()
         db.commit()
+        # P1-6 修复：审批完成后从 seen 集合移除，避免同一 execution 后续
+        # 审批节点（多个 human_review）无法再次入队。
+        try:
+            redis_client = get_redis()
+            if redis_client is not None:
+                redis_client.srem("approval_queue:seen", execution_id)
+                redis_client.srem("approval_queue:seen", str(execution_id))
+                # P1-9：审批锁解锁——流程结束清理 approval:done（int 与 str 都删）
+                redis_client.delete(f"approval:done:{execution_id}")
+                redis_client.delete(f"approval:done:{str(execution_id)}")
+        except Exception:  # noqa: BLE001
+            pass
+        _release_lease(execution_id)  # P0-1：任务结束释放租约
         logger.info(
             "Execution 已终结: id=%s, status=%s, finished_at=%s",
             execution_id,

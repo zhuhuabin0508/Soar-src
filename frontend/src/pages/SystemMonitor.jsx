@@ -803,6 +803,39 @@ function ServiceLogsTab() {
 // ============ 主组件 ============
 function SystemMonitor() {
   const [activeTab, setActiveTab] = useState('overview')
+  const [ks, setKs] = useState(null)
+  const [ksLoading, setKsLoading] = useState(true)
+  const [ksOpen, setKsOpen] = useState(false)
+  const [ksReason, setKsReason] = useState('')
+  const [ksSaving, setKsSaving] = useState(false)
+
+  const loadKs = useCallback(async () => {
+    try {
+      const data = await systemMonitorApi.getKillSwitch()
+      setKs(data)
+    } catch (e) {
+      // 无权限或失败不阻塞整个页面
+    } finally {
+      setKsLoading(false)
+    }
+  }, [])
+
+  useEffect(() => { loadKs(); const t = setInterval(loadKs, 30000); return () => clearInterval(t) }, [loadKs])
+
+  const toggleKs = async () => {
+    setKsSaving(true)
+    try {
+      await systemMonitorApi.setKillSwitch(!ks?.enabled, ksReason)
+      toast.success(ks?.enabled ? '已解除紧急停止' : '已开启紧急停止')
+      setKsOpen(false)
+      setKsReason('')
+      loadKs()
+    } catch (e) {
+      toast.error(e?.message || '操作失败')
+    } finally {
+      setKsSaving(false)
+    }
+  }
 
   const tabs = [
     { key: 'overview', label: '监控概览' },
@@ -818,6 +851,31 @@ function SystemMonitor() {
         <div className="flex items-center gap-4">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">系统监控</h1>
         </div>
+        <div className="flex items-center gap-3">
+          {ksLoading ? (
+            <span className="text-xs text-muted-foreground">加载中...</span>
+          ) : (
+            <div className="flex items-center gap-2">
+              {ks?.degraded ? (
+                <span className="flex items-center gap-1 rounded-md border border-amber-500/40 bg-amber-500/10 px-2.5 py-1 text-xs text-amber-500">
+                  <AlertTriangle className="h-3.5 w-3.5" /> 紧急停止状态未知
+                </span>
+              ) : ks?.enabled ? (
+                <span className="flex items-center gap-1 rounded-md border border-destructive/40 bg-destructive/10 px-2.5 py-1 text-xs text-destructive">
+                  <ShieldAlert className="h-3.5 w-3.5" /> 紧急停止已开启
+                  {ks?.operator && <span className="text-muted-foreground">· {ks.operator} {fmtTime(ks.operated_at)}</span>}
+                </span>
+              ) : (
+                <span className="flex items-center gap-1 rounded-md border border-border bg-muted px-2.5 py-1 text-xs text-muted-foreground">
+                  <ShieldAlert className="h-3.5 w-3.5" /> 紧急停止已关闭
+                </span>
+              )}
+              <button type="button" onClick={() => setKsOpen(true)} className={`btn-sm ${ks?.enabled ? 'btn-secondary' : 'btn-danger'}`}>
+                {ks?.enabled ? '解除紧急停止' : '开启紧急停止'}
+              </button>
+            </div>
+          )}
+        </div>
       </header>
 
       <div className="border-b border-border bg-card px-6 py-3">
@@ -831,6 +889,37 @@ function SystemMonitor() {
         {activeTab === 'logs' && <ServiceLogsTab />}
         {activeTab === 'audit' && <AuditLogsPanel />}
       </div>
+
+      {ksOpen && (
+        <div className="fixed inset-0 z-50 flex items-center justify-center bg-black/50 p-4" onClick={() => setKsOpen(false)}>
+          <div className="w-full max-w-sm rounded-lg border border-border bg-card p-4 shadow-xl" onClick={(e) => e.stopPropagation()}>
+            <div className="mb-3 flex items-center justify-between">
+              <h3 className={`text-sm font-semibold ${ks?.enabled ? 'text-foreground' : 'text-destructive'}`}>
+                {ks?.enabled ? '解除紧急停止' : '开启紧急停止'}
+              </h3>
+              <button onClick={() => setKsOpen(false)} className="text-muted-foreground hover:text-foreground"><X className="h-4 w-4" /></button>
+            </div>
+            <p className="mb-3 text-xs text-muted-foreground">
+              {ks?.enabled
+                ? '解除后，工作流与智能体工具将恢复执行。'
+                : '开启后，所有新工作流与智能体工具将立即停止执行，在途流程将在下一节点停止。'}
+            </p>
+            <label className="mb-1 block text-xs text-muted-foreground">操作原因（选填）</label>
+            <input
+              value={ksReason}
+              onChange={(e) => setKsReason(e.target.value)}
+              placeholder={ks?.enabled ? '如：应急处置完成，恢复' : '如：疑似攻击，紧急停止'}
+              className="mb-3 w-full rounded-md border border-border bg-background px-3 py-2 text-sm"
+            />
+            <div className="flex justify-end gap-2">
+              <button onClick={() => setKsOpen(false)} className="btn-secondary btn-sm">取消</button>
+              <button onClick={toggleKs} disabled={ksSaving} className={`btn-sm ${ks?.enabled ? 'btn-primary' : 'btn-danger'}`}>
+                {ksSaving ? '处理中...' : (ks?.enabled ? '确认解除' : '确认开启')}
+              </button>
+            </div>
+          </div>
+        </div>
+      )}
     </div>
   )
 }

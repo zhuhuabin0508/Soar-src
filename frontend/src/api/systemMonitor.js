@@ -41,6 +41,11 @@ export const systemMonitorApi = {
   // 获取指定服务容器的最近日志
   getServiceLogs: (containerName, tail = 200) =>
     request(`/system-monitor/services/${encodeURIComponent(containerName)}/logs?tail=${tail}`),
+  // 紧急停止开关状态（开/关 + 操作人/时间/原因；degraded=true 表示 Redis 不可用）
+  getKillSwitch: () => request('/system-monitor/kill-switch'),
+  // 设置紧急停止开关（仅管理员；enabled 开通/关闭，reason 原因）
+  setKillSwitch: (enabled, reason) =>
+    request('/system-monitor/kill-switch', { method: 'POST', body: { enabled, reason: reason || '' } }),
 }
 
 export default systemMonitorApi

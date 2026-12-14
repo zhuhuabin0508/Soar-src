@@ -102,7 +102,7 @@ def approval_stats(
     )
     rejected = (
         db.query(func.count(Execution.id))
-        .filter(Execution.status.in_(["success", "failed"]))
+        .filter(Execution.status.in_(["success", "failed", "rejected"]))
         .filter(Execution.result["outcome"].astext == "rejected")
         .scalar()
         or 0
@@ -114,7 +114,7 @@ def approval_stats(
                 func.extract("epoch", Execution.finished_at - Execution.created_at)
             )
         )
-        .filter(Execution.status.in_(["success", "failed"]))
+        .filter(Execution.status.in_(["success", "failed", "rejected"]))
         .filter(Execution.finished_at.isnot(None))
         .scalar()
     )
@@ -249,6 +249,17 @@ def approve_execution(
             detail=f"Execution status is {execution.status}, not waiting_for_approval",
         )
 
+    # P0-2 修复：审批锁防双击/并发审批——同一 execution 只允许一次审批生效，
+    # 抢到锁的才往下写信号/投递任务，避免重复投递导致双执行。
+    _redis_lock = get_redis()
+    _lock_key = f"approval:done:{execution_id}"
+    try:
+        _locked = _redis_lock.set(_lock_key, "1", nx=True, ex=3600)
+    except Exception:  # noqa: BLE001
+        _locked = True  # Redis 异常放行，不阻断审批
+    if not _locked:
+        raise HTTPException(status_code=400, detail="该审批已被处理，请勿重复操作")
+
     # 先写 outcome 到 result，供 stats 即时统计；记录审批人确保可追责
     result = dict(execution.result or {})
     result["outcome"] = "approved"
@@ -272,6 +283,33 @@ def approve_execution(
     redis_client = get_redis()
     redis_client.lpush(f"approval:{execution_id}", "approve")
     logger.info("approve 信号已写入: approval:%s", execution_id)
+
+    # P5-修复：worker 侧不再无限阻塞等待（brpop 超时即释放槽位），
+    # 审批通过后必须重新拉起执行任务，run_workflow 会检测
+    # waiting_for_approval + result.context 从断点恢复（不重放已执行节点）。
+    try:
+        from app.tasks.workflow_tasks import execute_workflow
+
+        wf = execution.workflow
+        saved = execution.result or {}
+        payload = (saved.get("context") or {}).get("payload", {})
+        # ⑤：优先用执行时保存的图快照，避免等待审批期间流程被改后跑错版本
+        graph = saved.get("graph_config") or (wf.graph_config if wf is not None else None)
+        if graph is not None and execution.workflow_id is not None:
+            execute_workflow.delay(
+                execution.workflow_id, payload, graph, execution.id
+            )
+            logger.info(
+                "审批通过，已重新拉起工作流: execution_id=%s, workflow_id=%s",
+                execution_id,
+                execution.workflow_id,
+            )
+        else:
+            logger.warning(
+                "审批通过但无法重新拉起（workflow 缺失）: execution_id=%s", execution_id
+            )
+    except Exception as exc:  # noqa: BLE001
+        logger.exception("审批通过后重新拉起工作流失败: %s", exc)
 
     return ApprovalActionResponse(
         execution_id=execution_id,
@@ -321,6 +359,16 @@ def reject_execution(
             detail=f"Execution status is {execution.status}, not waiting_for_approval",
         )
 
+    # P0-2 修复：审批锁防双击/并发审批（与 approve 同一把锁，互斥）
+    _redis_lock = get_redis()
+    _lock_key = f"approval:done:{execution_id}"
+    try:
+        _locked = _redis_lock.set(_lock_key, "1", nx=True, ex=3600)
+    except Exception:  # noqa: BLE001
+        _locked = True  # Redis 异常放行，不阻断审批
+    if not _locked:
+        raise HTTPException(status_code=400, detail="该审批已被处理，请勿重复操作")
+
     # 写 outcome 与结束时间，供 stats 即时统计；记录审批人确保可追责
     result = dict(execution.result or {})
     result["outcome"] = "rejected"
@@ -328,7 +376,7 @@ def reject_execution(
     result["handled_by"] = current_user.username
     result["handled_by_id"] = current_user.id
     execution.result = result
-    execution.status = "success"
+    execution.status = "rejected"
     execution.finished_at = beijing_now()
     db.commit()
 

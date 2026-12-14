@@ -139,6 +139,18 @@ async def run_workflow(
         traces 元素含 node_id/node_type/status/input/output/started_at/finished_at；
         logs 元素含 node_id/level/message/timestamp。
     """
+    from app.core.kill_switch import is_kill_switch_on
+
+    if is_kill_switch_on():
+        return {
+            "status": "failed",
+            "error": "emergency_stop",
+            "message": "紧急停止开关已开启",
+            "traces": [],
+            "logs": [],
+            "ctx": {},
+        }
+
     nodes: list[dict] = graph_config.get("nodes", []) or []
     edges: list[dict] = graph_config.get("edges", []) or []
     node_map: dict[str, dict] = {n["id"]: n for n in nodes}

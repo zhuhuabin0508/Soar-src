@@ -341,10 +341,15 @@ class HermesToolEngine:
         """
         from app.agent.hermes.tool_search import assemble_tool_defs
 
-        # 1. 完整 tool_defs（registry + 额外工具）
+        # 1. 完整 tool_defs（registry + 额外工具，按名称去重：
+        #    framework 工具已注册进 registry（清单完整），extra 里的重复定义不再追加）
         full_defs = self.get_openai_tools()
         if extra_tool_defs:
-            full_defs.extend(extra_tool_defs)
+            existing = {t["function"]["name"] for t in full_defs}
+            for _t in extra_tool_defs:
+                _name = _t.get("function", {}).get("name")
+                if _name not in existing:
+                    full_defs.append(_t)
 
         # 2. source_map（registry + 额外）
         source_map = self._build_source_map()
@@ -414,6 +419,20 @@ class HermesToolEngine:
         if not tool_calls:
             return []
 
+        # 紧急停止：总闸开启时所有工具执行拒绝（覆盖智能体/MCP/工具接口三个调用方）
+        from app.core.kill_switch import is_kill_switch_on
+
+        if is_kill_switch_on():
+            return [
+                ToolResult(
+                    tool_call_id=tc.id,
+                    name=tc.name,
+                    content={"error": "emergency_stop", "reason": "紧急停止开关已开启"},
+                    is_error=True,
+                )
+                for tc in tool_calls
+            ]
+
         # 中断检查
         if interrupt_event is not None and interrupt_event.is_set():
             return [
@@ -448,8 +467,16 @@ class HermesToolEngine:
 
             if kind == "parallel":
                 logger.info("并行执行 %d 个工具: %s", len(calls), [tc.name for tc in calls])
+                # 并发上限：单批并行工具数不超过 10，避免模型一次输出几十个调用时
+                # 打爆后端/外部服务（报告：并行段无信号量控制）
+                sem = asyncio.Semaphore(10)
+
+                async def _limited(tc):
+                    async with sem:
+                        return await self._execute_one(tc)
+
                 gathered = await asyncio.gather(
-                    *(self._execute_one(tc) for tc in calls),
+                    *(_limited(tc) for tc in calls),
                     return_exceptions=True,
                 )
                 for tc, res in zip(calls, gathered):
@@ -807,8 +834,6 @@ class HermesToolEngine:
                 tool_call_id=tc.id, name=tc.name, content={"error": _cb_reason},
                 is_error=True, duration_ms=duration_ms,
             )
-        record_circuit_success(effective_name)
-
         _authz_s, _authz_owned = self._acquire_exec_session()
         _decision = authorize_tool_call(
             _authz_s,

@@ -21,8 +21,9 @@ from sqlalchemy import text
 from sqlalchemy.orm import Session
 
 from app.database import get_db
-from app.dependencies import get_current_user, require_permission
+from app.dependencies import get_current_user, is_admin, require_permission
 from app.models.audit_log import AuditLog
+from pydantic import BaseModel
 from app.models.user import User
 
 logger = logging.getLogger(__name__)
@@ -606,3 +607,47 @@ def get_service_logs(
     except Exception as exc:  # noqa: BLE001
         logger.exception("获取容器日志失败: %s", exc)
         raise HTTPException(status_code=500, detail=f"获取日志失败（{type(exc).__name__}），详情见服务日志")
+
+
+class KillSwitchBody(BaseModel):
+    """紧急停止开关请求体。"""
+    enabled: bool
+    reason: str = ""
+
+
+@router.get("/kill-switch", dependencies=[Depends(require_permission("system_monitor", "view"))])
+def get_kill_switch():
+    """查询紧急停止开关状态（开启/关闭 + 操作人/时间/原因）。"""
+    from app.core.kill_switch import get_kill_switch_state
+
+    return get_kill_switch_state()
+
+
+@router.post("/kill-switch", dependencies=[Depends(require_permission("system_monitor", "view"))])
+def set_kill_switch(
+    body: KillSwitchBody,
+    user: User = Depends(get_current_user),
+    db: Session = Depends(get_db),
+    request: Request = None,
+):
+    """开启/关闭紧急停止（仅管理员）。开启后新流程不触发、在途流程尽快停止。"""
+    if not is_admin(user, db):
+        raise HTTPException(status_code=403, detail="仅管理员可操作紧急停止开关")
+    from app.core.kill_switch import set_kill_switch as _set_switch
+    from app.core.audit import get_client_ip, log_audit
+
+    result = _set_switch(body.enabled, user.username, body.reason)
+    if not result.get("ok"):
+        raise HTTPException(status_code=502, detail=result.get("error", "操作失败"))
+    ip = get_client_ip(request) if request else "unknown"
+    log_audit(
+        db,
+        user_id=user.id,
+        username=user.username,
+        action="kill_switch_on" if body.enabled else "kill_switch_off",
+        resource_type="system",
+        resource_id="kill_switch",
+        detail=f"紧急停止{'开启' if body.enabled else '关闭'}：{body.reason or '无原因'}",
+        ip_address=ip,
+    )
+    return result
