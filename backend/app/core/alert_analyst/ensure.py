@@ -153,8 +153,10 @@ def _sync_managed_params(db: Session, agent) -> bool:
         agent.system_prompt = build_system_prompt()
         agent.variables = {**agent.variables, _PROMPT_VARIABLES_KEY: current}
         changed = True
-    # 工具名迁移：历史失效名 get_threat_互联网 → 真实 HTTP 情报工具
-    tools = [name for name in (agent.enabled_tools or []) if name != "get_threat_互联网"]
+    # 工具名迁移：历史失效名 get_threat_互联网 → 真实 HTTP 情报工具；
+    # get_threat_内网 对应的情报接口已不可用，一并移除
+    retired = ("get_threat_互联网", "get_threat_内网")
+    tools = [name for name in (agent.enabled_tools or []) if name not in retired]
     for name in DEFAULT_TOOLS:
         if name not in tools:
             tools.append(name)
