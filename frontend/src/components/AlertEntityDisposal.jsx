@@ -637,11 +637,13 @@ export default function AlertEntityDisposal({ detail, gptAnalysis, onOpenGpt, on
 
       <div className="flex flex-wrap items-center justify-between gap-2 text-xs text-muted-foreground">
         <span>共 {filtered.length} 项{selected.size > 0 ? `，已选 ${selected.size} 项` : ''}{banLoading ? '，正在查询封禁状态…' : ''}</span>
+        {totalPages > 1 && (
         <div className="flex items-center gap-2">
           <Button size="sm" variant="secondary" disabled={page <= 1} onClick={() => setPage((p) => Math.max(1, p - 1))}>上一页</Button>
           <span>{page} / {totalPages}</span>
           <Button size="sm" variant="secondary" disabled={page >= totalPages} onClick={() => setPage((p) => Math.min(totalPages, p + 1))}>下一页</Button>
         </div>
+        )}
       </div>
 
       {/* 封禁抽屉 */}

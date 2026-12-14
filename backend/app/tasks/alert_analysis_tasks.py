@@ -24,7 +24,6 @@ import time
 from datetime import datetime, timedelta
 from typing import Any
 
-import ipaddress
 import random
 import uuid
 
@@ -113,10 +112,9 @@ PREFETCH_RESULT_MAX_CHARS = 6000
 PREFETCH_BAN_TOOL = "query_banned_ip"
 PREFETCH_WHITELIST_TOOL = "check_whitelist"
 PREFETCH_THREAT_WEB_TOOL = "get_threat_互联网_知道创宇ip_analysis"
-PREFETCH_THREAT_INNER_TOOL = "get_threat_内网"
+# 内外网 IP 统一使用知道创宇 IP 情报（内网威胁情报接口已不可用，对任何 IP 均返回 404）
 _PREFETCH_DB_TOOLS = (
-    PREFETCH_BAN_TOOL, PREFETCH_WHITELIST_TOOL,
-    PREFETCH_THREAT_WEB_TOOL, PREFETCH_THREAT_INNER_TOOL,
+    PREFETCH_BAN_TOOL, PREFETCH_WHITELIST_TOOL, PREFETCH_THREAT_WEB_TOOL,
 )
 
 _ALERT_FIELDS = (
@@ -223,13 +221,6 @@ def _first_ip(raw: Any) -> str:
     return str(raw or "").strip()
 
 
-def _is_private_ip(ip: str) -> bool:
-    try:
-        return ipaddress.ip_address(ip).is_private
-    except ValueError:
-        return False
-
-
 def _prefetch_text(value: Any) -> str | None:
     """工具返回值 → 送入模型的 JSON 文本；失败或空值返回 None（表示该项未取到）。"""
     if value is None or (isinstance(value, dict) and value.get("error")):
@@ -276,9 +267,7 @@ async def _prefetch_evidence(ips: dict[str, str]) -> dict:
                 jobs[f"ban.{side}"] = run_tool(tools[PREFETCH_BAN_TOOL], {"ip": ip})
             if PREFETCH_WHITELIST_TOOL in tools:
                 jobs[f"whitelist.{side}"] = run_tool(tools[PREFETCH_WHITELIST_TOOL], {"ip": ip})
-            threat_tool = tools.get(
-                PREFETCH_THREAT_INNER_TOOL if _is_private_ip(ip) else PREFETCH_THREAT_WEB_TOOL
-            )
+            threat_tool = tools.get(PREFETCH_THREAT_WEB_TOOL)
             if threat_tool is not None:
                 jobs[f"threat_intel.{side}"] = run_tool(threat_tool, {"ip": ip})
         asset_tool = _build_asset_tool()

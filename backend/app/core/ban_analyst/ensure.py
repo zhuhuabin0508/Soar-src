@@ -27,10 +27,10 @@ _PROMPT_VARIABLES_KEY = "_prompt_version"
 _CREATE_LOCK = threading.Lock()
 
 # 只读工具：封禁状态、威胁情报、白名单、封禁时长；search_assets 由资产类型自动注册
+# 威胁情报内外网 IP 统一用知道创宇（内网威胁情报接口已不可用，返回 404）
 DEFAULT_TOOLS = [
     "query_banned_ip",
     "get_threat_互联网_知道创宇ip_analysis",
-    "get_threat_内网",
     "check_whitelist",
     "calculate_ban_duration",
 ]
@@ -150,8 +150,10 @@ def _sync_managed_params(db: Session, agent) -> bool:
         agent.system_prompt = build_system_prompt()
         agent.variables = {**agent.variables, _PROMPT_VARIABLES_KEY: current}
         changed = True
-    # 历史数据里存在失效工具名 get_threat_互联网，统一迁移到真实 HTTP 情报工具
-    tools = [name for name in (agent.enabled_tools or []) if name != "get_threat_互联网"]
+    # 历史数据里存在失效工具名 get_threat_互联网，统一迁移到真实 HTTP 情报工具；
+    # get_threat_内网 对应的情报接口已不可用，一并移除
+    retired = ("get_threat_互联网", "get_threat_内网")
+    tools = [name for name in (agent.enabled_tools or []) if name not in retired]
     for name in DEFAULT_TOOLS:
         if name not in tools:
             tools.append(name)

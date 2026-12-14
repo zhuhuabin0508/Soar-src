@@ -21,13 +21,17 @@ export const alertApi = {
   // 详情：JSON 字段已反序列化（extensions/raw_data/attck_technique 等为对象）
   detail: (id) => request(`/alerts/${id}`),
 
+  // 关联日志分页（含完整报文，详情抽屉按页签懒加载）
+  relatedLogs: (id, page = 1, pageSize = 20) =>
+    request(`/alerts/${id}/related-logs${_qs({ page, page_size: pageSize })}`),
+
   // 顶部统计卡片
   stats: () => request('/alerts/stats'),
 
   // 列头统计：按当前筛选统计某字段取值分布（filters 同 list，另含 field_filters）
   fieldStats: (field, filters = {}) => request(`/alerts/field-stats${_qs({ field, ...filters })}`),
 
-  // CSV 导出（按当前筛选，POST body；返回 Blob）
+  // CSV 导出（按当前筛选，POST body）；返回 { blob, count, total, truncated }
   async export(filters = {}) {
     const token = localStorage.getItem('soar_token')
     const res = await fetch('/api/v1/alerts/export', {
@@ -47,7 +51,13 @@ export const alertApi = {
       } catch { /* ignore */ }
       throw new Error(msg)
     }
-    return res.blob()
+    const header = (name) => res.headers.get(name)
+    return {
+      blob: await res.blob(),
+      count: Number(header('X-Export-Count')) || 0,
+      total: Number(header('X-Export-Total')) || 0,
+      truncated: header('X-Export-Truncated') === '1',
+    }
   },
 
   // 单条告警处置：变更状态 + 指派 + 备注

@@ -27,10 +27,10 @@ _PROMPT_VARIABLES_KEY = "_prompt_version"
 _CREATE_LOCK = threading.Lock()
 
 # 只读工具：封禁状态、威胁情报、白名单、资产、封禁时长；禁止任何写操作工具
+# 威胁情报内外网 IP 统一用知道创宇（内网威胁情报接口已不可用，返回 404）
 DEFAULT_TOOLS = [
     "query_banned_ip",
     "get_threat_互联网_知道创宇ip_analysis",
-    "get_threat_内网",
     "check_whitelist",
     "calculate_ban_duration",
     "search_assets",

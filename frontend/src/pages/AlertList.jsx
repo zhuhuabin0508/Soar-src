@@ -27,7 +27,7 @@ const TRANSITIONS = {
   30: [30, 70, 0], 40: [40, 70, 0], 50: [50, 70, 0], 60: [60, 70, 0], 80: [80, 70, 0],
 }
 const DEAL_STATUS_OPTIONS = [
-  { v: 0, label: '未处置' }, { v: 10, label: '生成事件' }, { v: 20, label: '已关闭' },
+  { v: 0, label: '未处置' }, { v: 10, label: '生成事件' }, { v: 20, label: '已完成' },
   { v: 30, label: '已加白' }, { v: 40, label: '已驳回' }, { v: 50, label: '已忽略' },
   { v: 60, label: '已遏制' }, { v: 70, label: '处置中' }, { v: 80, label: '误报' },
 ]
@@ -778,6 +778,18 @@ export default function AlertList() {
     sort: 'occur_timestamp', order: 'desc',
   })
   const [quickRange, setQuickRange] = useState('24h')
+  // 关键词输入 350ms 防抖后再请求，避免每输入一个字符发一次请求
+  const [keywordInput, setKeywordInput] = useState('')
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      if (keywordInput !== filters.keyword) setF({ keyword: keywordInput })
+    }, 350)
+    return () => clearTimeout(timer)
+  }, [keywordInput])  // eslint-disable-line react-hooks/exhaustive-deps
+  // 应用筛选方案 / 重置 / URL 预置改变关键词时，同步输入框
+  useEffect(() => {
+    setKeywordInput((v) => (v === filters.keyword ? v : filters.keyword))
+  }, [filters.keyword])
   // 支持 URL 参数预置过滤（监控页策略统计跳转：device_type / parse_status；
   // 告警规则统计卡下钻：start_time / end_time）
   const [searchParams] = useSearchParams()
@@ -911,15 +923,25 @@ export default function AlertList() {
     if (st) setF({ start_time: iso(st), end_time: '' })
   }
 
+  const loadSeqRef = useRef(0)
   const load = useCallback(() => {
+    // 请求序号：筛选快速变化时丢弃过期响应，避免旧结果覆盖新结果
+    const seq = ++loadSeqRef.current
     setLoading(true)
     alertApi.list(page, pageSize, {
       ...filters,
       field_filters: Object.keys(fieldFilters).length ? JSON.stringify(fieldFilters) : '',
     })
-      .then((res) => setList({ total: res.total || 0, items: res.items || [] }))
-      .catch((e) => toast.error(e.message || '告警加载失败'))
-      .finally(() => setLoading(false))
+      .then((res) => {
+        if (seq !== loadSeqRef.current) return
+        const total = res.total || 0
+        // 当前页超出范围（如处置后总数减少）时回到最后一页重新加载
+        const maxPage = Math.max(1, Math.ceil(total / pageSize))
+        if (page > maxPage) { setPage(maxPage); return }
+        setList({ total, items: res.items || [] })
+      })
+      .catch((e) => { if (seq === loadSeqRef.current) toast.error(e.message || '告警加载失败') })
+      .finally(() => { if (seq === loadSeqRef.current) setLoading(false) })
   }, [page, pageSize, filters, fieldFilters])
 
   const loadStats = useCallback(() => {
@@ -959,14 +981,19 @@ export default function AlertList() {
       ...filters,
       field_filters: Object.keys(fieldFilters).length ? JSON.stringify(fieldFilters) : '',
     })
-      .then((blob) => {
+      .then(({ blob, count, total, truncated }) => {
         const url = URL.createObjectURL(blob)
         const a = document.createElement('a')
         a.href = url
         a.download = `安全告警分析_${new Date().toISOString().slice(0, 10).replace(/-/g, '')}_${Date.now().toString().slice(-6)}.csv`
         a.click()
         URL.revokeObjectURL(url)
-        toast.success(`已导出 ${list.total} 条告警记录`)
+        // 单次最多导出 10000 条；超出时明确提示，不再按列表总数提示
+        if (truncated) {
+          toast.warning(`当前筛选共 ${fmtNum(total)} 条，已导出前 ${fmtNum(count)} 条；如需全部导出请缩小时间范围`)
+        } else {
+          toast.success(`已导出 ${fmtNum(count || list.total)} 条告警记录`)
+        }
       })
       .catch((e) => toast.error(e.message || '导出失败'))
       .finally(() => setExporting(false))
@@ -1208,7 +1235,7 @@ export default function AlertList() {
           )}
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <button type="button" onClick={load} className="btn-secondary btn-sm" title="刷新安全告警分析">
+          <button type="button" onClick={() => { load(); loadStats() }} className="btn-secondary btn-sm" title="刷新安全告警分析">
             <RefreshCw className={`mr-1 h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> 刷新
           </button>
           {canExport && (
@@ -1298,10 +1325,10 @@ export default function AlertList() {
           <SearchInput
             className="min-w-[180px] flex-1"
             placeholder="搜索：源IP / 目的IP / 告警名称"
-            value={filters.keyword}
-            onChange={(v) => setF({ keyword: v })}
-            onClear={() => setF({ keyword: '' })}
-            onKeyDown={(e) => { if (e.key === 'Enter') load() }}
+            value={keywordInput}
+            onChange={setKeywordInput}
+            onClear={() => setKeywordInput('')}
+            onKeyDown={(e) => { if (e.key === 'Enter' && keywordInput !== filters.keyword) setF({ keyword: keywordInput }) }}
           />
 
           {/* 高级筛选展开/收起（有激活条件时显示计数徽标） */}
@@ -1622,7 +1649,7 @@ export default function AlertList() {
         open={drawerId != null}
         alertId={drawerId}
         onClose={() => setDrawerId(null)}
-        onHandled={load}
+        onHandled={() => { load(); loadStats() }}
       />
 
       {/* 保存筛选方案弹窗 */}

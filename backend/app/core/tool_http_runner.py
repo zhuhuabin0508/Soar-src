@@ -396,11 +396,13 @@ async def run_http_tool(
                 _log("warning", f"HTTP 工具请求返回 5xx，准备重试: {resp.status_code}")
             except Exception as exc:  # noqa: BLE001
                 last_exc = exc
-                _log("warning", f"HTTP 工具请求异常(第 {attempt + 1} 次): {exc}")
+                _log("warning", f"HTTP 工具请求异常(第 {attempt + 1} 次): [{type(exc).__name__}] {exc}")
 
     if last_response is None:
-        _log("error", f"HTTP 请求失败: {last_exc}")
-        return {"error": f"HTTP 请求失败: {last_exc}"}
+        # 部分网络异常的 str 为空（如 TLS 握手阶段连接被对端关闭），补充异常类型便于定位
+        reason = f"{type(last_exc).__name__}: {last_exc}" if not str(last_exc) else str(last_exc)
+        _log("error", f"HTTP 请求失败: {reason}")
+        return {"error": f"HTTP 请求失败: {reason}"}
 
     resp = last_response
     # 6. 解析响应

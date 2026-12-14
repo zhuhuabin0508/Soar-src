@@ -74,7 +74,8 @@ threat_intel（威胁情报，src/dst）；某项为 null 表示该项查询失�
 
 # 只读约束
 - 只允许调用只读工具：query_banned_ip、check_whitelist、search_assets、\
-get_threat_互联网_知道创宇ip_analysis、get_threat_内网、calculate_ban_duration。
+get_threat_互联网_知道创宇ip_analysis、calculate_ban_duration。\
+威胁情报对内网 IP 和外网 IP 都使用 get_threat_互联网_知道创宇ip_analysis，内网 IP 查不到情报时视为非恶意。
 - 禁止调用任何封禁、解除封禁、设备动作、写库类工具；不得声称已经执行封禁或处置。
 - recommendation 只能写「建议」，必须注明需人工确认后执行。
 

@@ -12,7 +12,7 @@ import { X, Copy, Download, Info, ArrowRight, Server, Braces, FileCode, ShieldCh
 import { toast } from '../store/toastStore'
 import { alertApi, alertCorrectionApi } from '../api/alert'
 import { inputBaseCls } from '../components/property/FormControls'
-import {CompactSelect, AutoGrowTextarea, Badge, Button, PillTabs } from '../components/ui'
+import {CompactSelect, AutoGrowTextarea, Badge, Button, Pagination, PillTabs } from '../components/ui'
 import { hasPermission, guardNavPermission } from '../utils/permissions'
 import usersApi from '../api/users'
 import useLockBackgroundScroll from '../hooks/useLockBackgroundScroll'
@@ -52,7 +52,7 @@ const TRANSITIONS = {
   30: [30, 70, 0], 40: [40, 70, 0], 50: [50, 70, 0], 60: [60, 70, 0], 80: [80, 70, 0],
 }
 const DEAL_STATUS_OPTS = [
-  { v: 0, label: '未处置' }, { v: 10, label: '生成事件' }, { v: 20, label: '已关闭' },
+  { v: 0, label: '未处置' }, { v: 10, label: '生成事件' }, { v: 20, label: '已完成' },
   { v: 30, label: '已加白' }, { v: 40, label: '已驳回' }, { v: 50, label: '已忽略' },
   { v: 60, label: '已遏制' }, { v: 70, label: '处置中' }, { v: 80, label: '误报' },
 ]
@@ -630,6 +630,10 @@ function RelatedLogDetailDialog({ log, alert, onClose }) {
 
 // 手动触发分析后的宽限期（ms）：期间接口返回的「未分析 / 已结束」视为上一次的旧结论，不覆盖等待态
 const GPT_TRIGGER_GRACE_MS = 5000
+// 分析中每 5 秒轮询一次，最长自动刷新 30 分钟（约 360 次），之后提示手动刷新
+const GPT_POLL_MAX = 360
+const LOGS_PAGE_SIZE = 20
+const PARSE_STATUS_LABELS = { success: '成功', partial: '部分解析', fail: '失败' }
 
 const GPT_STATUS_META = {
   pending: { label: '排队中', variant: 'warning' },
@@ -994,7 +998,7 @@ function GptCorrectionSection({ corrections = [], canCorrect, onCorrect }) {
   )
 }
 
-function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, onTrigger, corrections, canCorrect, onCorrect }) {
+function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, onTrigger, corrections, canCorrect, onCorrect, logs = [], pollExhausted = false }) {
   const status = analysis?.status || 'none'
   const result = analysis?.result || {}
   const appliedRules = Array.isArray(result.experience_rules) ? result.experience_rules : []
@@ -1002,8 +1006,10 @@ function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, on
   const statusMeta = GPT_STATUS_META[status] || GPT_STATUS_META.none
   const riskLevel = result.risk_level || ''
   const riskTone = AGENT_VERDICT_TONE[AGENT_RISK_VARIANT[riskLevel] || 'neutral'] || AGENT_VERDICT_TONE.neutral
-  const relatedLogs = (Array.isArray(detail?.related_logs) ? detail.related_logs : [])
-    .filter((log) => log.log_type !== 'xdr_alert_detail_missing')
+  const relatedLogs = logs.filter((log) => log.log_type !== 'xdr_alert_detail_missing')
+  const pollHint = pollExhausted
+    ? '已暂停自动刷新，请点击「刷新状态」查看最新结果'
+    : '页面会自动刷新'
   const thinking = analysis?.thinking || result.thinking || ''
   const seconds = analysis?.duration_ms ? Math.max(1, Math.round(analysis.duration_ms / 1000)) : null
 
@@ -1033,7 +1039,7 @@ function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, on
         <RefreshCw className="mx-auto h-8 w-8 animate-spin text-primary" />
         <div className="mt-3 text-sm font-medium text-foreground">智能体准备中</div>
         <div className="mt-1 text-xs text-muted-foreground">
-          正在准备告警关联日志，日志就绪或等待超时后将自动开始综合分析，页面会自动刷新
+          正在准备告警关联日志，日志就绪或等待超时后将自动开始综合分析，{pollHint}
         </div>
         <Button className="mt-3" size="sm" variant="secondary" onClick={onRefresh}>
           <RefreshCw className="h-3.5 w-3.5" /> 刷新状态
@@ -1048,7 +1054,7 @@ function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, on
         <RefreshCw className="mx-auto h-8 w-8 animate-spin text-primary" />
         <div className="mt-3 text-sm font-medium text-foreground">智能体正在综合分析</div>
         <div className="mt-1 text-xs text-muted-foreground">
-          正在核对资产、威胁情报、封禁状态与关联日志，通常需要数十秒，页面会自动刷新
+          正在核对资产、威胁情报、封禁状态与关联日志，通常需要数十秒，{pollHint}
         </div>
         <Button className="mt-3" size="sm" variant="secondary" onClick={onRefresh}>
           <RefreshCw className="h-3.5 w-3.5" /> 刷新状态
@@ -1314,35 +1320,70 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
   const gptTriggerAtRef = useRef(0)
   const gptRefetchTimerRef = useRef(null)
 
+  // 自动刷新达到次数上限后停止轮询，页面上提示手动刷新
+  const [gptPollExhausted, setGptPollExhausted] = useState(false)
+  // 关联日志按页懒加载（详情接口不再携带报文，体积大）
+  const [relatedLogItems, setRelatedLogItems] = useState([])
+  const [relatedLogTotal, setRelatedLogTotal] = useState(0)
+  const [logsPage, setLogsPage] = useState(1)
+  const [logsLoading, setLogsLoading] = useState(false)
+  // 「工单发起」页签首次打开后保持挂载，切换页签再回来不丢已填写的表单
+  const [ticketVisited, setTicketVisited] = useState(false)
+  // 当前打开的告警 ID；切换告警后，之前发出的请求响应一律丢弃
+  const currentIdRef = useRef(null)
+  const isStale = (id) => currentIdRef.current !== id
+
   useEffect(() => {
+    currentIdRef.current = open && alertId ? alertId : null
     if (!open || !alertId) return
+    const id = alertId
     setLoading(true)
     setDetail(null)
     setTab('gpt')
     setGptAnalysis(null)
     setTicketHint(null)
+    setTicketVisited(false)
+    setRelatedLogItems([])
+    setRelatedLogTotal(0)
+    setLogsPage(1)
     gptTriggerAtRef.current = 0
     clearTimeout(gptRefetchTimerRef.current)
-    alertApi.detail(alertId)
-      .then(setDetail)
-      .catch((e) => toast.error(e.message || '详情加载失败'))
-      .finally(() => setLoading(false))
+    alertApi.detail(id)
+      .then((data) => { if (!isStale(id)) setDetail(data) })
+      .catch((e) => { if (!isStale(id)) toast.error(e.message || '详情加载失败') })
+      .finally(() => { if (!isStale(id)) setLoading(false) })
+    // 处置时间线只需查看权限：只读用户同样展示处置记录；指派下拉才需要处置权限
+    refreshHandleLogs()
     if (canHandle) {
-      alertApi.handleLogs(alertId).then(setHandleLogs).catch(() => {})
-      usersApi.list().then((items) => setUsers((items || []).filter((u) => u.is_active !== false))).catch(() => {})
+      usersApi.list().then((items) => {
+        if (!isStale(id)) setUsers((items || []).filter((u) => u.is_active !== false))
+      }).catch(() => {})
     }
   }, [open, alertId])
 
+  const refreshDetail = () => {
+    const id = alertId
+    if (!id) return
+    alertApi.detail(id).then((data) => { if (!isStale(id)) setDetail(data) }).catch(() => {})
+  }
+  const refreshHandleLogs = () => {
+    const id = alertId
+    if (!id) return
+    alertApi.handleLogs(id).then((logs) => { if (!isStale(id)) setHandleLogs(logs) }).catch(() => {})
+  }
+
   // 当切换到处置 Tab 时刷新日志
   useEffect(() => {
-    if (tab === 'handle' && alertId && canHandle) {
-      alertApi.handleLogs(alertId).then(setHandleLogs).catch(() => {})
-    }
+    if (tab === 'handle' && alertId) refreshHandleLogs()
   }, [tab, alertId])
 
-  const loadCorrections = () => alertCorrectionApi.list(alertId)
-    .then((res) => setCorrections(res.items || []))
-    .catch(() => {})
+  const loadCorrections = () => {
+    const id = alertId
+    if (!id) return
+    alertCorrectionApi.list(id)
+      .then((res) => { if (!isStale(id)) setCorrections(res.items || []) })
+      .catch(() => {})
+  }
 
   useEffect(() => {
     setCorrections([])
@@ -1352,8 +1393,9 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
   // 有后台处理中的纠正轮次时轮询，完成后在「人工纠正」区域展示澄清状态或生成的规则
   useEffect(() => {
     if (!open || !corrections.some((item) => item.status === 'processing')) return undefined
-    const timer = setInterval(() => alertCorrectionApi.list(alertId)
-      .then((res) => setCorrections(res.items || []))
+    const id = alertId
+    const timer = setInterval(() => alertCorrectionApi.list(id)
+      .then((res) => { if (!isStale(id)) setCorrections(res.items || []) })
       .catch(() => {}), 5000)
     return () => clearInterval(timer)
   }, [open, alertId, corrections.some((item) => item.status === 'processing')])
@@ -1370,32 +1412,55 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
 
   const loadGptAnalysis = () => {
     if (!alertId) return Promise.resolve(false)
+    const id = alertId
     const requestedTriggerAt = gptTriggerAtRef.current
     setGptLoading(true)
-    return alertApi.agentAnalysis(alertId)
-      .then((res) => applyGptAnalysis(res, requestedTriggerAt))
-      .catch((e) => { toast.error(e.message || '安全GPT分析加载失败'); return false })
-      .finally(() => setGptLoading(false))
+    return alertApi.agentAnalysis(id)
+      .then((res) => (isStale(id) ? false : applyGptAnalysis(res, requestedTriggerAt)))
+      .catch((e) => { if (!isStale(id)) toast.error(e.message || '安全GPT分析加载失败'); return false })
+      .finally(() => { if (!isStale(id)) setGptLoading(false) })
   }
 
   useEffect(() => {
     if (tab === 'gpt' && alertId) loadGptAnalysis()
+    if (tab === 'ticket') setTicketVisited(true)
   }, [tab, alertId])
+
+  // 关联日志：「关联日志」页签按页加载；「安全GPT分析」页签的举证取首页日志（首条带报文的日志）
+  const loadRelatedLogs = (page) => {
+    const id = alertId
+    if (!id) return
+    setLogsLoading(true)
+    alertApi.relatedLogs(id, page, LOGS_PAGE_SIZE)
+      .then((res) => {
+        if (isStale(id)) return
+        setRelatedLogItems(res.items || [])
+        setRelatedLogTotal(res.total || 0)
+        setLogsPage(page)
+      })
+      .catch((e) => { if (!isStale(id)) toast.error(e.message || '关联日志加载失败') })
+      .finally(() => { if (!isStale(id)) setLogsLoading(false) })
+  }
+  useEffect(() => { if (tab === 'logs') loadRelatedLogs(logsPage) }, [tab, logsPage])  // eslint-disable-line react-hooks/exhaustive-deps
+  useEffect(() => { if (tab === 'gpt') loadRelatedLogs(1) }, [tab])  // eslint-disable-line react-hooks/exhaustive-deps
 
   useEffect(() => {
     if (tab !== 'gpt' || !alertId) return undefined
     const status = gptAnalysis?.status
     if (status !== 'pending' && status !== 'running') return undefined
+    const id = alertId
+    setGptPollExhausted(false)
     let count = 0
     const timer = setInterval(() => {
       count += 1
-      if (count > 60) {
+      if (count > GPT_POLL_MAX) {
         clearInterval(timer)
+        setGptPollExhausted(true)
         return
       }
       const requestedTriggerAt = gptTriggerAtRef.current
-      alertApi.agentAnalysis(alertId)
-        .then((res) => applyGptAnalysis(res, requestedTriggerAt))
+      alertApi.agentAnalysis(id)
+        .then((res) => { if (!isStale(id)) applyGptAnalysis(res, requestedTriggerAt) })
         .catch(() => {})
     }, 5000)
     return () => clearInterval(timer)
@@ -1432,7 +1497,8 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
   }
 
   // 根据当前状态计算可选目标状态
-  const currentStatus = detail?.deal_status ?? 0
+  // -1 / null 为新入库的未处置状态，与 0 使用同一组流转规则
+  const currentStatus = detail?.deal_status == null || detail.deal_status === -1 ? 0 : detail.deal_status
   const allowedTargets = TRANSITIONS[currentStatus] || []
 
   const openLogDetail = (log) => setActiveLog(log)
@@ -1453,8 +1519,8 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
       toast.success('处置操作成功')
       setHandleForm({ to_status: 70, assignee_id: '', comment: '' })
       // 刷新详情+日志
-      alertApi.detail(alertId).then(setDetail).catch(() => {})
-      alertApi.handleLogs(alertId).then(setHandleLogs).catch(() => {})
+      refreshDetail()
+      refreshHandleLogs()
       onHandled?.()
     }).catch((e) => toast.error(e.message || '处置失败'))
     .finally(() => setSubmitting(false))
@@ -1490,8 +1556,7 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
   const isContainer = detail?.relate_asset_type === 1
   const rawJson = detail?.raw_data ? JSON.stringify(detail.raw_data, null, 2) : ''
   // XDR 关联日志：入库后由周期任务主动从 XDR OpenAPI 拉取（过滤“接口未返回”占位记录）
-  const relatedLogs = (Array.isArray(detail?.related_logs) ? detail.related_logs : [])
-    .filter((log) => log.log_type !== 'xdr_alert_detail_missing')
+  const relatedLogs = relatedLogItems.filter((log) => log.log_type !== 'xdr_alert_detail_missing')
   // XDR 按告警返回一份聚合详情（logIds 为该告警命中的多条原始日志），此处统计日志 ID 总数
   const relatedLogIdCount = relatedLogs.reduce((sum, log) => sum + logIdList(log).length, 0)
   const extJson = detail?.extensions ? JSON.stringify(detail.extensions, null, 2) : ''
@@ -1590,7 +1655,7 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
                         <FieldRow label="告警等级" value={detail.risk_level_name || '未知'} />
                         <FieldRow label="严重度" value={detail.severity >= 0 ? `${detail.severity} / 100` : '--'} mono />
                         <FieldRow label="置信度" value={detail.confidence >= 0 ? `${detail.confidence}%` : '--'} mono />
-                        <FieldRow label="解析状态" value={detail.parse_status} />
+                        <FieldRow label="解析状态" value={PARSE_STATUS_LABELS[detail.parse_status] || detail.parse_status} />
                         <FieldRow label="事件版本" value={`v${detail.event_version || 1}`} mono />
                         <FieldRow label="事件模型" value={detail.event_schema_version || '1.0'} mono />
                         <FieldRow label="设备类型">
@@ -1874,6 +1939,8 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
                   onTrigger={triggerGptAnalysis}
                   corrections={corrections}
                   canCorrect={canHandle}
+                  logs={relatedLogs}
+                  pollExhausted={gptPollExhausted}
                   onCorrect={() => setCorrectionOpen(true)}
                 />
               )}
@@ -1891,23 +1958,26 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
                 />
               )}
 
-              {tab === 'ticket' && canStartTicket && (
-                <AlertTicketLaunch
-                  detail={detail}
-                  hint={ticketHint}
-                  onCreated={() => {
-                    alertApi.detail(alertId).then(setDetail).catch(() => {})
-                    if (canHandle) alertApi.handleLogs(alertId).then(setHandleLogs).catch(() => {})
-                    onHandled?.()
-                  }}
-                />
+              {/* 工单表单：首次打开后保持挂载（隐藏而非卸载），切换页签再回来不丢内容 */}
+              {(tab === 'ticket' || ticketVisited) && canStartTicket && (
+                <div hidden={tab !== 'ticket'}>
+                  <AlertTicketLaunch
+                    detail={detail}
+                    hint={ticketHint}
+                    onCreated={() => {
+                      refreshDetail()
+                      if (canHandle) refreshHandleLogs()
+                      onHandled?.()
+                    }}
+                  />
+                </div>
               )}
 
               {tab === 'logs' && (
                 <div className="space-y-3">
                   {relatedLogs.length === 0 ? (
                     <div className="rounded-xl border border-dashed border-border bg-card px-4 py-10 text-center text-xs text-muted-foreground">
-                      暂无关联日志。XDR 新告警入库后 1-2 分钟内会自动拉取日志与报文证据，稍后刷新查看。
+                      {logsLoading ? '关联日志加载中…' : '暂无关联日志。XDR 新告警入库后 1-2 分钟内会自动拉取日志与报文证据，稍后刷新查看。'}
                     </div>
                   ) : (
                     <>
@@ -1915,7 +1985,9 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
                         <div className="flex items-center gap-2 text-sm font-medium text-foreground">
                           <ScrollText className="h-4 w-4 text-primary" />
                           关联日志
-                          <span className="text-xs font-normal text-muted-foreground">共 {relatedLogs.length} 条</span>
+                          <span className="text-xs font-normal text-muted-foreground">
+                            共 {relatedLogTotal.toLocaleString('zh-CN')} 条{logsLoading ? ' · 加载中…' : ''}
+                          </span>
                           {relatedLogIdCount > relatedLogs.length && (
                             <span className="text-xs font-normal text-muted-foreground">含 {relatedLogIdCount} 个日志 ID，XDR 按告警聚合返回详情</span>
                           )}
@@ -1941,7 +2013,7 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
                                     onClick={() => setActiveLog(log)}
                                     className="cursor-pointer border-t border-border transition-colors hover:bg-muted/40"
                                   >
-                                    <td className="px-3 py-2 text-muted-foreground">{index + 1}</td>
+                                    <td className="px-3 py-2 text-muted-foreground">{(logsPage - 1) * LOGS_PAGE_SIZE + index + 1}</td>
                                     <td className="whitespace-nowrap px-3 py-2">
                                       {p.lastTime ? fmtEpoch(p.lastTime) : fmtTime(detail.occur_timestamp)}
                                     </td>
@@ -1968,6 +2040,17 @@ export default function AlertDetailDrawer({ open, alertId, onClose, onHandled })
                           </table>
                         </div>
                       </div>
+                      {relatedLogTotal > LOGS_PAGE_SIZE && (
+                        <Pagination
+                          page={logsPage}
+                          pageSize={LOGS_PAGE_SIZE}
+                          total={relatedLogTotal}
+                          onPageChange={loadRelatedLogs}
+                          showPageSize={false}
+                          showJumper={false}
+                          showDensity={false}
+                        />
+                      )}
                     </>
                   )}
                   {activeLog && (

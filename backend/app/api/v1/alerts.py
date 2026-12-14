@@ -9,13 +9,14 @@ import csv
 import io
 import json
 import logging
+import re
 from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, func, or_
+from sqlalchemy import and_, case, func, or_
 from sqlalchemy.orm import Session
 
 from app.core.audit import get_client_ip, log_audit
@@ -125,6 +126,17 @@ def _parse_int_list(raw: str) -> list[int]:
     return out
 
 
+def _body_int_list(body: dict, key: str) -> list[int]:
+    """导出请求体里的多选筛选：兼容数组与逗号分隔字符串两种写法。"""
+    value = body.get(key)
+    if isinstance(value, (list, tuple, set)):
+        value = ",".join(str(v) for v in value)
+    return _parse_int_list(str(value or ""))
+
+
+_EXPORT_MAX_ROWS = 10000
+
+
 def _parse_dt(raw: str) -> Optional[datetime]:
     """ISO 字符串 → 北京时间 naive datetime（与库内存储一致）。"""
     if not raw:
@@ -136,6 +148,12 @@ def _parse_dt(raw: str) -> Optional[datetime]:
         return dt
     except ValueError:
         return None
+
+
+# IP 类关键词（IPv4 / IPv6 / 带端口）：按完整地址匹配
+_IP_KEYWORD_RE = re.compile(
+    r"^(?:\d{1,3}\.){3}\d{1,3}(?::\d{1,5})?$|^[0-9A-Fa-f]{0,4}(?::[0-9A-Fa-f]{0,4}){2,}$"
+)
 
 
 def _build_query(
@@ -164,7 +182,11 @@ def _build_query(
     if attack_states:
         query = query.filter(AlertEvent.attack_state.in_(attack_states))
     if deal_statuses:
-        query = query.filter(AlertEvent.deal_status.in_(deal_statuses))
+        # 未处置包含新入库的 -1（列默认值）与 0 两种取值
+        codes = set(deal_statuses)
+        if 0 in codes:
+            codes.add(-1)
+        query = query.filter(AlertEvent.deal_status.in_(codes))
     if stages:
         query = query.filter(AlertEvent.stage.in_(stages))
     if directions:
@@ -176,14 +198,22 @@ def _build_query(
     if device_type:
         query = query.filter(AlertEvent.device_type == device_type)
     if keyword:
-        like = f"%{keyword}%"
-        query = query.filter(
-            or_(
-                AlertEvent.alert_name.ilike(like),
-                AlertEvent.src_ip.ilike(like),
-                AlertEvent.dst_ip.ilike(like),
-            )
-        )
+        # 关键词中的 LIKE 通配符按字面匹配；IP 类关键词按完整地址匹配，避免 1.2.3.4 命中 11.2.3.4
+        escaped = keyword.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+        like = f"%{escaped}%"
+        if _IP_KEYWORD_RE.fullmatch(keyword):
+            exact = or_(AlertEvent.src_ip == keyword, AlertEvent.src_ip.ilike(f'%"{keyword}"%'))
+            query = query.filter(or_(
+                AlertEvent.alert_name.ilike(like, escape="\\"),
+                exact,
+                or_(AlertEvent.dst_ip == keyword, AlertEvent.dst_ip.ilike(f'%"{keyword}"%')),
+            ))
+        else:
+            query = query.filter(or_(
+                AlertEvent.alert_name.ilike(like, escape="\\"),
+                AlertEvent.src_ip.ilike(like, escape="\\"),
+                AlertEvent.dst_ip.ilike(like, escape="\\"),
+            ))
     if field_filters:
         query = _apply_field_filters(db, query, field_filters)
     return query
@@ -223,7 +253,9 @@ def _serialize(row: AlertEvent, *, full: bool = False, list_mode: bool = False) 
         "stage": row.stage,
         "stage_name": row.stage_name,
         "deal_status": row.deal_status,
-        "deal_status_name": row.deal_status_name,
+        # 名称列为空时按状态码补齐；-1（新入库默认值）即未处置
+        "deal_status_name": row.deal_status_name
+        or _DEAL_STATUS_NAMES.get(0 if row.deal_status in (None, -1) else row.deal_status, ""),
         "assignee_id": row.assignee_id,
         "assignee_name": row.assignee_name,
         "handled_at": row.handled_at,
@@ -441,12 +473,48 @@ def _gpt_verdict_categories(db: Session, query) -> dict[int, str]:
     return out
 
 
+def _deal_status_filter(query, include: list, exclude: list):
+    """处置状态筛选按状态码匹配（统计卡片里的「未处置」= 0，同时包含新入库的 -1）。"""
+    known = list(_DEAL_STATUS_NAMES) + [-1]
+
+    def codes_of(values: list) -> list:
+        out = []
+        for value in values:
+            try:
+                code = int(value)
+            except (TypeError, ValueError):
+                continue
+            out.extend([-1, 0] if code == 0 else [code])
+        return out
+
+    if include:
+        conds = []
+        if "" in include:
+            conds.append(~AlertEvent.deal_status.in_(known))
+        codes = codes_of(include)
+        if codes:
+            conds.append(AlertEvent.deal_status.in_(codes))
+        query = query.filter(or_(*conds))
+    if exclude:
+        conds = []
+        if "" in exclude:
+            conds.append(AlertEvent.deal_status.in_(known))
+        codes = codes_of(exclude)
+        if codes:
+            conds.append(~AlertEvent.deal_status.in_(codes))
+        query = query.filter(and_(*conds))
+    return query
+
+
 def _apply_field_filters(db: Session, query, field_filters: Optional[dict]):
     """把列头统计卡片里的包含/排除条件应用到查询上。"""
     for field, rule in (field_filters or {}).items():
         include = rule.get("include") or []
         exclude = rule.get("exclude") or []
         if not include and not exclude:
+            continue
+        if field == "deal_status":
+            query = _deal_status_filter(query, include, exclude)
             continue
         _, col = FIELD_STATS_COLUMNS[field]
         if col is not None:
@@ -779,19 +847,33 @@ def alert_stats(db: Session = Depends(get_db)) -> dict:
     delta = today_total - yesterday_total if yesterday_total else (today_total if today_total else 0)
 
     # 近24小时告警趋势（统计卡片 sparkline）：整点小时标签 + 逐小时告警数
-    # Python 端按小时分组（避免 PG to_char 等 DB 专属函数，SQLite 测试环境同样可用）
+    # 一条聚合 SQL 按小时条件求和（不依赖 to_char 等数据库专属函数），避免把逐条时间取回内存
     trend_hours = [(now - timedelta(hours=i)).strftime("%Y-%m-%dT%H") for i in range(24)]
     trend_start = (now - timedelta(hours=23)).replace(minute=0, second=0, microsecond=0)
-    ts_rows = db.query(AlertEvent.occur_timestamp).filter(
-        AlertEvent.occur_timestamp >= trend_start,
-        AlertEvent.occur_timestamp < now,
-    ).all()
-    by_hour: dict[str, int] = {}
-    for (ts,) in ts_rows:
-        if ts is None:
-            continue
-        key = ts.strftime("%Y-%m-%dT%H")
-        by_hour[key] = by_hour.get(key, 0) + 1
+    hour_sums = [
+        func.coalesce(
+            func.sum(
+                case(
+                    (
+                        and_(
+                            AlertEvent.occur_timestamp >= trend_start + timedelta(hours=i),
+                            AlertEvent.occur_timestamp < trend_start + timedelta(hours=i + 1),
+                        ),
+                        1,
+                    ),
+                    else_=0,
+                )
+            ),
+            0,
+        )
+        for i in range(24)
+    ]
+    sums = (
+        db.query(*hour_sums)
+        .filter(AlertEvent.occur_timestamp >= trend_start, AlertEvent.occur_timestamp < now)
+        .first()
+    )
+    by_hour = {hour: int(count or 0) for hour, count in zip(trend_hours, sums or [])}
     trend_24h = [{"hour": h, "total": by_hour.get(h, 0)} for h in reversed(trend_hours)]
 
     return {
@@ -872,6 +954,30 @@ def alert_field_stats(
             "truncated": len(counter) > len(items),
         }
 
+    if field == "deal_status":
+        # 按状态码统计（-1 并入「未处置」），名称由状态码得出，不依赖可能为空的名称列
+        code = case((AlertEvent.deal_status == -1, 0), else_=AlertEvent.deal_status)
+        rows = query.with_entities(code.label("code"), func.count()).group_by("code").all()
+        counter = {
+            str(c): n for c, n in rows if c in _DEAL_STATUS_NAMES
+        }
+        unknown = sum(n for c, n in rows if c not in _DEAL_STATUS_NAMES)
+        if unknown:
+            counter[""] = unknown
+        ordered = sorted(counter.items(), key=lambda kv: (-kv[1], kv[0]))
+        items = [
+            {"value": value, "label": _DEAL_STATUS_NAMES.get(int(value), "未知") if value else "未知", "count": count}
+            for value, count in ordered[:limit]
+        ]
+        return {
+            "field": field,
+            "field_label": field_label,
+            "total": total,
+            "distinct": len(counter),
+            "items": items,
+            "truncated": len(counter) > len(items),
+        }
+
     distinct = query.with_entities(col).distinct().count()
     rows = (
         query.with_entities(col, func.count())
@@ -902,23 +1008,10 @@ def get_alert(alert_id: int, db: Session = Depends(get_db)) -> dict:
         raise HTTPException(status_code=404, detail="告警不存在或已被删除")
     detail = _serialize(row, full=True)
     _attach_ip_context(db, [row], [detail])
-    logs = (
-        db.query(AlertRelatedLog)
-        .filter(AlertRelatedLog.alert_id == alert_id)
-        .order_by(AlertRelatedLog.id.desc())
-        .limit(20)
-        .all()
+    # 关联日志体积大（含完整报文），改为按页签懒加载：/alerts/{id}/related-logs
+    detail["related_log_count"] = (
+        db.query(func.count(AlertRelatedLog.id)).filter(AlertRelatedLog.alert_id == alert_id).scalar() or 0
     )
-    detail["related_logs"] = [
-        {
-            "id": log.id,
-            "log_id": log.log_id,
-            "log_type": log.log_type,
-            "fetched_at": log.fetched_at,
-            "payload": _load_json(log.payload),
-        }
-        for log in logs
-    ]
     analysis = (
         db.query(AlertAgentAnalysis)
         .filter(AlertAgentAnalysis.alert_id == alert_id)
@@ -926,6 +1019,43 @@ def get_alert(alert_id: int, db: Session = Depends(get_db)) -> dict:
     )
     detail["agent_analysis"] = _serialize_agent_analysis(analysis)
     return detail
+
+
+def _serialize_related_log(log: AlertRelatedLog) -> dict:
+    return {
+        "id": log.id,
+        "log_id": log.log_id,
+        "log_type": log.log_type,
+        "fetched_at": log.fetched_at,
+        "payload": _load_json(log.payload),
+    }
+
+
+@router.get(
+    "/{alert_id}/related-logs",
+    dependencies=[Depends(require_permission("alert", "view"))],
+)
+def list_alert_related_logs(
+    alert_id: int,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+) -> dict:
+    """告警关联日志（含完整报文）分页返回，供详情抽屉「关联日志」页签与 GPT 举证按需加载。"""
+    query = db.query(AlertRelatedLog).filter(AlertRelatedLog.alert_id == alert_id)
+    total = query.count()
+    logs = (
+        query.order_by(AlertRelatedLog.id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
+    return {
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "items": [_serialize_related_log(log) for log in logs],
+    }
 
 
 @router.get(
@@ -988,11 +1118,11 @@ def export_alerts(
     query = _build_query(
         db,
         start_time=st, end_time=et,
-        risk_levels=_parse_int_list(str(body.get("risk_levels") or "")),
-        attack_states=_parse_int_list(str(body.get("attack_states") or "")),
-        deal_statuses=_parse_int_list(str(body.get("deal_statuses") or "")),
-        stages=_parse_int_list(str(body.get("stages") or "")),
-        directions=_parse_int_list(str(body.get("directions") or "")),
+        risk_levels=_body_int_list(body, "risk_levels"),
+        attack_states=_body_int_list(body, "attack_states"),
+        deal_statuses=_body_int_list(body, "deal_statuses"),
+        stages=_body_int_list(body, "stages"),
+        directions=_body_int_list(body, "directions"),
         keyword=str(body.get("keyword") or "").strip(),
         parse_status=str(body.get("parse_status") or ""),
         device_type=str(body.get("device_type") or ""),
@@ -1001,7 +1131,9 @@ def export_alerts(
     sort = str(body.get("sort") or "occur_timestamp")
     col = SORTABLE_COLUMNS.get(sort, AlertEvent.occur_timestamp)
     order_col = col.desc() if str(body.get("order") or "desc").lower() != "asc" else col.asc()
-    rows = query.order_by(order_col, AlertEvent.id.desc()).limit(10000).all()
+    total = query.count()
+    truncated = total > _EXPORT_MAX_ROWS
+    rows = query.order_by(order_col, AlertEvent.id.desc()).limit(_EXPORT_MAX_ROWS).all()
 
     buf = io.StringIO()
     buf.write("\ufeff")  # BOM
@@ -1030,6 +1162,10 @@ def export_alerts(
         headers={
             "Content-Disposition": f"attachment; filename*=UTF-8''{quote(filename)}",
             "Content-Length": str(len(content.encode("utf-8"))),
+            # 实际导出条数与是否截断，供前端提示
+            "X-Export-Count": str(len(rows)),
+            "X-Export-Total": str(total),
+            "X-Export-Truncated": "1" if truncated else "0",
         },
     )
 
@@ -1090,7 +1226,7 @@ def _do_handle(
     operator_name: str,
 ) -> AlertHandleLog:
     """执行单条告警处置：校验状态机 → 更新告警 → 写日志 → 返回日志记录。"""
-    from_status = alert.deal_status if alert.deal_status is not None else 0
+    from_status = 0 if alert.deal_status in (None, -1) else alert.deal_status  # -1 为新入库默认值
     allowed = _TRANSITIONS.get(from_status, set())
     if body.to_status not in allowed:
         raise HTTPException(
@@ -1197,7 +1333,7 @@ def batch_handle_alerts(
     succeeded: list[int] = []
     skipped: list[dict] = []
     for alert in alerts:
-        from_status = alert.deal_status if alert.deal_status is not None else 0
+        from_status = 0 if alert.deal_status in (None, -1) else alert.deal_status  # -1 为新入库默认值
         allowed = _TRANSITIONS.get(from_status, set())
         if body.to_status not in allowed:
             skipped.append({
