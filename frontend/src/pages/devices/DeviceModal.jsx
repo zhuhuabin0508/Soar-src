@@ -428,6 +428,24 @@ export function DeviceFormModal({ open, initial, onClose, onSubmit, saving, onTe
             </label>
           )}
 
+          {form.auth_type === 'foeye3' && (
+            <label className="block">
+              <div className="mb-1 text-xs font-medium text-muted-foreground">Api-Token</div>
+              <input
+                className={inputCls}
+                type={showApiKey ? 'text' : 'password'}
+                value={form.api_key}
+                onChange={(e) => set('api_key')(e.target.value)}
+                placeholder="粘贴测绘平台 Api-Token"
+                autoComplete="off"
+              />
+              <div className="mt-1 text-xs text-muted-foreground">
+                Api-Token 在测绘平台「修改密码」页面获取；API 地址填平台地址（如 https://10.132.0.4，无需 /v3）。
+                {initial?.id ? ' 编辑时留空表示不修改。' : ''}
+              </div>
+            </label>
+          )}
+
           {form.auth_type === 'sangfor_xdr' && (
             <label className="block">
               <div className="mb-1 text-xs font-medium text-muted-foreground">联动码（AK/SK）</div>

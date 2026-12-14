@@ -86,6 +86,8 @@ from app.models.log_receiver import (
 )
 from app.models.jiaotu_asset_item import JiaotuAssetItem
 from app.models.jiaotu_host import JiaotuHostAsset
+from app.models.foeye3_host import Foeye3HostAsset
+from app.models.foeye3_service import Foeye3ServiceAsset
 from app.models.qingteng_host import QingtengHostAsset
 from app.models.qingteng_component import QingtengComponentAsset
 from app.models.qingteng_asset_item import QingtengAssetItem

@@ -1,5 +1,5 @@
 // 常量映射与工具函数（从 DeviceManagement.jsx 拆分出来）
-import { Shield, Cpu, Settings, Cloud, LayoutGrid, List, Columns } from 'lucide-react'
+import { Shield, Cpu, Settings, Cloud, LayoutGrid, List, Columns, Network } from 'lucide-react'
 import { toast } from '../../store/toastStore'
 
 export const DEVICE_TYPES = [
@@ -14,6 +14,7 @@ export const DEVICE_TYPES = [
   { value: 'qingteng', label: '青藤万相', icon: Cpu },
   { value: 'tianqing', label: '奇安信天擎', icon: Cpu },
   { value: 'jiaotu', label: '奇安信椒图云锁', icon: Cpu },
+  { value: 'foeye3', label: '内网资产测绘（Foeye3）', icon: Network },
   { value: 'custom', label: '自定义', icon: Settings },
 ]
 export const DEVICE_TYPE_LABELS = Object.fromEntries(
@@ -100,6 +101,7 @@ export const DEVICE_AUTH_TYPES = [
   { value: 'qingteng', label: '青藤签名 (JWT/Sign)' },
   { value: 'tianqing', label: '奇安信天擎 (ODP)' },
   { value: 'jiaotu', label: '奇安信椒图云锁 (NGSOC Token)' },
+  { value: 'foeye3', label: '内网资产测绘 (Api-Token)' },
   { value: 'sangfor_xdr', label: '深信服 XDR 联动码签名 (AK/SK)' },
 ]
 
