@@ -24,14 +24,16 @@ from mcp.server.lowlevel import Server
 logger = logging.getLogger(__name__)
 
 _engines: dict[int, Any] = {}
+_engine_snapshot: dict[int, tuple] = {}
 _engines_lock = threading.Lock()
 
 
 def reset_engine():
     """清除 MCP 引擎缓存（切换暴露开关后调用，使下次 tools/list 生效）。"""
-    global _engines
+    global _engines, _engine_snapshot
     with _engines_lock:
         _engines.clear()
+        _engine_snapshot.clear()
 
 
 def _build_engine(user):
@@ -110,19 +112,42 @@ def _build_engine(user):
     return engine
 
 
+def _tool_snapshot():
+    """工具表轻量快照（数量 + 最新修改时间），工具变更后自动重建 MCP 引擎缓存。"""
+    from app.database import SessionLocal
+    from sqlalchemy import text
+
+    db = SessionLocal()
+    try:
+        row = db.execute(
+            text(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at)::text, '') FROM tools "
+                "WHERE enabled = TRUE AND (status IS NULL OR status = 'active') "
+                "AND mcp_exposed = TRUE"
+            )
+        ).one()
+        return (row[0], str(row[1]))
+    finally:
+        db.close()
+
+
 def _get_engine(user=None):
     """按用户取 MCP 引擎（按 user.id 缓存，同一用户复用同一引擎）。
 
     user 为 None（tools/list 等无主体场景）时不过滤权限，返回全部安全工具；
     tools/call 传入 X-API-Key 绑定的用户时按角色/组织过滤。
+
+    工具表有变更（新增/编辑/暴露开关/下线）时自动重建引擎，保证热生效。
     """
     uid = getattr(user, "id", None) if user is not None else None
     key = uid if uid is not None else 0
+    snap = _tool_snapshot()
     with _engines_lock:
         engine = _engines.get(key)
-        if engine is None:
+        if engine is None or _engine_snapshot.get(key) != snap:
             engine = _build_engine(user)
             _engines[key] = engine
+            _engine_snapshot[key] = snap
     return engine
 
 
@@ -144,7 +169,7 @@ async def _on_list_tools(ctx, params) -> types.ListToolsResult:
 
 def _log_mcp_call(name: str, error: str | None, duration_ms: int,
                  client_ip: str | None = None, client_name: str | None = None,
-                 caller: str | None = None) -> None:
+                 caller: str | None = None, app_id: int | None = None) -> None:
     """记录一次 MCP 外部调用（失败不阻塞主流程）。"""
     try:
         from app.database import SessionLocal
@@ -163,6 +188,13 @@ def _log_mcp_call(name: str, error: str | None, duration_ms: int,
                     caller=caller,
                 )
             )
+            # 开放平台应用用量统计：MCP 通道调用也累计（修复 total_calls 恒 0）
+            if app_id:
+                from app.models.open_api import OpenApiApp
+                from app.core.timezone import beijing_now
+                db.query(OpenApiApp).filter(OpenApiApp.id == app_id).update(
+                    {"total_calls": OpenApiApp.total_calls + 1, "last_call_at": beijing_now()}
+                )
             db.commit()
         finally:
             db.close()
@@ -180,6 +212,7 @@ async def _on_call_tool(ctx, params) -> types.CallToolResult:
     arguments: dict[str, Any] = params.arguments or {}
     # 取当前请求的调用主体（X-API-Key 绑定用户），无则系统账号
     user = None
+    mcp_app = None  # P2-13 修复：req 为 None 时 finally 也要引用 mcp_app，先初始化
     req = getattr(ctx, "request", None)
     client_ip = None
     client_name = None
@@ -192,8 +225,8 @@ async def _on_call_tool(ctx, params) -> types.CallToolResult:
         parts = []
         if user is not None and getattr(user, "username", None):
             parts.append(f"用户:{user.username}")
-        if mcp_app is not None and getattr(mcp_app, "name", None):
-            parts.append(f"应用:{mcp_app.name}")
+        if mcp_app is not None and getattr(mcp_app, "app_name", None):
+            parts.append(f"应用:{getattr(mcp_app, 'app_name', None) or ''}")
         caller = " / ".join(parts) if parts else None
     engine = _get_engine(user)
     _t0 = _time.time()
@@ -211,17 +244,24 @@ async def _on_call_tool(ctx, params) -> types.CallToolResult:
         )
         if not results:
             content = [types.TextContent(type="text", text="工具执行无返回")]
+            error = "工具执行无返回"
         else:
             r = results[0]
             text = json.dumps(r.content, ensure_ascii=False, default=str)
             content = [types.TextContent(type="text", text=text)]
+            # 工具结果错误（is_error 或内容含 error 标记）也要记为失败，避免监控失真
+            if getattr(r, "is_error", False):
+                error = text[:500]
+            elif isinstance(text, str) and ("\"error\":" in text or text.startswith("{\"error\"")):
+                error = text[:500]
         return types.CallToolResult(content=content)
     except Exception as exc:  # noqa: BLE001
         error = str(exc)[:500]
         raise
     finally:
         _log_mcp_call(name, error, int((_time.time() - _t0) * 1000),
-                      client_ip, client_name, caller)
+                      client_ip, client_name, caller,
+                      app_id=getattr(mcp_app, "id", None) if mcp_app else None)
 
 
 server = Server(

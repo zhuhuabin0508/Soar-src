@@ -1864,12 +1864,7 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
             + "||user_id=" + str(user_id or "")
         )
 
-    cached = _tool_cache.get(name)
-    if cached is not None and cached[1] == cache_summary:
-        logger.debug("复用工具缓存: %s", name)
-        return cached[0]
-
-    # ===== 投毒指纹校验（防 Rug Pull）：指纹不一致拦截执行 =====
+    # ===== 投毒指纹校验（防 Rug Pull）：每次加载都校验，缓存命中也不跳过（G9 修复）=====
     try:
         from app.core.tool_fingerprint import verify_fingerprint
 
@@ -1881,6 +1876,11 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         raise
     except Exception as exc:  # noqa: BLE001
         logger.warning("工具 %s 指纹校验异常（放行）: %s", name, exc)
+
+    cached = _tool_cache.get(name)
+    if cached is not None and cached[1] == cache_summary:
+        logger.debug("复用工具缓存: %s", name)
+        return cached[0]
 
     # ===== HTTP 工具：构造 run 协程 =====
     if tool_type == "http":

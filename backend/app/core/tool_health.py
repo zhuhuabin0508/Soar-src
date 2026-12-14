@@ -17,6 +17,7 @@ import httpx
 from sqlalchemy.orm import Session
 
 from app.models.tool import Tool
+from app.database import SessionLocal
 
 logger = logging.getLogger(__name__)
 
@@ -156,12 +157,33 @@ def check_all_tools_health(db: Session) -> dict:
     tools = db.query(Tool).all()
     results = []
     checked = skipped = 0
-    for tool in tools:
-        if not tool.enabled and not getattr(tool, "auto_disabled", False):
-            skipped += 1
-            continue
-        results.append(check_tool_health(db, tool))
-        checked += 1
+    # 并发探活：HTTP 探活是 IO 密集，串行逐个等会抖到几十秒（102 工具曾 51.96s），
+    # 用线程池并发（上限 8），单轮耗时压到秒级
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _probe_one(item):
+        tool_id, name = item
+        db2 = SessionLocal()
+        try:
+            tool = db2.query(Tool).filter(Tool.id == tool_id).first()
+            if tool is None:
+                return None
+            if not tool.enabled and not getattr(tool, "auto_disabled", False):
+                return None
+            return check_tool_health(db2, tool)
+        except Exception as exc:  # noqa: BLE001
+            logger.error("健康检查线程异常 id=%s name=%s err=%s", tool_id, name, exc)
+            return None
+        finally:
+            db2.close()
+
+    with ThreadPoolExecutor(max_workers=8) as pool:
+        for r in pool.map(_probe_one, [(t.id, t.name) for t in tools]):
+            if r is None:
+                skipped += 1
+                continue
+            results.append(r)
+            checked += 1
     disabled_now = [r["name"] for r in results if r.get("auto_disabled")]
     recovered = [r["name"] for r in results if r.get("recovered")]
     return {

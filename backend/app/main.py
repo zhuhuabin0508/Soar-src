@@ -626,6 +626,40 @@ async def health_check():
     """
     return {"status": "ok", "alive": True}
 
+
+@app.get("/api/v1/ready")
+async def ready_check():
+    """就绪探针：检查 DB 与 Redis 连通，任一不可用返回 503。
+
+    供 K8s/编排系统做就绪判定（区别于轻量 /health 只探进程存活）。
+    """
+    from fastapi.responses import JSONResponse
+
+    checks = {"db": False, "redis": False}
+    try:
+        from app.database import Session, SessionLocal
+        from sqlalchemy import text as _text
+
+        db = SessionLocal()
+        try:
+            db.execute(_text("SELECT 1"))
+            checks["db"] = True
+        finally:
+            db.close()
+    except Exception:
+        pass
+    try:
+        from app.core.redis_client import get_redis
+
+        checks["redis"] = get_redis().ping() is True
+    except Exception:
+        pass
+    ok = all(checks.values())
+    return JSONResponse(
+        status_code=200 if ok else 503,
+        content={"status": "ready" if ok else "not_ready", "checks": checks},
+    )
+
 # ============ WebSocket 端点：执行进度实时推送 ============
 from fastapi import WebSocket as _WS  # noqa: E402
 from app.core.ws_manager import ws_manager  # noqa: E402

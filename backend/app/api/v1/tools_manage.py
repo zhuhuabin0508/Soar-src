@@ -58,6 +58,9 @@ class ToolBase(BaseModel):
     http_config: dict[str, Any] | None = Field(None, description="HTTP 工具配置（http 类型）")
     tags: list[str] | None = Field(None, description="自定义标签列表，如 ['安全运营', '网络资产']")
     note: str | None = Field(None, description="版本说明（编辑保存时可选填，写入版本快照）")
+    rate_limit_per_minute: int = Field(0, ge=0, description="限流：每分钟最大调用次数（0=不限）")
+    rate_limit_burst: int = Field(0, ge=0, description="限流：突发峰值（0=跟随 per_minute）")
+    egress_allow: list[str] | None = Field(None, description="沙箱出站白名单（域名/IP 列表，空=全部拦截）")
 
 
 class ToolTestRequest(BaseModel):
@@ -652,6 +655,9 @@ def create_tool(
         category=_normalize_category(body.category),
         http_config=body.http_config,
         tags=body.tags,
+        rate_limit_per_minute=body.rate_limit_per_minute,
+        rate_limit_burst=body.rate_limit_burst,
+        egress_allow=body.egress_allow,
         tool_source=TOOL_SOURCE_CUSTOM,
         created_by=current_user.id,
     )
@@ -747,6 +753,9 @@ def update_tool(
     tool.category = new_category
     tool.http_config = body.http_config
     tool.tags = body.tags
+    tool.rate_limit_per_minute = body.rate_limit_per_minute
+    tool.rate_limit_burst = body.rate_limit_burst
+    tool.egress_allow = body.egress_allow
     # 改名时同步更新智能体里的名称引用（enabled_tools / tool_configs），
     # 避免改名后智能体出现悬挂引用、静默丢失该工具
     affected = _propagate_tool_rename(db, old_name, body.name) if old_name != body.name else []
@@ -887,6 +896,8 @@ def delete_tool(
     # 删除前先从智能体中移除名称引用（enabled_tools / tool_configs），
     # 返回受影响智能体列表供前端提示「已从 N 个智能体移除该工具」
     affected = _remove_tool_refs(db, name)
+    # 清理版本快照（tool_versions.tool_id 外键无级联，不先删会报外键 500）
+    db.query(ToolVersion).filter(ToolVersion.tool_id == tool_id).delete()
     db.delete(tool)
     db.commit()
     clear_tool_cache(name)
@@ -1637,3 +1648,32 @@ def reject_tool_request(req_id: int, note: str = Query("", description="驳回�
 
     return reject_tool(db, req_id, reviewer="admin", note=note)
 
+
+@router.post("/approvals/{ticket_id}/approve", dependencies=[Depends(require_permission("tool", "edit"))])
+async def confirm_tool_approval(ticket_id: int, comment: str | None = Query(None),
+                                db: Session = Depends(get_db),
+                                current_user: User = Depends(get_current_user)):
+    """对话内确认高危工具调用（agent_tool 工单，非封禁工作流审批）。"""
+    from app.platform.approval import confirm_and_execute_tool
+    from app.models.workflow_ban import ApprovalTicket
+
+    ticket = db.query(ApprovalTicket).filter(ApprovalTicket.id == ticket_id).first()
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="确认工单不存在")
+    agent_id = int(ticket.agent_id or 0)
+    return await confirm_and_execute_tool(db, ticket_id=ticket_id, agent_id=agent_id, user=current_user)
+
+
+@router.post("/approvals/{ticket_id}/reject", dependencies=[Depends(require_permission("tool", "edit"))])
+async def reject_tool_approval(ticket_id: int, reason: str | None = Query(None),
+                               db: Session = Depends(get_db),
+                               current_user: User = Depends(get_current_user)):
+    """对话内拒绝高危工具调用。"""
+    from app.platform.approval import reject_tool_confirmation
+    from app.models.workflow_ban import ApprovalTicket
+
+    ticket = db.query(ApprovalTicket).filter(ApprovalTicket.id == ticket_id).first()
+    if ticket is None:
+        raise HTTPException(status_code=404, detail="确认工单不存在")
+    agent_id = int(ticket.agent_id or 0)
+    return reject_tool_confirmation(db, ticket_id=ticket_id, agent_id=agent_id, user=current_user, comment=reason or "")

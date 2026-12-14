@@ -80,7 +80,16 @@ async def _mcp_auth_middleware(request: Request, call_next):
         from app.platform.agent_runtime import resolve_runtime_user
         db = SessionLocal()
         try:
-            request.state.mcp_user = resolve_runtime_user(db)
+            user = resolve_runtime_user(db)
+            # 全局 key 是系统级通道：若未配置系统用户（id=0），回退到 admin，
+            # 保证 search_assets 等需要调用人的工具在旧通道下可用
+            if getattr(user, "id", 0) == 0:
+                from app.models.user import User
+
+                admin = db.query(User).filter(User.username == "admin").first()
+                if admin is not None:
+                    user = admin
+            request.state.mcp_user = user
         finally:
             db.close()
     # 记录调用方会话（MCP 有状态：session_id 关联来源 IP/客户端/用户）
@@ -110,7 +119,7 @@ async def _mcp_auth_middleware(request: Request, call_next):
                 client_name or request.headers.get("User-Agent", "")[:80],
                 user_id=getattr(user, "id", None),
                 username=getattr(user, "username", None) or getattr(user, "name", None),
-                app_name=getattr(app, "name", None),
+                app_name=getattr(app, "app_name", None),
             )
         except Exception:  # noqa: BLE001
             pass
@@ -131,3 +140,34 @@ except Exception as exc:  # noqa: BLE001
 @app.get("/health")
 async def health():
     return {"status": "ok", "service": "soar-mcp", "mcp": "/mcp"}
+
+
+@app.get("/ready")
+async def ready():
+    """就绪探针：检查 DB / Redis 依赖是否可用。"""
+    from app.database import SessionLocal
+    from sqlalchemy import text
+    checks = {}
+    ok = True
+    try:
+        db = SessionLocal()
+        try:
+            db.execute(text("SELECT 1"))
+            checks["db"] = True
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        checks["db"] = False
+        ok = False
+        logger.warning("MCP /ready DB 检查失败: %s", exc)
+    try:
+        from app.core.redis_client import get_redis
+        r = get_redis()
+        r.ping()
+        checks["redis"] = True
+    except Exception as exc:  # noqa: BLE001
+        checks["redis"] = False
+        ok = False
+        logger.warning("MCP /ready Redis 检查失败: %s", exc)
+    return JSONResponse(status_code=200 if ok else 503,
+                        content={"status": "ready" if ok else "not_ready", "checks": checks})

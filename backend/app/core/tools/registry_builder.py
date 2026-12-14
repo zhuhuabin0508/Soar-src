@@ -126,6 +126,17 @@ class ToolRegistryBuilder:
 
         return _safe_coroutine
 
+    def _framework_placeholder(self, name: str) -> Callable:
+        """框架工具占位：登记进清单但不可直接执行（MCP 通道调用返回明确提示）。"""
+
+        async def _ph(**kwargs):
+            return {
+                "error": f"框架工具 {name} 仅限智能体对话内执行（由 executor 拦截处理），"
+                         "MCP 通道不可直接调用"
+            }
+
+        return _ph
+
     def _maybe_gray_snapshot(self, tool) -> object:
         """灰度分流（治理层）：智能体不在灰度范围时返回 baseline 快照构成的临时工具。
 
@@ -211,6 +222,29 @@ class ToolRegistryBuilder:
                 logger.warning("DB 工具未找到或未启用: %s", name)
                 continue
             if (tool.tool_type or "code").lower() == "framework":
+                # 框架工具：注册进工具清单（列表/MCP 可见），执行时提示仅限对话内使用。
+                # 真实执行由 executor 的 _react_loop 拦截走 skill_engine/委托等专属处理。
+                from app.agent.tool_builders import _build_args_model
+
+                args_model = _build_args_model(tool.name, tool.parameters_schema)
+                registry[name] = ToolDescriptor(
+                    name=name,
+                    description=tool.description or f"框架工具 {name}",
+                    args_schema=args_model,
+                    coroutine=self._framework_placeholder(name),
+                    source="builtin",
+                    tool_source="framework",
+                    tool_type="framework",
+                    category=getattr(tool, "category", None),
+                    mutating=False,
+                    risk_level="low",
+                    parallel_safe=True,
+                    deferrable=False,
+                    verification="",
+                    untrusted=False,
+                    danger_level="low",
+                    required_permission=("tool", "execute"),
+                )
                 continue
             tool = self._maybe_gray_snapshot(tool)  # 灰度分流：灰度外智能体用 baseline 快照
             if name == "search_assets":
