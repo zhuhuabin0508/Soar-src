@@ -26,15 +26,17 @@ class Settings(BaseSettings):
     DB_NAME: str = "soar"
     # 连接池参数：backend 用默认值（大池）；worker/beat 通过环境变量调小，
     # 避免多进程叠加后超出 Postgres max_connections
-    DB_POOL_SIZE: int = 20
-    DB_MAX_OVERFLOW: int = 40
-    DB_LINKAGE_POOL_SIZE: int = 10
-    DB_LINKAGE_MAX_OVERFLOW: int = 20
+    DB_POOL_SIZE: int = 10
+    DB_MAX_OVERFLOW: int = 10
+    DB_LINKAGE_POOL_SIZE: int = 5
+    DB_LINKAGE_MAX_OVERFLOW: int = 5
     # 封禁触发：并行消费线程数（进程内）；联动在途全局上限见 WORKFLOW_INFLIGHT_LIMIT
     # 在途上限 0 表示不限制（低频封禁场景推荐，避免「实例建了却不跑完封禁」）
     WORKFLOW_TRIGGER_CONCURRENCY: int = 2
     WORKFLOW_INFLIGHT_LIMIT: int = 0
     REDIS_URL: str = "redis://localhost:6379/0"
+    # P1-8: 各服务连接池上限收紧，峰值总和 < PG max_connections(100)
+    SERVICE_NAME: str = "backend"
     CELERY_BROKER_URL: str = "redis://localhost:6379/0"
     CELERY_RESULT_BACKEND: str = "redis://localhost:6379/0"
     # 大屏/监控聚合：Redis 快照 + Beat 刷新，降低主池只读压力

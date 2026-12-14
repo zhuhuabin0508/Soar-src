@@ -8,6 +8,20 @@ export default defineConfig({
     // 关闭 Vite 默认注入的 modulepreload 内联 polyfill，
     // 保证 dist/index.html 无内联脚本，生产 CSP 可用纯 'self'（无 nonce / unsafe-*）
     modulePreload: { polyfill: false },
+    // P2-12: 代码分割。echarts 单独 62M、react 全家桶 12M+，不拆会挤出一个
+    // >3MB 的巨型 chunk，正式环境低配机器首屏卡死。按依赖拆成独立 chunk 并行加载。
+    chunkSizeWarningLimit: 1200,
+    rollupOptions: {
+      output: {
+        manualChunks: {
+          react: ['react', 'react-dom', 'react-router-dom'],
+          echarts: ['echarts', 'echarts-for-react'],
+          reactflow: ['reactflow', '@tanstack/react-virtual'],
+          xlsx: ['xlsx', 'docx-preview'],
+          zustand: ['zustand'],
+        },
+      },
+    },
   },
   server: {
     // 宿主机 Vite dev server 监听 8080（与 dev 后端 8001 配套；生产 nginx 容器已停用）

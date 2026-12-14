@@ -26,7 +26,12 @@ def get_redis() -> Redis:
         redis.Redis 同步客户端实例。
     """
     logger.info("创建 Redis 客户端单例: %s", settings.REDIS_URL)
-    return Redis.from_url(settings.REDIS_URL, decode_responses=True)
+    return Redis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_timeout=3,
+        socket_connect_timeout=1,
+    )
 
 
 @lru_cache(maxsize=1)
@@ -40,4 +45,9 @@ def get_async_redis() -> aioredis.Redis:
         redis.asyncio.Redis 异步客户端实例。
     """
     logger.info("创建 Redis 异步客户端单例: %s", settings.REDIS_URL)
-    return aioredis.from_url(settings.REDIS_URL, decode_responses=True)
+    return aioredis.from_url(
+        settings.REDIS_URL,
+        decode_responses=True,
+        socket_timeout=3,
+        socket_connect_timeout=1,
+    )

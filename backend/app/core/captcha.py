@@ -22,6 +22,8 @@ import uuid
 
 from PIL import Image, ImageDraw
 
+from fastapi import HTTPException
+
 from app.core.redis_client import get_redis
 
 logger = logging.getLogger(__name__)
@@ -139,8 +141,12 @@ def generate_captcha() -> dict:
     bg_with_hole = Image.alpha_composite(bg, overlay).convert("RGBA")
 
     captcha_id = f"{uuid.uuid4().hex}{secrets.token_urlsafe(8)}"
-    redis_client = get_redis()
-    redis_client.setex(f"{CAPTCHA_KEY_PREFIX}{captcha_id}", CAPTCHA_TTL_SECONDS, str(target_x))
+    try:
+        redis_client = get_redis()
+        redis_client.setex(f"{CAPTCHA_KEY_PREFIX}{captcha_id}", CAPTCHA_TTL_SECONDS, str(target_x))
+    except Exception as exc:  # noqa: BLE001
+        logger.error("生成验证码失败（Redis 不可用）: %s", exc)
+        raise HTTPException(status_code=503, detail="验证码服务暂不可用，请稍后重试")
     logger.debug("生成滑块验证码: captcha_id=%s, ttl=%ds", captcha_id, CAPTCHA_TTL_SECONDS)
     return {
         "captcha_id": captcha_id,
@@ -160,40 +166,43 @@ def verify_captcha(captcha_id: str, captcha_code: str) -> bool:
 
     Returns:
         True 表示偏差在容差内；False 表示不存在、已过期、非数字或偏差过大。
+        P0-4: Redis 不可用时返回 False（不抛 500），登录稍后重试。
     """
     if not captcha_id or captcha_code in (None, ""):
         return False
-    redis_client = get_redis()
-    key = f"{CAPTCHA_KEY_PREFIX}{captcha_id}"
-    stored = redis_client.get(key)
-    if not stored:
-        return False
     try:
-        target = int(stored)
-        given = int(str(captcha_code).strip())
-    except (TypeError, ValueError):
-        logger.debug("滑块验证码格式非法: captcha_id=%s", captcha_id)
+        redis_client = get_redis()
+        key = f"{CAPTCHA_KEY_PREFIX}{captcha_id}"
+        stored = redis_client.get(key)
+        if not stored:
+            return False
+        try:
+            target = int(stored)
+            given = int(str(captcha_code).strip())
+        except (TypeError, ValueError):
+            logger.debug("滑块验证码格式非法: captcha_id=%s", captcha_id)
+            return False
+        # 校验通过：立即删除（一次性消费，防重放）
+        if abs(given - target) <= CAPTCHA_TOLERANCE:
+            redis_client.delete(key)
+            redis_client.delete(f"{key}:fails")
+            logger.debug("滑块验证码校验通过: captcha_id=%s", captcha_id)
+            return True
+        # 校验失败：累计失败次数（与预校验 check_captcha 共用同一计数键），
+        # 达到上限删除验证码强制换图，防止绕过预检直接对登录接口暴力枚举位置
+        fail_key = f"{key}:fails"
+        fails = redis_client.incr(fail_key)
+        redis_client.expire(fail_key, CAPTCHA_TTL_SECONDS)
+        if int(fails) >= CHECK_MAX_FAILS:
+            redis_client.delete(key)
+            redis_client.delete(fail_key)
+            logger.info("滑块验证码失败超限，验证码作废: captcha_id=%s", captcha_id)
+            return False
+        logger.debug("滑块验证码校验失败: captcha_id=%s, given=%s, target=%s", captcha_id, given, target)
         return False
-    # 校验通过：立即删除（一次性消费，防重放）
-    if abs(given - target) <= CAPTCHA_TOLERANCE:
-        redis_client.delete(key)
-        redis_client.delete(f"{key}:fails")
-        logger.debug("滑块验证码校验通过: captcha_id=%s", captcha_id)
-        return True
-    # 校验失败：累计失败次数（与预校验 check_captcha 共用同一计数键），
-    # 达到上限删除验证码强制换图，防止绕过预检直接对登录接口暴力枚举位置
-    fail_key = f"{key}:fails"
-    fails = redis_client.incr(fail_key)
-    redis_client.expire(fail_key, CAPTCHA_TTL_SECONDS)
-    if int(fails) >= CHECK_MAX_FAILS:
-        redis_client.delete(key)
-        redis_client.delete(fail_key)
-        logger.info("滑块验证码失败超限，验证码作废: captcha_id=%s", captcha_id)
+    except Exception as exc:  # noqa: BLE001
+        logger.error("校验验证码失败（Redis 不可用）: %s", exc)
         return False
-    logger.debug("滑块验证码校验失败: captcha_id=%s, given=%s, target=%s", captcha_id, given, target)
-    return False
-
-
 # 验证码失败次数上限（预校验与登录校验共用）：达到后删除验证码强制换图
 # （防脚本在单一验证图上暴力枚举位置；登录路径同样生效，防止绕过预检直调登录枚举）
 CHECK_MAX_FAILS = 5
@@ -213,33 +222,37 @@ def check_captcha(captcha_id: str, x) -> tuple[bool, bool]:
 
     Returns:
         ``(passed, expired)``：passed=偏差在容差内；expired=验证码不存在/已失效/
-        失败次数超限，前端应刷新验证图。
+        失败次数超限，前端应刷新验证图。P0-4: Redis 不可用时返回 (False, False)。
     """
     if not captcha_id or x in (None, ""):
         return False, False
-    redis_client = get_redis()
-    key = f"{CAPTCHA_KEY_PREFIX}{captcha_id}"
-    stored = redis_client.get(key)
-    if not stored:
-        return False, True  # 不存在或已过期 → 提示换图
     try:
-        target = int(stored)
-        given = int(float(str(x).strip()))  # 兼容 "237" / "237.0" / 237 / 237.0
-    except (TypeError, ValueError):
-        logger.debug("滑块预校验格式非法: captcha_id=%s, x=%r", captcha_id, x)
+        redis_client = get_redis()
+        key = f"{CAPTCHA_KEY_PREFIX}{captcha_id}"
+        stored = redis_client.get(key)
+        if not stored:
+            return False, True  # 不存在或已过期 → 提示换图
+        try:
+            target = int(stored)
+            given = int(float(str(x).strip()))  # 兼容 "237" / "237.0" / 237 / 237.0
+        except (TypeError, ValueError):
+            logger.debug("滑块预校验格式非法: captcha_id=%s, x=%r", captcha_id, x)
+            return False, False
+        if abs(given - target) <= CAPTCHA_TOLERANCE:
+            logger.debug("滑块预校验通过（未消费）: captcha_id=%s", captcha_id)
+            return True, False
+        # 失败计数（独立短键，跟随验证码过期）；超限删除验证码强制换图
+        fail_key = f"{key}:fails"
+        fails = redis_client.incr(fail_key)
+        redis_client.expire(fail_key, CAPTCHA_TTL_SECONDS)
+        if int(fails) >= CHECK_MAX_FAILS:
+            redis_client.delete(key)
+            redis_client.delete(fail_key)
+            logger.info("滑块预校验失败超限，验证码作废: captcha_id=%s", captcha_id)
+            return False, True
+        logger.debug("滑块预校验失败: captcha_id=%s, given=%s, target=%s, fails=%s",
+                     captcha_id, given, target, fails)
         return False, False
-    if abs(given - target) <= CAPTCHA_TOLERANCE:
-        logger.debug("滑块预校验通过（未消费）: captcha_id=%s", captcha_id)
-        return True, False
-    # 失败计数（独立短键，跟随验证码过期）；超限删除验证码强制换图
-    fail_key = f"{key}:fails"
-    fails = redis_client.incr(fail_key)
-    redis_client.expire(fail_key, CAPTCHA_TTL_SECONDS)
-    if int(fails) >= CHECK_MAX_FAILS:
-        redis_client.delete(key)
-        redis_client.delete(fail_key)
-        logger.info("滑块预校验失败超限，验证码作废: captcha_id=%s", captcha_id)
-        return False, True
-    logger.debug("滑块预校验失败: captcha_id=%s, given=%s, target=%s, fails=%s",
-                 captcha_id, given, target, fails)
-    return False, False
+    except Exception as exc:  # noqa: BLE001
+        logger.error("滑块预校验失败（Redis 不可用）: %s", exc)
+        return False, False

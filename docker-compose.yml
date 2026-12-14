@@ -12,6 +12,15 @@ services:
   postgres:
     image: postgres:15
     container_name: soar-postgres
+    # P1-9: PG 共享内存/缓存参数（生产 269G 库默认 128MB 严重偏小，性能浪费）。
+    # 本地 .env.dev 默认 128MB（省内存）；生产 .env 设 PG_SHARED_BUFFERS=8GB、
+    # PG_EFFECTIVE_CACHE_SIZE=24GB 后重启 postgres 容器生效。
+    command:
+      - postgres
+      - -c
+      - shared_buffers=${PG_SHARED_BUFFERS:-128MB}
+      - -c
+      - effective_cache_size=${PG_EFFECTIVE_CACHE_SIZE:-512MB}
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-postgres}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres}
@@ -25,13 +34,16 @@ services:
       interval: 5s
       timeout: 5s
       retries: 5
-    networks: [soar-net]
+    networks:
+      soar-net:
+        # 一致性：PG 静态 IP，避免 DNS 故障时同样卡 8s
+        ipv4_address: 172.19.0.3
     restart: unless-stopped
 
   redis:
     image: redis:7.4-alpine
     container_name: soar-redis
-    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-12345678}"]
+    command: ["redis-server", "--requirepass", "${REDIS_PASSWORD:-12345678}", "--appendonly", "yes"]
     environment:
       REDISCLI_AUTH: ${REDIS_PASSWORD:-12345678}
     healthcheck:
@@ -39,12 +51,16 @@ services:
       interval: 5s
       timeout: 3s
       retries: 5
-    networks: [soar-net]
+    networks:
+      soar-net:
+        # P0-1: Redis 静态 IP，避免容器名 DNS 解析在故障时卡 8s
+        ipv4_address: 172.19.0.2
     restart: unless-stopped
 
   backend-dev:
     image: soar-backend:latest
     container_name: soar-backend-dev
+    user: "1000:1000"
     working_dir: /app
     entrypoint: []
     command:
@@ -55,7 +71,7 @@ services:
         python -c "from app.database import engine, Base; from app.models import Workflow, Execution, ExecutionTrace; Base.metadata.create_all(bind=engine); print('DB tables ensured (dev)')"
         python -c "from app.core.seed import ensure_seed_data; ensure_seed_data()" || echo "==> [dev] seed skipped"
         echo "==> [dev] starting uvicorn on 0.0.0.0:8000"
-        exec uvicorn app.main:app --timeout-graceful-shutdown 10 --host 0.0.0.0 --port 8000
+        exec uvicorn app.main:app --timeout-graceful-shutdown 10 --host 0.0.0.0 --port 8000 --workers ${UVICORN_WORKERS:-1}
     volumes:
       - ./backend/app:/app/app
       # 一次性运维脚本目录（迁移脚本等），便于 docker exec 执行
@@ -64,7 +80,6 @@ services:
       - ./backend/requirements.txt:/app/requirements.txt:ro
       - uploads:/app/uploads
       - backups:/app/backups
-      - /var/run/docker.sock:/var/run/docker.sock
     environment:
       # 出站代理：默认启用（生产环境无法直连外网，经宿主机 8999 代理出站）。
       # 使用专用插值变量名（OUTBOUND_*）而非 HTTP_PROXY，避免宿主机/CI 上
@@ -76,15 +91,15 @@ services:
       HTTPS_PROXY: ${OUTBOUND_HTTPS_PROXY-http://172.19.0.1:8999}
       NO_PROXY: ${OUTBOUND_NO_PROXY-localhost,127.0.0.1,postgres,redis}
       PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-soar}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@${POSTGRES_HOST:-172.19.0.3}:5432/${POSTGRES_DB:-soar}
       DB_USER: ${POSTGRES_USER:-postgres}
       DB_PASSWORD: ${POSTGRES_PASSWORD}
       DB_HOST: postgres
       DB_PORT: 5432
       DB_NAME: ${POSTGRES_DB:-soar}
-      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
-      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
-      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/1
+      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/1
       TZ: Asia/Shanghai
       JWT_SECRET: ${JWT_SECRET}
       SEED_ADMIN_USERNAME: ${SEED_ADMIN_USERNAME:-admin}
@@ -97,6 +112,14 @@ services:
       MCP_API_KEY: ${MCP_API_KEY:-}
       # 独立容器模式：主服务不挂 /mcp，由 soar-mcp-dev 提供（故障隔离）
       MCP_STANDALONE: "1"
+      # P0-3: uvicorn worker 数（生产用 4~8，本地默认 1 省内存）
+      UVICORN_WORKERS: ${UVICORN_WORKERS:-1}
+      # P1-8: 连接池上限收紧（峰值总和 < PG 100）；SERVICE_NAME 用于 PG 侧区分
+      SERVICE_NAME: backend
+      DB_POOL_SIZE: ${DB_POOL_SIZE:-10}
+      DB_MAX_OVERFLOW: ${DB_MAX_OVERFLOW:-10}
+      DB_LINKAGE_POOL_SIZE: ${DB_LINKAGE_POOL_SIZE:-5}
+      DB_LINKAGE_MAX_OVERFLOW: ${DB_LINKAGE_MAX_OVERFLOW:-5}
       BAN_ANALYST_AGENT_ID: ${BAN_ANALYST_AGENT_ID:-0}
       # 封禁联动并发：触发消费线程数 / 全局在途实例上限（Redis 计数）
       WORKFLOW_TRIGGER_CONCURRENCY: ${WORKFLOW_TRIGGER_CONCURRENCY:-2}
@@ -135,7 +158,9 @@ services:
       - "514:514/udp"
       - "514:514/tcp"
       - "515:515/tcp"
-    networks: [soar-net]
+    networks:
+      soar-net:
+        ipv4_address: 172.19.0.4
     restart: unless-stopped
     mem_limit: 5g
     memswap_limit: 5g
@@ -145,6 +170,7 @@ services:
     image: soar-backend:latest
     container_name: soar-mcp-dev
     working_dir: /app
+    user: "1000:1000"
     entrypoint: []
     command:
       - sh
@@ -161,18 +187,21 @@ services:
       HTTPS_PROXY: ${OUTBOUND_HTTPS_PROXY-http://172.19.0.1:8999}
       NO_PROXY: ${OUTBOUND_NO_PROXY-localhost,127.0.0.1,postgres,redis}
       PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-soar}
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@${POSTGRES_HOST:-172.19.0.3}:5432/${POSTGRES_DB:-soar}
       DB_USER: ${POSTGRES_USER:-postgres}
       DB_PASSWORD: ${POSTGRES_PASSWORD}
       DB_HOST: postgres
       DB_PORT: 5432
       DB_NAME: ${POSTGRES_DB:-soar}
-      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
+      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
       TZ: Asia/Shanghai
       MCP_API_KEY: ${MCP_API_KEY:-}
       # 独立进程只做 MCP 查询，连接池调小
       DB_POOL_SIZE: "2"
-      DB_MAX_OVERFLOW: "5"
+      DB_MAX_OVERFLOW: "3"
+      DB_LINKAGE_POOL_SIZE: "1"
+      DB_LINKAGE_MAX_OVERFLOW: "2"
+      SERVICE_NAME: mcp
     depends_on:
       postgres:
         condition: service_healthy
@@ -188,25 +217,28 @@ services:
       start_period: 90s
     ports:
       - "127.0.0.1:8003:8003"
-    networks: [soar-net]
+    networks:
+      soar-net:
+        ipv4_address: 172.19.0.7
     restart: unless-stopped
 
   worker-dev:
     image: soar-backend:latest
     container_name: soar-worker-dev
+    user: "1000:1000"
     working_dir: /app
     entrypoint: []
-    command: ["celery", "-A", "app.core.celery_app", "worker", "-l", "info"]
+    command: ["celery", "-A", "app.core.celery_app", "worker", "-l", "info", "-c", "2"]
     volumes:
       - ./backend/app:/app/app
       # IP地址库等异步导入任务需读取 backend 保存的上传文件（uploads 卷共享）
       - uploads:/app/uploads
     environment:
       PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-soar}
-      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
-      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
-      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/1
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@${POSTGRES_HOST:-172.19.0.3}:5432/${POSTGRES_DB:-soar}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/1
       TZ: Asia/Shanghai
       # 与 backend-dev 一致的 JWT_SECRET：设备凭据用它派生密钥解密，
       # 缺失会导致 Worker 解密出空凭据，设备调用 401 登录失败
@@ -222,16 +254,19 @@ services:
       BAN_ANALYST_AGENT_ID: ${BAN_ANALYST_AGENT_ID:-0}
       # worker 连接池调小（默认 20+40 为 backend 量级）：celery 多进程叠加
       # 会逼近 Postgres max_connections=100，留足 backend 主池余量
-      DB_POOL_SIZE: "5"
-      DB_MAX_OVERFLOW: "10"
-      DB_LINKAGE_POOL_SIZE: "5"
-      DB_LINKAGE_MAX_OVERFLOW: "10"
+      DB_POOL_SIZE: "3"
+      DB_MAX_OVERFLOW: "3"
+      DB_LINKAGE_POOL_SIZE: "2"
+      DB_LINKAGE_MAX_OVERFLOW: "2"
+      SERVICE_NAME: worker
     depends_on:
       redis:
         condition: service_healthy
       backend-dev:
         condition: service_started
-    networks: [soar-net]
+    networks:
+      soar-net:
+        ipv4_address: 172.19.0.8
     restart: unless-stopped
     mem_limit: 2g
     memswap_limit: 2g
@@ -243,34 +278,44 @@ services:
       service: worker-dev
     container_name: soar-worker-file-receive
     command: ["celery", "-A", "app.core.celery_app", "worker", "-l", "info", "-Q", "file_receive", "-c", "2"]
+    environment:
+      SERVICE_NAME: file-receive
+    networks:
+      soar-net:
+        ipv4_address: 172.19.0.6
 
   beat-dev:
     image: soar-backend:latest
     container_name: soar-beat-dev
+    user: "1000:1000"
     working_dir: /app
     entrypoint: []
-    command: ["celery", "-A", "app.core.celery_app", "beat", "-l", "info"]
+    command: ["celery", "-A", "app.core.celery_app", "beat", "-l", "info", "--schedule=/tmp/celerybeat-schedule"]
     volumes:
       - ./backend/app:/app/app
+      - uploads:/app/uploads
     environment:
-      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-soar}
-      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
-      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/0
-      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@redis:6379/1
+      DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@${POSTGRES_HOST:-172.19.0.3}:5432/${POSTGRES_DB:-soar}
+      REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
+      CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
+      CELERY_RESULT_BACKEND: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/1
       TZ: Asia/Shanghai
       # 同 worker-dev：JWT_SECRET 用于设备凭据解密，必须与 backend 一致
       JWT_SECRET: ${JWT_SECRET}
       # beat 单进程，连接池同样调小
       DB_POOL_SIZE: "2"
-      DB_MAX_OVERFLOW: "5"
-      DB_LINKAGE_POOL_SIZE: "2"
-      DB_LINKAGE_MAX_OVERFLOW: "5"
+      DB_MAX_OVERFLOW: "3"
+      DB_LINKAGE_POOL_SIZE: "1"
+      DB_LINKAGE_MAX_OVERFLOW: "2"
+      SERVICE_NAME: beat
     depends_on:
       redis:
         condition: service_healthy
       backend-dev:
         condition: service_started
-    networks: [soar-net]
+    networks:
+      soar-net:
+        ipv4_address: 172.19.0.5
     restart: unless-stopped
 
 networks:

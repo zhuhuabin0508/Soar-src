@@ -153,19 +153,41 @@ def resolve_cached_payload(
         return stale
 
     if allow_live_cold_start:
-        logger.warning(
-            "dashboard cache cold miss, computing live once: key=%s",
-            cache_key,
-        )
-        body = compute(db)
-        return {
-            **body,
-            "cache": {
-                "stale": True,
-                "source": "live_cold_start",
-                "built_at": beijing_now_iso(),
-            },
-        }
+        # P1-6: 单飞锁——冷启动只允许一个请求重算，其余请求立即返回空缓存，
+        # 避免并发请求同时打 DB（缓存全空时 dashboard 会被 N 个请求炸穿）。
+        if not try_acquire_refresh_lock(cache_key, ttl_sec=60):
+            logger.warning(
+                "dashboard cache cold miss, another request computing, skip: key=%s",
+                cache_key,
+            )
+            return {
+                "cache": {
+                    "stale": True,
+                    "source": "cold_start_in_progress",
+                    "built_at": beijing_now_iso(),
+                },
+            }
+        try:
+            logger.warning(
+                "dashboard cache cold miss, computing live once: key=%s",
+                cache_key,
+            )
+            body = compute(db)
+            # 顺手写回缓存，避免下次访问再次冷启动
+            try:
+                set_snapshot(cache_key, body)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("dashboard cache write-back failed key=%s: %s", cache_key, exc)
+            return {
+                **body,
+                "cache": {
+                    "stale": True,
+                    "source": "live_cold_start",
+                    "built_at": beijing_now_iso(),
+                },
+            }
+        finally:
+            release_refresh_lock(cache_key)
 
     return {
         "cache": {

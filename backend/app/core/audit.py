@@ -63,6 +63,12 @@ def log_audit(
             result=result,
         )
         db.add(log)
+        # 串行化审计链写入：advisory lock 防止并发写读到同一 prev_hash 导致链分叉
+        try:
+            from sqlalchemy import text
+            db.execute(text("SELECT pg_advisory_xact_lock(:key)"), {"key": 88888801})
+        except Exception:  # noqa: BLE001
+            pass  # 非 PG 或不支持锁时降级，不阻断主流程
         db.flush()  # 生成 id 后计算审计链
         _attach_chain_hash(db, log)
         db.commit()

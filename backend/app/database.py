@@ -1,5 +1,6 @@
 """SQLAlchemy 数据库引擎、会话工厂与声明式基类。"""
 import logging
+import os
 from contextlib import contextmanager
 from typing import Iterator
 
@@ -12,6 +13,9 @@ logger = logging.getLogger(__name__)
 
 logger.info("Initializing database engine: %s", settings.DATABASE_URL)
 
+# P2-11: 连接 application_name 区分服务，便于 PG 侧 pg_stat_activity 定位
+_APP_NAME = os.environ.get("SERVICE_NAME", "backend")
+
 engine = create_engine(
     settings.DATABASE_URL,
     pool_pre_ping=True,
@@ -21,6 +25,9 @@ engine = create_engine(
     pool_size=settings.DB_POOL_SIZE,
     max_overflow=settings.DB_MAX_OVERFLOW,
     pool_recycle=1800,
+    # P1-8: 池满时等待 30s 超时报错，避免无限排队挂死请求
+    pool_timeout=30,
+    connect_args={"application_name": _APP_NAME},
 )
 
 SessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=engine)
@@ -34,6 +41,8 @@ linkage_engine = create_engine(
     pool_size=settings.DB_LINKAGE_POOL_SIZE,
     max_overflow=settings.DB_LINKAGE_MAX_OVERFLOW,
     pool_recycle=1800,
+    pool_timeout=30,
+    connect_args={"application_name": f"{_APP_NAME}-linkage"},
 )
 
 LinkageSessionLocal = sessionmaker(autocommit=False, autoflush=False, bind=linkage_engine)
