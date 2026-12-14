@@ -182,6 +182,13 @@ def _build_request(
         # 提前报清晰错误，避免把空凭据发给设备换来难以定位的 401
         if not auth[0] or not auth[1]:
             raise ValueError("设备 basic 认证凭据为空（未配置或解密失败，请检查设备账号密码配置）")
+    elif auth_type == "foeye3":
+        # 测绘平台认证：Api-Token 直接放请求头，不走 Bearer
+        token = decrypt_device_secret(device.api_key or "").strip()
+        if not token:
+            raise ValueError("设备未配置测绘平台 Api-Token（未配置或解密失败）")
+        headers["Api-Token"] = token
+        headers["Accept"] = "application/json"
     # none: 不添加认证
 
     # 4) 请求体
@@ -636,6 +643,13 @@ def execute_device_action(
     auth_type = act_snap.auth_type or "api_key"
     if auth_type == "inherit":  # 动作继承设备的认证方式
         auth_type = dev_snap.auth_type or "api_key"
+    # 测绘平台（Foeye3）无法直连时通过 FOEYE3_PROXY 显式走代理；
+    # 其他设备仍 trust_env=False 直连，不受 HTTP(S)_PROXY 影响。
+    proxy = None
+    if auth_type == "foeye3":
+        from app.config import settings
+
+        proxy = (settings.FOEYE3_PROXY or "").strip() or None
     if auth_type == "qingteng":
         if "/v1/api/auth" in url:
             req_body = {
@@ -767,8 +781,11 @@ def execute_device_action(
         )
 
     def _do_request() -> httpx.Response:
-        # 设备对接走本机网络直连，忽略代理环境变量
-        with httpx.Client(timeout=timeout, verify=verify, trust_env=False) as client:
+        # 设备对接默认走本机网络直连，忽略代理环境变量；
+        # 测绘平台按 FOEYE3_PROXY 配置显式走代理。
+        with httpx.Client(
+            timeout=timeout, verify=verify, trust_env=False, proxy=proxy
+        ) as client:
             return client.request(
                 method=method,
                 url=url,
@@ -829,6 +846,13 @@ def execute_device_action(
             success = False
             biz_msg = resp_body.get("msg") or resp_body.get("message") or ""
             error = f"椒图业务错误 code={biz_code or '-'}: {biz_msg}"
+    # 测绘平台业务码：HTTP 200 但 code!=200 视为失败（如 Token 失效）
+    if auth_type == "foeye3" and isinstance(resp_body, dict):
+        biz_code = str(resp_body.get("code") or "")
+        if biz_code != "200":
+            success = False
+            biz_msg = resp_body.get("message") or resp_body.get("msg") or ""
+            error = f"测绘业务错误 code={biz_code or '-'}: {biz_msg}"
     logger.info("设备动作执行完成: status=%s, success=%s, device=%s, action=%s",
                 r.status_code, success, dev_snap.id, act_snap.id)
 
