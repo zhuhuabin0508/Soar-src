@@ -214,7 +214,7 @@ def execute_workflow(
     # BFS 遍历
     queue: deque[str] = deque(entry_nodes)
     visited: set[str] = set()
-    approval_handled: bool = False
+    approval_handled_nodes: set[str] = set()
 
     try:
         while queue:
@@ -250,7 +250,7 @@ def execute_workflow(
 
             # P5-修复：恢复模式跳过已执行节点（context 中已有输出）或审批节点
             # （human_review，审批已通过，不重复执行避免重复建工单）。
-            if resume_mode and (node_id in context or node_type == "human_review"):
+            if resume_mode and node_id in context:
                 if node_type == "human_review":
                     logger.info(
                         "恢复模式，审批节点已通过，跳过: id=%s, type=%s",
@@ -301,7 +301,10 @@ def execute_workflow(
             exec_ok = True
             node_error: Optional[str] = None
             try:
-                output = _execute_node(node_type, node_data, context, payload, log=log)
+                output = _execute_node(
+                    node_type, node_data, context, payload, log=log,
+                    execution_id=execution_id,
+                )
                 logger.info("节点执行成功: id=%s, output=%s", node_id, output)
                 log(node_id, "info", f"节点执行成功: {output}")
             except Exception as exc:
@@ -362,8 +365,8 @@ def execute_workflow(
                     and decision_value == "need_human_approval"
                 )
             )
-            if need_approval and not approval_handled:
-                approval_handled = True
+            if need_approval and node_id not in approval_handled_nodes:
+                approval_handled_nodes.add(node_id)
                 if resume_mode:
                     # 恢复模式：审批已通过，跳过审批节点（不重复执行 human_review，
                     # 避免重复创建审批工单 / 副作用重放）。
@@ -461,6 +464,7 @@ def _execute_node(
     context: dict,
     payload: dict,
     log: Optional[Callable[[str, str, str], None]] = None,
+    execution_id: Optional[int] = None,
 ) -> dict:
     """根据节点类型执行对应逻辑并返回输出。
 
@@ -567,15 +571,16 @@ def _execute_node(
         return {"status": "ended", "end_type": node_data.get("end_type", "success")}
 
     if node_type == "human_review":
-        # P1-9 补充：每个审批节点开始执行前清掉上一审批的防重锁
-        # （多审批节点流程：第一个审批通过后 approval:done 锁还在，第二个审批节点会被拦死）
-        try:
-            _hr_redis = get_redis()
-            if _hr_redis is not None:
-                _hr_redis.delete(f"approval:done:{execution_id}")
-                _hr_redis.delete(f"approval:done:{str(execution_id)}")
-        except Exception:  # noqa: BLE001
-            pass
+        # P1-9（修复）：进入每个审批节点执行前，清掉上一次审批残留的防重锁，
+        # 否则多审批节点流程里第二个审批点会因 approval:done 锁未过期而被拦死。
+        if execution_id is not None:
+            try:
+                _hr_redis = get_redis()
+                if _hr_redis is not None:
+                    _hr_redis.delete(f"approval:done:{execution_id}")
+                    _hr_redis.delete(f"approval:done:{str(execution_id)}")
+            except Exception:  # noqa: BLE001
+                pass
         from app.core.node_executors import execute_human_review_node
 
         async def _run_human_review():
