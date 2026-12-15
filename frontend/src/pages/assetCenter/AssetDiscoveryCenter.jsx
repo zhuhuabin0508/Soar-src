@@ -23,7 +23,6 @@ export default function AssetDiscoveryCenter() {
   const [pageSize, setPageSize] = useState(20)
   const [source, setSource] = useState('')
   const [keyword, setKeyword] = useState('')
-  const [claimStatus, setClaimStatus] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [exporting, setExporting] = useState(false)
@@ -41,7 +40,7 @@ export default function AssetDiscoveryCenter() {
     setError('')
     try {
       const res = await assetCenterApi.discoveryAssets({
-        source, keyword, claim_status: claimStatus, page, page_size: pageSize,
+        source, keyword, page, page_size: pageSize,
       })
       setRows(res.items || [])
       setTotal(res.total || 0)
@@ -50,35 +49,40 @@ export default function AssetDiscoveryCenter() {
     } finally {
       setLoading(false)
     }
-  }, [source, keyword, claimStatus, page, pageSize])
+  }, [source, keyword, page, pageSize])
 
   useEffect(() => { loadSummary() }, [loadSummary])
   useEffect(() => { load() }, [load])
 
   const columns = useMemo(() => [
+    { key: 'name', header: '资产名称', width: '240px', render: (r) => r.name || '—' },
     { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
-    { key: 'department', header: 'IP 匹配单位', width: '180px', render: (r) => r.department || r.biz_group || '—' },
-    { key: 'asset_category', header: '资产类别', width: '100px', render: (r) => r.asset_category || '—' },
-    { key: 'secondary_category', header: '二级分类', width: '100px', render: (r) => r.secondary_category || '—' },
-    { key: 'component_count', header: '组件数', width: '80px', numeric: true, render: (r) => r.component_count ?? 0 },
-    { key: 'port_count', header: '开放端口数', width: '100px', numeric: true, render: (r) => r.port_count ?? 0 },
-    { key: 'os', header: '操作系统', width: '170px', render: (r) => r.os || '—' },
-    { key: 'mac', header: 'MAC', width: '140px', className: 'font-mono', render: (r) => r.mac || '—' },
-    { key: 'vendor', header: '厂商', width: '130px', render: (r) => r.vendor || '—' },
-    { key: 'claim_status_label', header: '状态', width: '90px', render: (r) => (
-      <span className={`rounded-full px-2 py-0.5 text-xs ${r.claim_status === 'claimed' ? 'bg-success/15 text-success' : 'bg-warning/15 text-warning'}`}>
-        {r.claim_status_label || '待认领'}
+    { key: 'asset_type_label', header: '资产类型', width: '100px', render: (r) => r.asset_type_label || '—' },
+    { key: 'status_label', header: '在线状态', width: '90px', render: (r) => (
+      <span className={`rounded-full px-2 py-0.5 text-xs ${
+        r.status === 'online'
+          ? 'bg-success/15 text-success'
+          : r.status === 'offline'
+            ? 'bg-warning/15 text-warning'
+            : 'bg-muted text-muted-foreground'
+      }`}>
+        {r.status_label || '未知'}
       </span>
     ) },
-    { key: 'source_label', header: '来源', width: '130px', render: (r) => r.source_label || '—' },
+    { key: 'os', header: '操作系统', width: '110px', render: (r) => r.os || '—' },
+    { key: 'mac', header: 'MAC', width: '150px', className: 'font-mono', render: (r) => r.mac || '—' },
+    { key: 'component_count', header: '组件数', width: '80px', numeric: true, render: (r) => r.component_count ?? 0 },
+    { key: 'port_count', header: '开放端口数', width: '100px', numeric: true, render: (r) => r.port_count ?? 0 },
+    { key: 'source_label', header: '同步来源', width: '140px', render: (r) => (
+      <span className="rounded-full bg-primary/15 px-2 py-0.5 text-xs text-primary">{r.source_label || '—'}</span>
+    ) },
     { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => r.updated_at || '—' },
-    // eslint-disable-next-line react-hooks/exhaustive-deps
   ], [])
 
   const handleExport = async () => {
     setExporting(true)
     try {
-      await assetCenterApi.exportDiscovery({ source, keyword, claim_status: claimStatus })
+      await assetCenterApi.exportDiscovery({ source, keyword })
     } catch (e) {
       toast.error(e.message || '导出失败')
     } finally {
@@ -94,7 +98,7 @@ export default function AssetDiscoveryCenter() {
     <PageContainer>
       <PageHeader
         title="资产发现中心"
-        extra={<span className="text-xs text-muted-foreground">跨来源 IP 资产汇总 · 不合并跨源实体</span>}
+        extra={<span className="text-xs text-muted-foreground">跨来源资产发现 · 按同步来源分门别类 · 不合并跨源实体</span>}
         actions={
           <>
             <button type="button" className="btn-secondary btn-sm" onClick={() => { loadSummary(); load() }} disabled={loading}>
@@ -138,11 +142,6 @@ export default function AssetDiscoveryCenter() {
             <option value="">全部来源</option>
             {(summary?.sources || []).map((s) => <option key={s.source} value={s.source}>{s.label}</option>)}
           </CompactSelect>
-          <CompactSelect value={claimStatus} onChange={(e) => { setClaimStatus(e.target.value); setPage(1) }}>
-            <option value="">全部状态</option>
-            <option value="claimed">已认领</option>
-            <option value="unclaimed">待认领</option>
-          </CompactSelect>
         </div>
       </Card>
 
@@ -152,7 +151,7 @@ export default function AssetDiscoveryCenter() {
           data={rows}
           loading={loading}
           rowKey="asset_id"
-          emptyText="暂无发现资产"
+          emptyText="暂无资产发现数据"
           emptyDescription="请先在资产发现页同步各来源数据"
         />
       </div>

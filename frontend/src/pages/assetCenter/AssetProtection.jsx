@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Download, RefreshCw } from 'lucide-react'
 import { assetCenterApi } from '../../api/assetCenter'
 import { toast } from '../../store/toastStore'
+import { hasPermission } from '../../utils/permissions'
 import {
   Card, CompactSelect, DataTable, ErrorState, PageContainer, PageHeader, Pagination, SearchInput, SegmentedTabs,
 } from '../../components/ui'
@@ -13,6 +14,7 @@ const TABS = [
 ]
 
 export default function AssetProtection() {
+  const canExport = hasPermission('asset_list', 'export')
   const [tab, setTab] = useState('hosts')
   const [rows, setRows] = useState([])
   const [total, setTotal] = useState(0)
@@ -95,9 +97,11 @@ export default function AssetProtection() {
         tabs={<SegmentedTabs items={TABS} value={tab} onChange={(next) => { setTab(next); setPage(1) }} />}
         actions={
           <>
-            <button type="button" className="btn-secondary btn-sm" onClick={handleExport} disabled={exporting}>
-              <Download className="mr-1 h-4 w-4" /> {exporting ? '导出中…' : '导出明细'}
-            </button>
+            {canExport && (
+              <button type="button" className="btn-secondary btn-sm" onClick={handleExport} disabled={exporting}>
+                <Download className="mr-1 h-4 w-4" /> {exporting ? '导出中…' : '导出明细'}
+              </button>
+            )}
             <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
               <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
             </button>

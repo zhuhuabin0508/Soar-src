@@ -1,11 +1,11 @@
-"""资产中心：跨来源统一资产视图（P0 资产主线）。
+"""资产中心：跨来源统一资产视图(P0 资产主线)。
 
 覆盖模块：
 - M1 资产信息总览
 - M2 待认领资产清单
 - M3 资产发现中心
 - M5 安全防护
-- M10 资产关联分析（5 个 Tab）
+- M10 资产关联分析(5 个 Tab)
 
 P0 不合并跨源实体，``asset_id = {source}:{source_id}``。
 """
@@ -15,13 +15,15 @@ import csv
 import io
 import ipaddress
 import json
+import re
+import time
 from datetime import datetime
 from urllib.parse import quote
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import Text, case, cast, distinct, func, literal, or_, select, text, union_all
+from sqlalchemy import Text, case, cast, distinct, func, literal, or_, select, text, tuple_, union_all
 from sqlalchemy.orm import Session
 
 from app.core.data_access import resolve_write_org_node
@@ -106,6 +108,14 @@ BATCH_SOURCE_MAP = {
 }
 
 _CLAIM_TYPE_CODE = "host_asset"
+
+# 认领判定按 IP 分批查询的批次大小（参数上限 65535，5000 条留足余量）
+_CLAIM_CHUNK = 5000
+# 认领结果缓存：键为台账版本 + IP 集合签名，避免同页面重复请求重复做区间匹配
+_CLAIM_CACHE: dict[str, object] = {
+    "version": None, "signature": None, "claimed": set(), "expires": 0.0,
+}
+_CLAIM_CACHE_TTL = 60.0
 
 
 def _empty(label: str):
@@ -408,13 +418,98 @@ def _extract_mac(raw) -> str:
     return ""
 
 
+_OS_RULES = (
+    ("麒麟", "麒麟"),
+    ("kylin", "麒麟"),
+    ("统信", "统信"),
+    ("uniontech", "统信"),
+    ("uos", "统信"),
+    ("windows", "Windows"),
+    ("darwin", "macOS"),
+    ("mac os", "macOS"),
+    ("macos", "macOS"),
+    ("欧拉", "Linux"),
+    ("euler", "Linux"),
+    ("alinux", "Linux"),
+    ("tencentos", "Linux"),
+    ("rocky", "Linux"),
+    ("oracle linux", "Linux"),
+    ("amazon linux", "Linux"),
+    ("linux", "Linux"),
+    ("centos", "Linux"),
+    ("ubuntu", "Linux"),
+    ("debian", "Linux"),
+    ("redhat", "Linux"),
+    ("red hat", "Linux"),
+    ("suse", "Linux"),
+)
+
+# 占位型操作系统取值统一归为「其他」，避免原样展示无意义字符串
+_OS_PLACEHOLDERS = {"other", "unknown", "未知", "其他", "-", "--", "/"}
+
+_IP_SPLIT_RE = re.compile(r"[,;\s]+")
+_MAC_CLEAN_RE = re.compile(r"[^0-9A-Fa-f]")
+
+
+def _normalize_mac(raw) -> str:
+    """MAC 归一：统一成 AA:BB:CC:DD:EE:FF；拒绝零 MAC、广播 MAC、组播 MAC。"""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    hexs = _MAC_CLEAN_RE.sub("", value).upper()
+    if len(hexs) != 12:
+        return value
+    if hexs in {"000000000000", "FFFFFFFFFFFF"}:
+        return ""
+    if int(hexs[0:2], 16) & 1:
+        return ""
+    return ":".join(hexs[i:i + 2] for i in range(0, 12, 2))
+
+
+
+def _normalize_os(raw) -> str:
+    """操作系统归一：把各源不同的写法收敛到统一枚举，识别不了的原样返回。"""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    low = value.lower()
+    if low in _OS_PLACEHOLDERS:
+        return "其他"
+    for key, label in _OS_RULES:
+        if key in low:
+            return label
+    if low in {"win", "win32", "win64"} or low.startswith("win "):
+        return "Windows"
+    return value
+
+
+def _normalize_ip(raw) -> str:
+    """IP 归一：拆分逗号/分号/空格分隔的多个 IP，返回第一个合法地址或网段。"""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    for token in _IP_SPLIT_RE.split(value):
+        token = token.strip()
+        if not token:
+            continue
+        try:
+            return str(ipaddress.ip_address(token))
+        except ValueError:
+            try:
+                return str(ipaddress.ip_network(token, strict=False))
+            except ValueError:
+                continue
+    return value
+
+
 def _serialize_row(row: dict, claimed_ips: set[str] | None = None) -> dict:
     source = row.get("source") or ""
     source_id = row.get("source_id") or ""
-    ip = row.get("ip") or ""
+    ip = _normalize_ip(row.get("ip") or "")
     mac = row.get("mac_raw") or ""
     if source == "qingteng":
         mac = _extract_mac(mac)
+    mac = _normalize_mac(mac)
     updated_at = row.get("updated_at")
     claimed = bool(claimed_ips and ip and ip in claimed_ips)
     return {
@@ -427,7 +522,7 @@ def _serialize_row(row: dict, claimed_ips: set[str] | None = None) -> dict:
         "asset_type_label": ASSET_TYPE_LABELS.get(row.get("asset_type"), row.get("asset_type") or ""),
         "name": row.get("name") or "",
         "ip": ip,
-        "os": row.get("os") or "",
+        "os": _normalize_os(row.get("os")),
         "status": row.get("status") or "unknown",
         "status_label": STATUS_LABELS.get(row.get("status"), "未知"),
         "department": row.get("department") or "",
@@ -450,10 +545,11 @@ def _serialize_row(row: dict, claimed_ips: set[str] | None = None) -> dict:
 def _serialize_discovery(row: dict, claimed: bool, component_count: int, port_count: int) -> dict:
     source = row.get("source") or ""
     source_id = row.get("source_id") or ""
-    ip = row.get("ip") or ""
+    ip = _normalize_ip(row.get("ip") or "")
     mac = row.get("mac_raw") or ""
     if source == "qingteng":
         mac = _extract_mac(mac)
+    mac = _normalize_mac(mac)
     updated_at = row.get("updated_at")
     return {
         "asset_id": f"{source}:{source_id}",
@@ -467,11 +563,12 @@ def _serialize_discovery(row: dict, claimed: bool, component_count: int, port_co
         "biz_group": row.get("biz_group") or "",
         "owner": row.get("owner") or "",
         "asset_type": row.get("asset_type") or "",
+        "asset_type_label": ASSET_TYPE_LABELS.get(row.get("asset_type"), row.get("asset_type") or ""),
         "asset_category": row.get("asset_category") or "",
         "secondary_category": row.get("secondary_category") or "",
         "component_count": component_count,
         "port_count": port_count,
-        "os": row.get("os") or "",
+        "os": _normalize_os(row.get("os")),
         "mac": mac,
         "vendor": row.get("vendor") or "",
         "status": row.get("status") or "unknown",
@@ -520,14 +617,15 @@ def _is_claimed(db: Session, ip: str) -> bool:
 
 
 def _claimed_ips(db: Session, ips: list[str]) -> set[str]:
-    values = list(dict.fromkeys(ip for ip in ips if ip))
+    # 统一先做 IP 归一，保证返回集合与展示侧的归一值可直接比较
+    values = list(dict.fromkeys(_normalize_ip(ip) for ip in ips if ip))
     if not values:
         return set()
 
     result: set[str] = set()
-    # 分批处理，避免 6 万级 IP 触发 PostgreSQL 参数上限
-    for start in range(0, len(values), 1000):
-        chunk = values[start:start + 1000]
+    # 分批处理，避免 6 万级 IP 触发 PostgreSQL 参数上限；批次越大往返次数越少
+    for start in range(0, len(values), _CLAIM_CHUNK):
+        chunk = values[start:start + _CLAIM_CHUNK]
         chunk_set = set(chunk)
         exact_rows = db.execute(
             select(Asset.ip, Asset.identifier).where(
@@ -573,6 +671,39 @@ def _claimed_ips(db: Session, ips: list[str]) -> set[str]:
     return result
 
 
+def _ledger_version(db: Session) -> tuple[int, int]:
+    """台账版本：数量 + 最大 ID，认领或导入后必然变化。"""
+    row = db.execute(
+        select(func.count(Asset.id), func.coalesce(func.max(Asset.id), 0))
+    ).one()
+    return int(row[0] or 0), int(row[1] or 0)
+
+
+def _claimed_ips_cached(db: Session, ips: list[str]) -> set[str]:
+    """_claimed_ips 的缓存封装：同一台账版本 + 同一 IP 集合直接复用结果。
+
+    区间匹配无法下推 SQL，代价集中在多次批量联表查询；列表页按认领状态筛选时
+    IP 集合通常稳定（整表或按来源），缓存可让翻页与重复刷新免于重复扫描。
+    """
+    values = [_normalize_ip(ip) for ip in ips if ip]
+    if not values:
+        return set()
+    version = _ledger_version(db)
+    signature = (len(values), hash(frozenset(values)))
+    now = time.monotonic()
+    if (
+        _CLAIM_CACHE["version"] == version
+        and _CLAIM_CACHE["signature"] == signature
+        and float(_CLAIM_CACHE["expires"] or 0.0) > now
+    ):
+        return set(_CLAIM_CACHE["claimed"])  # type: ignore[arg-type]
+    claimed = _claimed_ips(db, values)
+    _CLAIM_CACHE.update(
+        version=version, signature=signature, claimed=claimed, expires=now + _CLAIM_CACHE_TTL
+    )
+    return claimed
+
+
 def _filter_rows_by_claim_status(db: Session, rows, claim_status: str):
     """按认领状态过滤行，使用与展示一致的精确匹配 + IP 区间口径。"""
     if claim_status not in ("claimed", "unclaimed"):
@@ -580,7 +711,7 @@ def _filter_rows_by_claim_status(db: Session, rows, claim_status: str):
     claimed = _claimed_ips(db, [row["ip"] for row in rows])
     return [
         row for row in rows
-        if row["ip"] and ((row["ip"] in claimed) == (claim_status == "claimed"))
+        if row["ip"] and ((_normalize_ip(row["ip"]) in claimed) == (claim_status == "claimed"))
     ]
 
 
@@ -799,9 +930,8 @@ def list_asset_center(
     db: Session = Depends(get_db),
 ) -> dict:
     u = _unified_subquery()
-    stmt = select(u)
-    stmt = _apply_filters(
-        stmt, u, source=source, asset_type=asset_type, keyword=keyword, status=status,
+    filter_kwargs = dict(
+        source=source, asset_type=asset_type, keyword=keyword, status=status,
         department=department, host_protection=host_protection,
         terminal_protection=terminal_protection, deploy_env=deploy_env,
         asset_category=asset_category,
@@ -809,17 +939,38 @@ def list_asset_center(
     sort_map = {"updated_at": u.c.updated_at, "name": u.c.name, "ip": u.c.ip}
     sort_col = sort_map.get(sort_by, u.c.updated_at)
     order_expr = sort_col.desc() if order != "asc" else sort_col.asc()
-    ordered = stmt.order_by(order_expr, u.c.source, u.c.source_id)
     if claim_status in ("claimed", "unclaimed"):
-        all_rows = db.execute(ordered).mappings().all()
-        filtered = _filter_rows_by_claim_status(db, all_rows, claim_status)
-        total = len(filtered)
+        # 认领状态无法下推 SQL，但只取轻量键列做判定，命中当前页后再回查整行
+        key_stmt = _apply_filters(
+            select(u.c.source, u.c.source_id, u.c.ip), u, **filter_kwargs
+        ).order_by(order_expr, u.c.source, u.c.source_id)
+        key_rows = db.execute(key_stmt).mappings().all()
+        claimed_set = _claimed_ips_cached(db, [row["ip"] for row in key_rows])
+        want_claimed = claim_status == "claimed"
+        matched = [
+            (row["source"], row["source_id"])
+            for row in key_rows
+            if row["ip"] and ((_normalize_ip(row["ip"]) in claimed_set) == want_claimed)
+        ]
+        total = len(matched)
         start = (page - 1) * page_size
-        rows = filtered[start:start + page_size]
+        page_keys = matched[start:start + page_size]
+        rows = []
+        if page_keys:
+            order_index = {key: idx for idx, key in enumerate(page_keys)}
+            fetched = db.execute(
+                select(u).where(tuple_(u.c.source, u.c.source_id).in_(page_keys))
+            ).mappings().all()
+            rows = sorted(
+                fetched,
+                key=lambda item: order_index.get((item["source"], item["source_id"]), 0),
+            )
     else:
+        stmt = _apply_filters(select(u), u, **filter_kwargs)
         total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
         rows = db.execute(
-            ordered.offset((page - 1) * page_size).limit(page_size)
+            stmt.order_by(order_expr, u.c.source, u.c.source_id)
+            .offset((page - 1) * page_size).limit(page_size)
         ).mappings().all()
     claimed = _claimed_ips(db, [row["ip"] for row in rows])
     return {
@@ -830,7 +981,7 @@ def list_asset_center(
     }
 
 
-@router.get("/assets/export", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/assets/export", dependencies=[Depends(require_permission("asset_list", "export"))])
 def export_asset_center(
     source: str = Query(""),
     asset_type: str = Query(""),
@@ -917,16 +1068,32 @@ def claim_asset_center(
     created: list[dict] = []
     skipped: list[dict] = []
     errors: list[dict] = []
+
+    # 1) 解析资产 ID 并按来源分组，供后续批量查询
+    parsed: list[tuple[str, str, str]] = []
+    grouped: dict[str, list[str]] = {}
     for asset_id in body.asset_ids:
         if ":" not in asset_id:
             errors.append({"asset_id": asset_id, "error": "资产 ID 格式非法"})
             continue
         source, source_id = asset_id.split(":", 1)
-        model = SOURCE_MODELS.get(source)
-        if model is None:
+        if source not in SOURCE_MODELS:
             errors.append({"asset_id": asset_id, "error": f"未知来源: {source}"})
             continue
-        record = db.query(model).filter(model.source_id == source_id).first()
+        parsed.append((asset_id, source, source_id))
+        grouped.setdefault(source, []).append(source_id)
+
+    # 2) 每个来源一次 IN 查询取回全部来源记录
+    records: dict[str, object] = {}
+    for source, source_ids in grouped.items():
+        model = SOURCE_MODELS[source]
+        for record in db.query(model).filter(model.source_id.in_(source_ids)).all():
+            records[f"{source}:{record.source_id}"] = record
+
+    # 3) 组装候选并一次性批量判定认领状态
+    candidates: list[dict] = []
+    for asset_id, source, source_id in parsed:
+        record = records.get(asset_id)
         if record is None:
             errors.append({"asset_id": asset_id, "error": "来源资产不存在"})
             continue
@@ -946,9 +1113,24 @@ def claim_asset_center(
         if not ip:
             errors.append({"asset_id": asset_id, "error": "来源资产缺少 IP，无法认领"})
             continue
-        if _is_claimed(db, ip):
-            skipped.append({"asset_id": asset_id, "reason": "台账已存在或 IP 已被台账网段覆盖"})
+        candidates.append({
+            "asset_id": asset_id, "source": source, "source_id": source_id,
+            "record": record, "ip": ip, "name": name,
+        })
+
+    claimed = _claimed_ips(db, [item["ip"] for item in candidates])
+
+    # 4) 逐条写入；同一请求内重复 IP 只写一次
+    seen_ips: set[str] = set()
+    for item in candidates:
+        source = item["source"]
+        source_id = item["source_id"]
+        ip = item["ip"]
+        norm_ip = _normalize_ip(ip)
+        if norm_ip in claimed or norm_ip in seen_ips:
+            skipped.append({"asset_id": item["asset_id"], "reason": "台账已存在或 IP 已被台账网段覆盖"})
             continue
+        record = item["record"]
         asset = Asset(
             agent_id=0,
             kb_id=0,
@@ -956,7 +1138,7 @@ def claim_asset_center(
             type_code=body.type_code,
             identifier=ip,
             identifier_type="ip",
-            name=name or ip,
+            name=item["name"] or ip,
             asset_type="",
             department=getattr(record, "user_department", "") or "",
             org_node_id=org_node_id,
@@ -969,7 +1151,8 @@ def claim_asset_center(
         )
         db.add(asset)
         db.flush()
-        created.append({"asset_id": asset_id, "asset_pk": asset.id, "ip": ip})
+        seen_ips.add(norm_ip)
+        created.append({"asset_id": item["asset_id"], "asset_pk": asset.id, "ip": ip})
     db.commit()
     return {"created": created, "skipped": skipped, "errors": errors}
 
@@ -1109,27 +1292,48 @@ def list_discovery_assets(
     db: Session = Depends(get_db),
 ) -> dict:
     u = _discovery_subquery()
-    stmt = select(u)
+    base_filters = []
     if source:
-        stmt = stmt.where(u.c.source == source)
+        base_filters.append(u.c.source == source)
     if keyword:
         like = f"%{keyword.strip()}%"
-        stmt = stmt.where(or_(u.c.name.ilike(like), u.c.ip.ilike(like), u.c.vendor.ilike(like)))
+        base_filters.append(or_(u.c.name.ilike(like), u.c.ip.ilike(like), u.c.vendor.ilike(like)))
 
     if claim_status in ("claimed", "unclaimed"):
-        # 区间匹配不适合直接放进 union 的 SQL 过滤（6 万级 IP 会触发全表相关子查询），
-        # 因此先按来源/关键词取候选，再用批量区间索引在 Python 侧过滤。
-        all_rows = db.execute(
-            stmt.order_by(u.c.updated_at.desc(), u.c.source)
+        # 区间匹配无法下推 SQL；只取轻量键列做判定，命中当前页后再回查整行
+        key_stmt = select(u.c.source, u.c.source_id, u.c.ip)
+        if base_filters:
+            key_stmt = key_stmt.where(*base_filters)
+        key_rows = db.execute(
+            key_stmt.order_by(u.c.updated_at.desc(), u.c.source, u.c.source_id)
         ).mappings().all()
-        filtered = _filter_rows_by_claim_status(db, all_rows, claim_status)
-        total = len(filtered)
+        claimed_set = _claimed_ips_cached(db, [row["ip"] for row in key_rows])
+        want_claimed = claim_status == "claimed"
+        matched = [
+            (row["source"], row["source_id"])
+            for row in key_rows
+            if row["ip"] and ((_normalize_ip(row["ip"]) in claimed_set) == want_claimed)
+        ]
+        total = len(matched)
         start = (page - 1) * page_size
-        rows = filtered[start:start + page_size]
+        page_keys = matched[start:start + page_size]
+        rows = []
+        if page_keys:
+            order_index = {key: idx for idx, key in enumerate(page_keys)}
+            fetched = db.execute(
+                select(u).where(tuple_(u.c.source, u.c.source_id).in_(page_keys))
+            ).mappings().all()
+            rows = sorted(
+                fetched,
+                key=lambda item: order_index.get((item["source"], item["source_id"]), 0),
+            )
     else:
+        stmt = select(u)
+        if base_filters:
+            stmt = stmt.where(*base_filters)
         total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
         rows = db.execute(
-            stmt.order_by(u.c.updated_at.desc(), u.c.source)
+            stmt.order_by(u.c.updated_at.desc(), u.c.source, u.c.source_id)
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).mappings().all()
@@ -1143,14 +1347,14 @@ def list_discovery_assets(
         ip = item.get("ip") or ""
         items.append(_serialize_discovery(
             item,
-            ip in claimed,
+            _normalize_ip(ip) in claimed,
             comp_map.get(ip, 0),
             port_map.get(ip, item.get("port_count") or 0),
         ))
     return {"total": total, "page": page, "page_size": page_size, "items": items}
 
 
-@router.get("/discovery/export", dependencies=[Depends(require_permission("asset_discovery", "view"))])
+@router.get("/discovery/export", dependencies=[Depends(require_permission("asset_discovery", "export"))])
 def export_discovery_assets(
     source: str = Query(""),
     keyword: str = Query("", max_length=128),
@@ -1193,7 +1397,7 @@ def export_discovery_assets(
                     item = dict(row)
                     ip = item.get("ip") or ""
                     data = _serialize_discovery(
-                        item, ip in claimed, comp_map.get(ip, 0),
+                        item, _normalize_ip(ip) in claimed, comp_map.get(ip, 0),
                         port_map.get(ip, item.get("port_count") or 0),
                     )
                     writer.writerow([
@@ -1213,6 +1417,79 @@ def export_discovery_assets(
         media_type="text/csv; charset=utf-8",
         headers={"Content-Disposition": f"attachment; filename={quote(filename)}"},
     )
+
+
+# ============================================================================
+# 资产发现总览（按来源分门别类，替代原「发现/台账」双口径）
+# ============================================================================
+
+@router.get("/findings/overview", dependencies=[Depends(require_permission("asset_overview", "view"))])
+def findings_overview(db: Session = Depends(get_db)) -> dict:
+    """资产发现总览：只统计各来源同步来的原始数据，按来源/类型/在线状态分门别类。
+
+    口径说明：本接口不涉及「真资产」与「已入库/未入库」，所有行都是资产发现数据，
+    每行只标注来源平台，符合「以部门真资产为权威、发现数据为补充」的模型定位。
+    """
+    u = _discovery_subquery()
+    rows = db.execute(
+        select(
+            u.c.source.label("source"),
+            u.c.asset_type.label("asset_type"),
+            u.c.status.label("status"),
+            func.count().label("total"),
+        ).group_by(u.c.source, u.c.asset_type, u.c.status)
+    ).mappings().all()
+
+    source_agg: dict[str, dict] = {}
+    type_agg: dict[str, int] = {}
+    status_agg: dict[str, int] = {}
+    total = 0
+    for row in rows:
+        count = int(row["total"] or 0)
+        total += count
+        src = row["source"] or ""
+        bucket = source_agg.setdefault(
+            src,
+            {
+                "source": src,
+                "source_label": SOURCE_LABELS.get(src, src),
+                "total": 0,
+                "online": 0,
+                "offline": 0,
+                "unknown": 0,
+            },
+        )
+        bucket["total"] += count
+        status = row["status"] or "unknown"
+        if status in ("online", "offline"):
+            bucket[status] += count
+        else:
+            bucket["unknown"] += count
+        type_key = row["asset_type"] or ""
+        type_agg[type_key] = type_agg.get(type_key, 0) + count
+        status_agg[status] = status_agg.get(status, 0) + count
+
+    return {
+        "total": total,
+        "sources": sorted(source_agg.values(), key=lambda x: x["total"], reverse=True),
+        "types": [
+            {
+                "asset_type": key,
+                "asset_type_label": ASSET_TYPE_LABELS.get(key, key or "未知"),
+                "total": value,
+            }
+            for key, value in sorted(type_agg.items(), key=lambda x: x[1], reverse=True)
+        ],
+        "statuses": [
+            {
+                "status": key,
+                "status_label": STATUS_LABELS.get(key, "未知"),
+                "total": status_agg.get(key, 0),
+            }
+            for key in ("online", "offline", "unknown")
+        ],
+        "freshness": _freshness(db),
+    }
 
 
 # ============================================================================
@@ -1295,7 +1572,7 @@ def protection_terminals(
     return {"total": total, "page": page, "page_size": page_size, "items": items}
 
 
-@router.get("/protection/export", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/protection/export", dependencies=[Depends(require_permission("asset_list", "export"))])
 def export_protection(
     tab: str = Query("hosts", description="hosts/terminals"),
     keyword: str = Query("", max_length=128),
@@ -1392,33 +1669,43 @@ def asset_relations(
         }
 
     if tab == "databases":
-        qt = db.query(QingtengComponentAsset).filter(QingtengComponentAsset.source_type == "dbinfo")
-        jt = db.query(JiaotuAssetItem).filter(JiaotuAssetItem.module == "database")
-        if keyword:
-            like = f"%{keyword.strip()}%"
-            qt = qt.filter(QingtengComponentAsset.name.ilike(like))
-            jt = jt.filter(JiaotuAssetItem.name.ilike(like))
-        qt_rows = qt.order_by(QingtengComponentAsset.id.desc()).all()
-        jt_rows = jt.order_by(JiaotuAssetItem.id.desc()).all()
-        items = []
-        for r in qt_rows:
-            items.append({
-                "name": r.name or "", "version": r.version or "", "vendor": r.publisher or "",
-                "port": r.port or "", "ip": r.display_ip or "", "source": "青藤",
-            })
-        for r in jt_rows:
-            items.append({
-                "name": r.name or "", "version": r.version or "", "vendor": r.publisher or "",
-                "port": r.port or "", "ip": r.intranet_ip or "", "source": "椒图",
-            })
-        items.sort(key=lambda item: (item["name"], item["ip"], str(item["port"])))
-        total = len(items)
-        start = (page - 1) * page_size
+        like = f"%{keyword.strip()}%" if keyword else ""
+        qt_stmt = select(
+            cast(QingtengComponentAsset.name, Text).label("name"),
+            cast(QingtengComponentAsset.version, Text).label("version"),
+            cast(QingtengComponentAsset.publisher, Text).label("vendor"),
+            cast(QingtengComponentAsset.port, Text).label("port"),
+            cast(QingtengComponentAsset.display_ip, Text).label("ip"),
+            literal("青藤").label("source"),
+        ).where(QingtengComponentAsset.source_type == "dbinfo")
+        jt_stmt = select(
+            cast(JiaotuAssetItem.name, Text).label("name"),
+            cast(JiaotuAssetItem.version, Text).label("version"),
+            cast(JiaotuAssetItem.publisher, Text).label("vendor"),
+            cast(JiaotuAssetItem.port, Text).label("port"),
+            cast(JiaotuAssetItem.intranet_ip, Text).label("ip"),
+            literal("椒图").label("source"),
+        ).where(JiaotuAssetItem.module == "database")
+        if like:
+            qt_stmt = qt_stmt.where(QingtengComponentAsset.name.ilike(like))
+            jt_stmt = jt_stmt.where(JiaotuAssetItem.name.ilike(like))
+        db_view = union_all(qt_stmt, jt_stmt).subquery("asset_relations_databases")
+        total = db.execute(select(func.count()).select_from(db_view)).scalar_one()
+        rows = db.execute(
+            select(db_view)
+            .order_by(db_view.c.name, db_view.c.ip, db_view.c.port)
+            .offset((page - 1) * page_size)
+            .limit(page_size)
+        ).mappings().all()
         return {
             "total": total,
             "page": page,
             "page_size": page_size,
-            "items": items[start:start + page_size],
+            "items": [{
+                "name": row["name"] or "", "version": row["version"] or "",
+                "vendor": row["vendor"] or "", "port": row["port"] or "",
+                "ip": row["ip"] or "", "source": row["source"] or "",
+            } for row in rows],
         }
 
     if tab == "os":
@@ -1485,6 +1772,7 @@ def get_asset_center_detail(asset_id: str, db: Session = Depends(get_db)) -> dic
     if source == "qingteng":
         mac = _extract_mac(getattr(record, "network_cards", None))
     data = record.to_dict() if hasattr(record, "to_dict") else {}
+    claimed = _is_claimed(db, ip)
     return {
         "asset_id": asset_id,
         "source": source,
@@ -1503,7 +1791,7 @@ def get_asset_center_detail(asset_id: str, db: Session = Depends(get_db)) -> dic
         "mac": mac,
         "department": getattr(record, "user_department", "") or "",
         "owner": getattr(record, "charge_name", "") or "",
-        "claim_status": "claimed" if _is_claimed(db, ip) else "unclaimed",
-        "claim_status_label": "已认领" if _is_claimed(db, ip) else "待认领",
+        "claim_status": "claimed" if claimed else "unclaimed",
+        "claim_status_label": "已认领" if claimed else "待认领",
         "raw": data,
     }

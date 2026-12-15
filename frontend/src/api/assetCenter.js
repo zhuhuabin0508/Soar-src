@@ -40,6 +40,9 @@ export const assetCenterApi = {
   overview: () => request('/asset-center/overview'),
   options: () => request('/asset-center/options'),
 
+  // 资产发现总览：按来源/类型/在线状态分门别类，替代原「发现/台账」双口径
+  findingsOverview: () => request('/asset-center/findings/overview'),
+
   listAssets: (params) => request(`/asset-center/assets${buildQuery(params)}`),
   claimAssets: (assetIds, typeCode = 'host_asset') =>
     request('/asset-center/assets/claim', {
