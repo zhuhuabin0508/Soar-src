@@ -39,59 +39,33 @@ def reset_engine():
 def _build_engine(user):
     """构建一个 MCP HermesToolEngine（复用平台执行路径，与智能体同一套）。
 
-    安全策略：危险工具先不对外。用 ToolRegistryBuilder 构建工具清单，
-    过滤掉 danger_level=high 的工具（会改数据的写工具），只暴露安全工具
-    给 MCP 外部系统调用。
+    可用工具清单由 app.core.tools.mcp_catalog.mcp_tool_catalog() 统一给出：
+    同一口径同时供 MCP 服务端、管理接口 /mcp/tools 与前端状态卡使用，
+    避免各处各写一套 SQL 导致数字不一致。高危（high/critical）工具不对外。
     """
     from app.agent.hermes.tool_engine import HermesToolEngine
-    from app.core.tools.registry_builder import ToolRegistryBuilder
+    from app.core.tools.mcp_catalog import mcp_tool_catalog
     from app.database import SessionLocal
-    from app.models.tool import Tool
-    from sqlalchemy import or_
-
-    db = SessionLocal()
-    tools = (
-        db.query(Tool)
-        .filter(
-            Tool.enabled.is_(True),
-            or_(Tool.status.is_(None), Tool.status == "active"),
-            Tool.mcp_exposed.is_(True),
-        )
-        .all()
-    )
-    names = [t.name for t in tools]
-    # MCP 通用入口：暴露全部资产类型，使资产查询工具 search_assets 注册
     from app.models.asset import AssetTypeTemplate
 
+    db = SessionLocal()
+    # 唯一口径：对外可用清单由 mcp_catalog 给出（管理接口 /mcp/tools、前端
+    # 状态卡与 MCP 服务端共用同一份数字，不再各自写 SQL）。
+    catalog = mcp_tool_catalog(db, user)
+    safe_names = [t["name"] for t in catalog["available"]]
+    # MCP 通用入口：暴露全部资产类型，使资产查询工具 search_assets 注册
     asset_types = [
         t.code
         for t in db.query(AssetTypeTemplate)
         .order_by(AssetTypeTemplate.code)
         .all()
     ]
-    # 全量 agent：仅用于构建工具注册表，不落库、不参与业务
-    agent = SimpleNamespace(
-        id=0,
-        enabled_tools=names,
-        enabled_kbs=[],
-        enabled_asset_types=asset_types,
-        enabled_workflows=[],
-        enabled_devices=[],
-        tool_configs=None,
-    )
-    # 用 Builder 构建描述符，按危险等级过滤：high 不对外
-    builder = ToolRegistryBuilder(db, agent, user=user, user_id=getattr(user, "id", None))
-    descriptors = builder.build()
-    safe_names = [
-        n
-        for n, d in descriptors.items()
-        if (d.danger_level or "low").lower() != "high"
-    ]
     logger.info(
-        "MCP 工具过滤: 全部=%s, 安全暴露=%s, 危险不对外=%s",
-        len(descriptors),
-        len(safe_names),
-        len(descriptors) - len(safe_names),
+        "MCP 工具口径: 总数=%s, 对外可用=%s, 排除=%s, 原因=%s",
+        catalog["total"],
+        catalog["available_count"],
+        catalog["excluded_count"],
+        catalog["reason_counts"],
     )
     # 用安全名单构造 agent（enabled_tools 白名单过滤）
     safe_agent = SimpleNamespace(

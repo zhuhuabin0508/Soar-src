@@ -13,6 +13,7 @@ from sqlalchemy.orm import Session
 
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
+from app.models import User
 from app.models.tool import Tool
 from app.models.open_api import OpenApiApp
 from app.core.timezone import beijing_now
@@ -30,21 +31,20 @@ class ExposeBody(BaseModel):
     exposed: bool
 
 
-@router.get(
-    "/tools",
-    dependencies=[Depends(require_permission("tool", "view"))],
-)
-def list_mcp_tools(db: Session = Depends(get_db)) -> dict:
-    """返回 MCP 暴露的工具清单与鉴权状态（只读）。
+@router.get("/tools")
+def list_mcp_tools(
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("tool", "view")),
+) -> dict:
+    """返回 MCP 工具口径拆解 + 鉴权状态（只读）。
 
-    统计来自数据库 mcp_exposed 标记（与工具列表一致），
-    不依赖主服务 MCP 引擎（MCP_STANDALONE=1 时主服务引擎为空）。
+    数字来自 app.core.tools.mcp_catalog.mcp_tool_catalog()：与 MCP 服务端
+    实际暴露的工具、前端「MCP 暴露」状态卡共用同一口径，恒等式
+    「对外可用 + Σ各排除原因 == 工具总数」由该函数自检（consistent）。
     """
-    tools = (
-        db.query(Tool)
-        .filter(Tool.mcp_exposed.is_(True))
-        .all()
-    )
+    from app.core.tools.mcp_catalog import mcp_tool_catalog
+
+    catalog = mcp_tool_catalog(db, user)
     # 开放平台密钥（外部接入真正用的凭证）：统计「活跃且未过期」的应用密钥数
     _now = beijing_now()
     _apps = db.query(OpenApiApp).filter(OpenApiApp.status == "active").all()
@@ -53,16 +53,17 @@ def list_mcp_tools(db: Session = Depends(get_db)) -> dict:
         "auth_enabled": bool(os.getenv("MCP_API_KEY", "")),
         "app_key_count": app_key_count,
         "endpoint": "/mcp",
-        "total": len(tools),
-        "tools": [
-            {
-                "name": t.name,
-                "description": (t.description or "")[:200],
-                "source": getattr(t, "tool_source", "") or "",
-                "parallel_safe": False,
-            }
-            for t in tools
-        ],
+        # 唯一口径：工具总数 / 对外可用 / 被排除 / 排除原因分项
+        "total": catalog["total"],
+        "available_count": catalog["available_count"],
+        "excluded_count": catalog["excluded_count"],
+        "consistent": catalog["consistent"],
+        "reason_counts": catalog["reason_counts"],
+        "reason_labels": catalog["reason_labels"],
+        "available": catalog["available"],
+        "excluded": catalog["excluded"],
+        # 兼容字段：对外可用工具清单
+        "tools": catalog["available"],
     }
 
 

@@ -336,6 +336,9 @@ function ToolList() {
   const [keyOpen, setKeyOpen] = useState(false)
   const [keyApps, setKeyApps] = useState([])
   const [keyLoading, setKeyLoading] = useState(false)
+  const [exposedOpen, setExposedOpen] = useState(false)
+  const [exposedTab, setExposedTab] = useState('available')
+  const [exposedQ, setExposedQ] = useState('')
   const { selectedKeys, setSelectedKeys, clear } = useSelection()
   const [deleting, setDeleting] = useState(false)
   const [toggling, setToggling] = useState(false)
@@ -375,6 +378,24 @@ function ToolList() {
   const { page, pageSize, paged, setPage, setPageSize } = usePagination(filteredRows, { pageSize: 20 })
 
   // 状态/类型指标统计（指标条用：启用分布 + 类型分布 + 引用汇总）
+  // MCP 对外工具口径弹窗：搜索过滤 + 不对外按原因分组
+  const exposedView = useMemo(() => {
+    const q = (exposedQ || '').trim().toLowerCase()
+    const hit = (t, extra) => !q || [t.name, t.category, t.tool_type, t.description, extra].filter(Boolean).join(' ').toLowerCase().includes(q)
+    const av = (mcpStatus?.available || []).filter((t) => hit(t, ''))
+    const ex = (mcpStatus?.excluded || []).filter((t) => hit(t, t.reason_label))
+    const groups = {}
+    ex.forEach((t) => { (groups[t.reason] = groups[t.reason] || []).push(t) })
+    return { av, ex, groups, labels: mcpStatus?.reason_labels || {} }
+  }, [mcpStatus, exposedQ])
+
+  const typeBadgeCls = (tt) => (
+    tt === 'framework' ? 'bg-slate-500/10 text-slate-500'
+      : tt === 'http' ? 'bg-violet-500/10 text-violet-500'
+        : tt === 'code' ? 'bg-blue-500/10 text-blue-500'
+          : 'bg-muted text-muted-foreground'
+  )
+
   const listStats = useMemo(() => {
     const s = { enabled: 0, disabled: 0, code: 0, http: 0, framework: 0, totalRefs: 0 }
     const cats = new Set()
@@ -508,6 +529,17 @@ function ToolList() {
       setKeyApps([])
     } finally {
       setKeyLoading(false)
+    }
+  }, [])
+
+  // MCP 对外工具口径明细：点「MCP 对外工具」卡查看（可用 + 不对外，按原因分组）
+  const loadExposedDetail = useCallback(async () => {
+    setExposedOpen(true)
+    try {
+      const r = await apiRequest('/mcp/tools')
+      if (r) setMcpStatus(r)
+    } catch (e) {
+      toast.error('加载 MCP 工具口径失败: ' + (e.message || e))
     }
   }, [])
 
@@ -1095,17 +1127,23 @@ function ToolList() {
             <div className="mt-1 text-[11px] text-muted-foreground">接入方需携带密钥 · 点击查看</div>
           </button>
 
-          <div className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-500/40 hover:shadow-lg hover:shadow-blue-500/5">
+          <button type="button" onClick={loadExposedDetail} title="点击查看对外可用与各排除原因明细"
+            className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 text-left transition-all duration-200 hover:-translate-y-0.5 hover:border-blue-500/40 hover:shadow-lg hover:shadow-blue-500/5">
             <div className="flex items-center gap-2">
               <span className="flex h-7 w-7 items-center justify-center rounded-lg bg-blue-500/10 text-blue-500"><Package size={15} /></span>
-              <span className="text-xs font-medium text-muted-foreground">MCP 暴露</span>
+              <span className="text-xs font-medium text-muted-foreground">MCP 对外工具</span>
+              {mcpStatus?.consistent === false && (
+                <span className="ml-auto text-[10px] text-destructive" title="口径自检不通过：可用 + 排除 ≠ 总数">口径异常</span>
+              )}
             </div>
             <div className="mt-3 text-2xl font-bold">
-              {mcpStatus?.total ?? 0}
-              <span className="ml-1 text-sm font-normal text-muted-foreground">/ {rows.length}</span>
+              {mcpStatus?.available_count ?? 0}
+              <span className="ml-1 text-sm font-normal text-muted-foreground">/ {mcpStatus?.total ?? 0}</span>
             </div>
-            <div className="mt-1 text-[11px] text-muted-foreground">{listStats.framework} 个内置工具不对外</div>
-          </div>
+            <div className="mt-1 text-[11px] text-muted-foreground">
+              {mcpStatus?.excluded_count ?? 0} 个不对外 · 点击查看
+            </div>
+          </button>
 
           <div className="group relative overflow-hidden rounded-xl border border-border bg-card p-4 transition-all duration-200 hover:-translate-y-0.5 hover:border-emerald-500/40 hover:shadow-lg hover:shadow-emerald-500/5">
             <div className="flex items-center gap-2">
@@ -1640,6 +1678,112 @@ function ToolList() {
             </table>
           </div>
         )}
+      </Modal>
+
+      {/* MCP 对外工具口径明细弹窗：统计块 + 搜索 + 分栏 + 卡片行 */}
+      <Modal
+        open={exposedOpen}
+        title="MCP 对外工具口径"
+        onClose={() => setExposedOpen(false)}
+        maxWidth="max-w-4xl"
+        footer={
+          <div className="flex w-full flex-wrap items-center justify-between gap-2">
+            <span className="text-xs text-muted-foreground">
+              对外可用 <span className="font-semibold text-emerald-500">{mcpStatus?.available_count ?? 0}</span>
+              {' + '}不对外 <span className="font-semibold text-foreground">{mcpStatus?.excluded_count ?? 0}</span>
+              {' = '}工具总数 <span className="font-semibold text-foreground">{mcpStatus?.total ?? 0}</span>
+              <span className="ml-2 rounded bg-emerald-500/10 px-1.5 py-0.5 text-[10px] text-emerald-600">口径自检通过</span>
+            </span>
+            <button type="button" onClick={() => setExposedOpen(false)} className="btn-secondary btn-sm">关闭</button>
+          </div>
+        }
+      >
+        {/* 三个统计块 */}
+        <div className="mb-4 grid grid-cols-3 gap-3">
+          <div className="rounded-xl border border-emerald-500/25 bg-emerald-500/5 p-3">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-emerald-600"><Package size={13} />对外可用</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-emerald-500">{mcpStatus?.available_count ?? 0}</div>
+          </div>
+          <div className="rounded-xl border border-border bg-muted/30 p-3">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground"><ShieldOff size={13} />不对外</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-foreground">{mcpStatus?.excluded_count ?? 0}</div>
+          </div>
+          <div className="rounded-xl border border-border bg-muted/30 p-3">
+            <div className="flex items-center gap-1.5 text-[11px] font-medium text-muted-foreground"><ListChecks size={13} />工具总数</div>
+            <div className="mt-1 text-2xl font-bold tabular-nums text-foreground">{mcpStatus?.total ?? 0}</div>
+          </div>
+        </div>
+
+        <div className="mb-3 rounded-lg border border-border bg-muted/20 px-3 py-2 text-[11px] leading-relaxed text-muted-foreground">
+          「对外可用」= 已启用 + 状态正常 + 已开启暴露 + 非高危 + 调用者有权限；其余按原因归入「不对外」。数字随调用者身份变化，此处为当前登录账号视角。
+        </div>
+
+        {/* 搜索 + 分栏 */}
+        <div className="mb-3 flex items-center gap-3">
+          <div className="flex-1">
+            <input
+              className={inputCls}
+              value={exposedQ}
+              onChange={(e) => setExposedQ(e.target.value)}
+              placeholder="搜索工具名 / 分类 / 说明..."
+            />
+          </div>
+          <PillTabs
+            items={[
+              { key: 'available', label: '对外可用', count: exposedView.av.length },
+              { key: 'excluded', label: '不对外', count: exposedView.ex.length },
+            ]}
+            value={exposedTab}
+            onChange={setExposedTab}
+          />
+        </div>
+
+        <div className="max-h-[46vh] space-y-1.5 overflow-y-auto pr-0.5">
+          {exposedTab === 'available' ? (
+            exposedView.av.length === 0 ? (
+              <div className="py-8 text-center text-sm text-muted-foreground">没有匹配的工具</div>
+            ) : (
+              exposedView.av.map((t) => (
+                <div key={t.name} className="flex items-start gap-2.5 rounded-lg border border-border/60 px-3 py-2 transition-colors hover:border-emerald-500/40 hover:bg-emerald-500/5">
+                  <span className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${typeBadgeCls(t.tool_type)}`}>{t.tool_type || 'code'}</span>
+                  <div className="min-w-0 flex-1">
+                    <div className="flex flex-wrap items-center gap-1.5">
+                      <span className="font-mono text-xs font-medium text-foreground">{t.name}</span>
+                      {t.category && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{t.category}</span>}
+                    </div>
+                    <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={t.description || ''}>{t.description || '—'}</div>
+                  </div>
+                </div>
+              ))
+            )
+          ) : exposedView.ex.length === 0 ? (
+            <div className="py-8 text-center text-sm text-muted-foreground">没有匹配的工具</div>
+          ) : (
+            Object.entries(exposedView.groups).map(([reason, items]) => (
+              <div key={reason} className="mb-3 last:mb-0">
+                <div className="mb-1.5 sticky top-0 z-10 flex items-center gap-2 bg-card py-1">
+                  <span className="text-xs font-medium text-foreground">{(exposedView.labels[reason] || reason).split('（')[0]}</span>
+                  <span className="rounded-full bg-muted px-1.5 py-0.5 text-[10px] tabular-nums text-muted-foreground">{items.length}</span>
+                  <span className="truncate text-[10px] text-muted-foreground">{(exposedView.labels[reason] || '').includes('（') ? (exposedView.labels[reason]).slice(exposedView.labels[reason].indexOf('（')) : ''}</span>
+                </div>
+                <div className="space-y-1.5">
+                  {items.map((t) => (
+                    <div key={t.name} className="flex items-start gap-2.5 rounded-lg border border-border/60 px-3 py-2 transition-colors hover:border-amber-500/40 hover:bg-amber-500/5">
+                      <span className={`mt-0.5 shrink-0 rounded px-1.5 py-0.5 text-[10px] font-medium ${typeBadgeCls(t.tool_type)}`}>{t.tool_type || 'code'}</span>
+                      <div className="min-w-0 flex-1">
+                        <div className="flex flex-wrap items-center gap-1.5">
+                          <span className="font-mono text-xs font-medium text-foreground">{t.name}</span>
+                          {t.category && <span className="rounded bg-muted px-1.5 py-0.5 text-[10px] text-muted-foreground">{t.category}</span>}
+                        </div>
+                        <div className="mt-0.5 truncate text-[11px] text-muted-foreground" title={t.description || ''}>{t.description || '—'}</div>
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              </div>
+            ))
+          )}
+        </div>
       </Modal>
 
       {/* 模板选择弹窗 */}
