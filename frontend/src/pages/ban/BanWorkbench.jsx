@@ -1,7 +1,7 @@
 // 封禁工作台（已封禁 IP 模块）：状态筛选 + 来源标识 + 手动封禁 + 解封 + 删除/批量删除（ban_workflow:delete）
 // + CSV/Excel 导入（仅入库待同步）+ 同步安博通封禁（单条/批量，资产匹配预览后确认）
 // + 导出（全部/当前筛选/选中 + 字段选择）
-// 详情含封禁方案、智能体研判结论、审批记录、关联告警（点击跳转告警列表按 IP 过滤）
+// 详情含封禁方案、智能体研判结论、审批记录、关联告警（点击跳转安全告警分析按 IP 过滤）
 import { useState, useEffect, useCallback, useRef } from 'react'
 import { useNavigate } from 'react-router-dom'
 import {
@@ -62,7 +62,8 @@ const EXPORT_FIELDS = [
   { key: 'ip', label: 'IP地址' }, { key: 'ban_level', label: '封禁等级' },
   { key: 'ban_duration_days', label: '封禁时长(天)' }, { key: 'is_permanent', label: '是否永久' },
   { key: 'reason', label: '封禁原因' }, { key: 'region', label: '归属地区' },
-  { key: 'ban_source', label: '封禁方式' }, { key: 'status', label: '当前状态' },
+  { key: 'ban_source', label: '封禁方式' }, { key: 'ban_operator', label: '操作人' },
+  { key: 'status', label: '当前状态' },
   { key: 'created_at', label: '开始封禁时间' }, { key: 'expire_time', label: '解封时间' },
   { key: 'ban_device', label: '封堵设备' }, { key: 'record_id', label: '封禁工具记录' },
 ]
@@ -903,6 +904,10 @@ export default function BanWorkbench({ embedded = false }) {
       render: (r) => <Badge variant={SOURCE_VARIANT[r.ban_source] || 'neutral'}>{r.ban_source_label || r.ban_source || '--'}</Badge>,
     },
     {
+      key: 'ban_operator', header: '操作人', width: '100px',
+      render: (r) => <span className="block max-w-[90px] truncate text-muted-foreground" title={r.ban_operator}>{r.ban_operator || '--'}</span>,
+    },
+    {
       key: 'ban_device', header: '封堵设备', width: '110px',
       render: (r) => <span className="block max-w-[100px] truncate text-muted-foreground" title={r.ban_device}>{r.ban_device || '--'}</span>,
     },
@@ -1088,9 +1093,9 @@ export default function BanWorkbench({ embedded = false }) {
                 />
               </label>
               <label className="flex flex-col gap-1">
-                <span className="text-xs text-muted-foreground">解封操作人</span>
+                <span className="text-xs text-muted-foreground">操作人</span>
                 <SearchInput
-                  placeholder="输入操作人"
+                  placeholder="输入封禁/解封操作人"
                   value={draftFilters.operator}
                   onChange={(v) => setDraft('operator', v)}
                   onClear={() => setDraft('operator', '')}
@@ -1239,6 +1244,7 @@ export default function BanWorkbench({ embedded = false }) {
               <div className="grid grid-cols-2 gap-x-6 gap-y-2.5 rounded-lg border border-border bg-muted/50 p-3.5 text-sm lg:grid-cols-3">
                 <div><span className="text-muted-foreground">状态：</span><Badge variant={STATUS_VARIANT[t.status] || 'neutral'}>{t.status_label}</Badge></div>
                 <div><span className="text-muted-foreground">封禁方式：</span><Badge variant={SOURCE_VARIANT[t.ban_source] || 'neutral'}>{t.ban_source_label || t.ban_source || '--'}</Badge></div>
+                <div><span className="text-muted-foreground">封禁操作人：</span><span className="font-medium text-foreground">{t.ban_operator || '--'}</span></div>
                 <div><span className="text-muted-foreground">风险等级：</span><Badge variant={riskVariant(t.risk_level)}>{t.risk_level || '未知'}</Badge></div>
                 <div><span className="text-muted-foreground">封禁等级：</span><span className="font-medium text-foreground">{LEVEL_LABELS[t.ban_level] || t.ban_level || '--'}</span></div>
                 <div><span className="text-muted-foreground">封禁时长：</span><span className="font-medium text-foreground">{fmtDuration(t.ban_duration, t.is_permanent)}</span></div>
@@ -1307,9 +1313,9 @@ export default function BanWorkbench({ embedded = false }) {
                 <span className="text-xs font-semibold text-muted-foreground">关联告警（{t.related_alerts?.length || 0}）</span>
                 <button
                   className="flex items-center gap-1 text-xs text-primary transition hover:underline"
-                  onClick={() => { if (!guardNavPermission('alert', 'view', '告警列表')) return; navigate(`/alerts?keyword=${encodeURIComponent(t.ip)}`) }}
+                  onClick={() => { if (!guardNavPermission('alert', 'view', '安全告警分析')) return; navigate(`/alerts?keyword=${encodeURIComponent(t.ip)}`) }}
                 >
-                  <ExternalLink className="h-3 w-3" /> 跳转告警列表
+                  <ExternalLink className="h-3 w-3" /> 跳转安全告警分析
                 </button>
               </div>
               {(t.related_alerts || []).length === 0 ? (

@@ -7,6 +7,7 @@
   → 创建 workflow_instance → 引擎执行
 - 熔断：连续 10 个实例在智能体节点失败 → 暂停触发并通知运营，人工恢复
 """
+import hashlib
 import json
 import logging
 import queue
@@ -43,6 +44,57 @@ _RATE_LIMIT_KEY = "workflow_instance_rate_limit"
 _DEFAULT_RATE_LIMIT = 20
 _last_throttle_notify: Optional[Any] = None
 
+# 仅研判模式配置键：开启后智能体节点完成即结束，不进入封禁/审批分支
+_ANALYSIS_ONLY_KEY = "ban_workflow_analysis_only"
+
+# 旧「仅分析」触发规则名：新告警综合分析智能体上线后自动停用，避免双跑
+LEGACY_ANALYSIS_RULE_NAME = "全部告警自动研判（仅分析）"
+# 一次性标记：旧规则只在升级后首次启动时停用，之后管理员可自行重新启用
+LEGACY_ANALYSIS_RULE_DONE_KEY = "workflow.legacy_analysis_rule_disabled"
+
+
+def disable_legacy_analysis_rule(db: Session) -> int:
+    """停用旧「全部告警自动研判（仅分析）」规则，返回变更条数。
+
+    仅在告警综合分析自动触发（``ALERT_COMPREHENSIVE_AUTO_ENABLED``）开启时执行，
+    且每个库只执行一次（SystemConfig 一次性标记）：管理员之后重新启用该规则，
+    不会在下次启动时被再次停用。
+    幂等：已执行过、已停用或不存在时返回 0；只按名称精确匹配，不影响其他触发规则。
+    """
+    if not bool(getattr(settings, "ALERT_COMPREHENSIVE_AUTO_ENABLED", True)):
+        return 0
+    if db.query(SystemConfig).filter(SystemConfig.key == LEGACY_ANALYSIS_RULE_DONE_KEY).first() is not None:
+        return 0
+    changed = (
+        db.query(WorkflowTriggerRule)
+        .filter(
+            WorkflowTriggerRule.rule_name == LEGACY_ANALYSIS_RULE_NAME,
+            WorkflowTriggerRule.status == "enabled",
+        )
+        .update({"status": "disabled"}, synchronize_session=False)
+    )
+    db.add(SystemConfig(
+        key=LEGACY_ANALYSIS_RULE_DONE_KEY,
+        value="1",
+        description="旧告警「仅分析」触发规则已完成一次性停用（由告警综合分析替代）",
+    ))
+    db.commit()
+    if changed:
+        logger.info(
+            "已停用旧告警研判触发规则「%s」: %s 条（由告警综合分析智能体替代）",
+            LEGACY_ANALYSIS_RULE_NAME,
+            changed,
+        )
+    return int(changed or 0)
+
+
+def is_analysis_only(db: Session) -> bool:
+    """是否启用「仅研判」模式（默认关闭，SystemConfig 可配）。"""
+    cfg = db.query(SystemConfig).filter(SystemConfig.key == _ANALYSIS_ONLY_KEY).first()
+    if cfg is None:
+        return False
+    return str(cfg.value or "").strip().lower() in ("1", "true", "yes", "on")
+
 
 # ======================================================================
 # 事件发布（入库主流程调用，必须永不抛错）
@@ -62,6 +114,43 @@ def publish_alert_ingested(fields: dict[str, Any]) -> None:
         })
     except Exception:  # noqa: BLE001
         logger.exception("alert.ingested 事件发布失败（不影响入库）")
+
+    # 告警综合分析（安全GPT分析）：独立 Celery 任务，替代旧「仅分析」工作流
+    try:
+        if bool(getattr(settings, "ALERT_COMPREHENSIVE_AUTO_ENABLED", True)):
+            from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
+
+            analyze_alert_comprehensive.delay(fields.get("id"), trigger_source="alert_ingested")
+    except Exception:  # noqa: BLE001
+        logger.exception("告警综合分析任务投递失败（不影响入库）")
+
+
+# 合并告警新增源 IP 的封禁触发开关。
+# 封禁目标由工作流「事件触发」节点确定（nodes/event_trigger.py）：普通实例取告警 src_ip
+# 的首个公网 IP；合并进来的源 IP（实例幂等键为「告警 uuid#源 IP」）处置该源 IP 本身。
+MERGED_SRC_IP_TRIGGER_ENABLED = True
+
+
+def publish_merged_src_ips(alert_id: Any, alert_uuid: Any, src_ips: list) -> None:
+    """合并入库的告警新增了源 IP：逐个投递封禁触发事件（不投递综合分析）。
+
+    告警合并不产生新告警行，也就没有 alert.ingested 入库事件；合并进来的新源 IP
+    由 Normalizer 在合并提交后调用本函数补投。实例幂等键为「告警 uuid#源 IP」
+    （alert_uuid 唯一约束兜底）：同一告警的同一源 IP 至多一个实例，重复合并
+    不会重复触发。发布失败只记日志。
+    """
+    if not MERGED_SRC_IP_TRIGGER_ENABLED:
+        return
+    for src_ip in src_ips or []:
+        try:
+            _event_queue.put({
+                "alert_id": alert_id,
+                "alert_uuid": alert_uuid,
+                "src_ip": src_ip,
+                "merged_src_ip": src_ip,
+            })
+        except Exception:  # noqa: BLE001
+            logger.exception("合并源 IP 的封禁触发事件发布失败（不影响入库）")
 
 
 # ======================================================================
@@ -199,13 +288,16 @@ def _first_ip(src_ip: Any) -> str:
     return s
 
 
-def _in_cooldown(db: Session, alert: AlertEvent, cooldown_minutes: int) -> bool:
-    """同一源 IP 冷却期内是否已有触发实例（按告警 occur_timestamp 判断）。"""
+def _in_cooldown(db: Session, alert: AlertEvent, cooldown_minutes: int, src_ip: str = "") -> bool:
+    """同一源 IP 冷却期内是否已有触发实例（按告警 occur_timestamp 判断）。
+
+    ``src_ip`` 缺省取告警 src_ip 的首个 IP；合并进来的源 IP 传入该 IP 本身。
+    """
     since = (alert.occur_timestamp or beijing_now()) - timedelta(minutes=cooldown_minutes)
     row = (
         db.query(WorkflowInstance.id)
         .join(AlertEvent, AlertEvent.id == WorkflowInstance.alert_id)
-        .filter(WorkflowInstance.src_ip == _first_ip(alert.src_ip))
+        .filter(WorkflowInstance.src_ip == (src_ip or _first_ip(alert.src_ip)))
         .filter(AlertEvent.occur_timestamp >= since)
         .filter(AlertEvent.occur_timestamp < alert.occur_timestamp)
         .first()
@@ -287,12 +379,34 @@ def _process_event(event: dict[str, Any]) -> None:
         alert = db.query(AlertEvent).filter(AlertEvent.id == event.get("alert_id")).first()
         if alert is None:
             return
+        # 合并进来的源 IP（合并不产生新告警行，事件由 publish_merged_src_ips 投递）：
+        # 实例幂等键取「告警 uuid#源 IP」，处置目标为该源 IP；普通入库事件仍按告警 uuid 幂等
+        merged_ip = str(event.get("merged_src_ip") or "")
+        # 时效保护：积压的历史告警不再研判，保证新告警及时分析
+        #（合并源 IP 事件在合并时才产生，不按所属告警的入库时间判断）
+        max_age = int(getattr(settings, "WORKFLOW_TRIGGER_MAX_ALERT_AGE_MINUTES", 30) or 30)
+        stale = bool(alert.created_at) and (
+            alert.created_at < beijing_now() - timedelta(minutes=max_age)
+        )
+        if stale and not merged_ip:
+            logger.info("告警超过研判时效(%s 分钟)，跳过触发: alert=%s", max_age, alert.id)
+            write_audit(db, action="workflow_trigger_skipped", resource_type="alert_event",
+                        resource_id=alert.id, detail={"reason": "stale", "max_age_minutes": max_age})
+            return
         # 幂等兜底：同 alert_uuid 已有实例则跳过
+        inst_uuid = alert.uuid
+        src_ip = _first_ip(alert.src_ip)
+        if merged_ip:
+            # alert_uuid 列上限 128：超长时源 IP 改用摘要，保证键唯一且不超长
+            inst_uuid = f"{alert.uuid}#{merged_ip}"
+            if len(inst_uuid) > 128:
+                inst_uuid = f"{alert.uuid[:80]}#{hashlib.sha256(merged_ip.encode()).hexdigest()[:47]}"
+            src_ip = merged_ip
         exists = db.query(WorkflowInstance.id).filter(
-            WorkflowInstance.alert_uuid == alert.uuid,
-        ).first() if alert.uuid else None
+            WorkflowInstance.alert_uuid == inst_uuid,
+        ).first() if inst_uuid else None
         if exists:
-            logger.debug("重复 alert_uuid 跳过触发: %s", alert.uuid)
+            logger.debug("重复 alert_uuid 跳过触发: %s", inst_uuid)
             return
 
         # 熔断暂停：不创建新实例
@@ -306,9 +420,8 @@ def _process_event(event: dict[str, Any]) -> None:
         if rule is None:
             return
 
-        src_ip = _first_ip(alert.src_ip)
         # 冷却期检查
-        if _in_cooldown(db, alert, rule.cooldown_minutes or 60):
+        if _in_cooldown(db, alert, rule.cooldown_minutes or 60, src_ip):
             logger.info("冷却期内跳过触发: ip=%s rule=%s", src_ip, rule.rule_name)
             write_audit(db, action="workflow_trigger_skipped", resource_type="alert_event",
                         resource_id=alert.id, detail={"reason": "cooldown", "ip": src_ip, "rule": rule.rule_name})
@@ -327,7 +440,7 @@ def _process_event(event: dict[str, Any]) -> None:
 
         instance = WorkflowInstance(
             alert_id=alert.id,
-            alert_uuid=alert.uuid,
+            alert_uuid=inst_uuid,
             src_ip=src_ip,
             strategy_id=alert.strategy_id,
             trigger_rule_id=rule.id,
@@ -339,7 +452,7 @@ def _process_event(event: dict[str, Any]) -> None:
         except IntegrityError:
             # alert_uuid 唯一索引兜底（并发幂等）
             db.rollback()
-            logger.info("alert_uuid 唯一索引拦截重复触发: %s", alert.uuid)
+            logger.info("alert_uuid 唯一索引拦截重复触发: %s", inst_uuid)
             return
 
         write_audit(db, action="workflow_trigger", resource_type="workflow_instance",

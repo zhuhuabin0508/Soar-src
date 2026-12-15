@@ -636,7 +636,8 @@ function ApprovalCenter() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       {/* 顶部标题栏：页面名 + 待办快捷入口 chips + 刷新 */}
-      <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="shrink-0 border-b border-border bg-card">
+        <div className="flex items-center justify-between gap-4 px-6 py-4">
         <div className="flex min-w-0 flex-wrap items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">工作台</h1>
           {!loading && tab === 'all' && (
@@ -693,11 +694,8 @@ function ApprovalCenter() {
             刷新
           </button>
         </div>
-      </header>
-
-      <div className="flex-1 min-w-0 overflow-y-auto p-6">
-        {/* Tab 导航栏：胶囊式 + tabular-nums 计数徽标 */}
-        <div className="mb-4">
+        </div>
+        <div className="px-6 pb-4">
           <PillTabs
             items={[
               {
@@ -724,6 +722,9 @@ function ApprovalCenter() {
             onChange={switchTab}
           />
         </div>
+      </header>
+
+      <div className="flex-1 min-w-0 overflow-y-auto p-6">
 
         {/* ====== 审批中心 Tab：统一审批（封禁工单 + 工作流人工审批） ====== */}
         {tab === 'approval' || ((tab === 'banned' || tab === 'blacklist' || tab === 'whitelist') && !canViewBan) ? (

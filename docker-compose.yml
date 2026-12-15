@@ -57,6 +57,45 @@ services:
         ipv4_address: 172.19.0.2
     restart: unless-stopped
 
+  # 单节点 Kafka（KRaft，无 ZooKeeper）：供「Kafka 消费」接收器接入
+  # 容器内地址 kafka:9092（接收器 bootstrap 填这个）；
+  # 其它系统/宿主机走 EXTERNAL 监听：<KAFKA_ADVERTISE_HOST>:19092
+  kafka:
+    image: apache/kafka:3.9.0
+    container_name: soar-kafka
+    environment:
+      CLUSTER_ID: 4L6g3nShT-eMCtK--X86sw
+      KAFKA_NODE_ID: 1
+      KAFKA_PROCESS_ROLES: broker,controller
+      KAFKA_CONTROLLER_QUORUM_VOTERS: 1@kafka:9093
+      KAFKA_CONTROLLER_LISTENER_NAMES: CONTROLLER
+      KAFKA_INTER_BROKER_LISTENER_NAME: INTERNAL
+      KAFKA_LISTENERS: INTERNAL://:9092,EXTERNAL://:19092,CONTROLLER://:9093
+      KAFKA_ADVERTISED_LISTENERS: INTERNAL://kafka:9092,EXTERNAL://${KAFKA_ADVERTISE_HOST:-localhost}:19092
+      KAFKA_LISTENER_SECURITY_PROTOCOL_MAP: INTERNAL:PLAINTEXT,EXTERNAL:PLAINTEXT,CONTROLLER:PLAINTEXT
+      # 单节点：所有内部 topic 单副本；允许自动建 topic 便于快速接入
+      KAFKA_OFFSETS_TOPIC_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_REPLICATION_FACTOR: 1
+      KAFKA_TRANSACTION_STATE_LOG_MIN_ISR: 1
+      KAFKA_GROUP_INITIAL_REBALANCE_DELAY_MS: 0
+      KAFKA_AUTO_CREATE_TOPICS_ENABLE: "true"
+      KAFKA_LOG_DIRS: /var/lib/kafka/data
+      TZ: Asia/Shanghai
+    volumes:
+      - kafka_data:/var/lib/kafka/data
+    ports:
+      # 对局域网开放（Windows 防火墙需放行 TCP 19092）
+      - "19092:19092"
+    healthcheck:
+      test: ["CMD-SHELL", "/opt/kafka/bin/kafka-broker-api-versions.sh --bootstrap-server localhost:9092 >/dev/null 2>&1"]
+      interval: 10s
+      timeout: 5s
+      retries: 10
+      start_period: 30s
+    networks: [soar-net]
+    restart: unless-stopped
+    mem_limit: 1g
+
   backend-dev:
     image: soar-backend:latest
     container_name: soar-backend-dev
@@ -90,6 +129,8 @@ services:
       HTTP_PROXY: ${OUTBOUND_HTTP_PROXY-http://172.19.0.1:8999}
       HTTPS_PROXY: ${OUTBOUND_HTTPS_PROXY-http://172.19.0.1:8999}
       NO_PROXY: ${OUTBOUND_NO_PROXY-localhost,127.0.0.1,postgres,redis}
+      # 测绘设备代理（可选）：SOAR 服务器无法直连内网测绘平台时配置
+      FOEYE3_PROXY: ${OUTBOUND_FOEYE3_PROXY:-}
       PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@${POSTGRES_HOST:-172.19.0.3}:5432/${POSTGRES_DB:-soar}
       DB_USER: ${POSTGRES_USER:-postgres}
@@ -125,6 +166,9 @@ services:
       WORKFLOW_TRIGGER_CONCURRENCY: ${WORKFLOW_TRIGGER_CONCURRENCY:-2}
       # 0=不限制在途数（低频封禁优先保证下发成功）；风暴期可改为 12 等
       WORKFLOW_INFLIGHT_LIMIT: ${WORKFLOW_INFLIGHT_LIMIT:-0}
+      # 告警默认自动合并：同攻击手法 + 同目标（忽略源 IP / 源端口）
+      ALERT_AUTO_MERGE_ENABLED: ${ALERT_AUTO_MERGE_ENABLED:-true}
+      ALERT_AUTO_MERGE_WINDOW_MINUTES: ${ALERT_AUTO_MERGE_WINDOW_MINUTES:-30}
       # 卡死时输出 C 层/全线程堆栈，便于定位阻塞点
       PYTHONFAULTHANDLER: "1"
       # ===== XDR 开放性 OpenAPI（query_xdr_openapi 工具使用；真实值在 .env.dev）=====
@@ -233,8 +277,25 @@ services:
       - ./backend/app:/app/app
       # IP地址库等异步导入任务需读取 backend 保存的上传文件（uploads 卷共享）
       - uploads:/app/uploads
+      # 定时备份任务在 Worker 中执行，需写入 backend 的备份目录（backups 卷共享）
+      - backups:/app/backups
     environment:
       PATH: /usr/local/bin:/usr/bin:/bin:/usr/local/sbin:/usr/sbin:/sbin
+      # 出站代理：与 backend-dev 保持一致。镜像内烘焙的是 http://127.0.0.1:8999，
+      # 在容器内指向自身会直接连接失败（威胁情报等 HTTP 工具报 All connection attempts failed），
+      # 必须覆盖为宿主机代理地址。
+      HTTP_PROXY: ${OUTBOUND_HTTP_PROXY-http://172.19.0.1:8999}
+      HTTPS_PROXY: ${OUTBOUND_HTTPS_PROXY-http://172.19.0.1:8999}
+      NO_PROXY: ${OUTBOUND_NO_PROXY-localhost,127.0.0.1,postgres,redis}
+      # 测绘设备代理（可选）：SOAR 服务器无法直连内网测绘平台时配置
+      FOEYE3_PROXY: ${OUTBOUND_FOEYE3_PROXY:-}
+      # 与 backend-dev 一致的数据库连接参数（pg_dump / psql 使用）：定时备份在本 Worker
+      # 中执行，缺少这些变量时导出命令会连到容器自身而不是数据库
+      DB_USER: ${POSTGRES_USER:-postgres}
+      DB_PASSWORD: ${POSTGRES_PASSWORD}
+      DB_HOST: ${POSTGRES_HOST:-172.19.0.3}
+      DB_PORT: 5432
+      DB_NAME: ${POSTGRES_DB:-soar}
       DATABASE_URL: postgresql+psycopg2://${POSTGRES_USER:-postgres}:${POSTGRES_PASSWORD}@${POSTGRES_HOST:-172.19.0.3}:5432/${POSTGRES_DB:-soar}
       REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
       CELERY_BROKER_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
@@ -343,5 +404,8 @@ volumes:
   backups:
     external: true
     name: soaragent_backups
+  # Kafka 数据（固定 name，避免 compose 项目名变化导致重建丢数据）
+  kafka_data:
+    name: soaragent_kafka_data
   # frontend node_modules 匿名卷（隔离 Windows/容器两种平台的依赖）
   frontend_node_modules:

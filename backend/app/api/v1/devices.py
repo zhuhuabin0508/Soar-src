@@ -229,6 +229,16 @@ def _test_device_connection(device: Device) -> tuple[bool, int | None, int | Non
             return True, 200, info.get("latency_ms"), None, "online"
         except Exception as exc:  # noqa: BLE001
             return False, None, None, f"{type(exc).__name__}: {exc}", "abnormal"
+
+    # 内网资产测绘（Foeye3）：验证 Api-Token 并返回资产 / 端口总数
+    if auth_type == "foeye3":
+        try:
+            from app.core.foeye3_asset_sync import test_foeye3_connection
+
+            info = test_foeye3_connection(device, timeout=timeout, verify=verify)
+            return True, 200, info.get("latency_ms"), None, "online"
+        except Exception as exc:  # noqa: BLE001
+            return False, None, None, f"{type(exc).__name__}: {exc}", "abnormal"
     # none/oauth2/mtls: 此处仅做基础连通性探测，不附加复杂认证
 
     candidates = [f"{base_url}/health", base_url]
@@ -284,6 +294,22 @@ def _ensure_jiaotu_actions(db: Session, device: Device) -> None:
         ensure_jiaotu_actions(db, [device.id])
     except Exception as exc:  # noqa: BLE001
         logger.warning("椒图内置动作初始化失败（忽略）: %s", exc)
+        try:
+            db.rollback()
+        except Exception:  # noqa: BLE001
+            pass
+
+
+def _ensure_foeye3_actions(db: Session, device: Device) -> None:
+    """测绘设备保存后幂等补齐只读动作包（失败不影响设备保存）。"""
+    if device.auth_type != "foeye3":
+        return
+    try:
+        from app.core.foeye3_actions import ensure_foeye3_actions
+
+        ensure_foeye3_actions(db, [device.id])
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("测绘内置动作初始化失败（忽略）: %s", exc)
         try:
             db.rollback()
         except Exception:  # noqa: BLE001
@@ -430,6 +456,7 @@ def create_device(
     # 天擎设备：自动补齐 ODP 只读动作包，新建后即可在设备详情测试/编排
     _ensure_tianqing_actions(db, device)
     _ensure_jiaotu_actions(db, device)
+    _ensure_foeye3_actions(db, device)
     logger.info("设备已创建: id=%s", device.id)
     log_audit(
         db,
@@ -493,6 +520,7 @@ def update_device(
     # 天擎设备：保存后幂等补齐 ODP 只读动作包（编辑凭据/地址不影响已有动作）
     _ensure_tianqing_actions(db, device)
     _ensure_jiaotu_actions(db, device)
+    _ensure_foeye3_actions(db, device)
     logger.info("设备已更新: id=%s", device.id)
     log_audit(
         db,

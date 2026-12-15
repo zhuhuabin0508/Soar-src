@@ -350,7 +350,7 @@ function NotificationCenter() {
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
       {/* 顶部标题栏 */}
-      <header className="flex flex-wrap items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="flex flex-wrap items-center justify-between gap-4 bg-card px-6 py-4">
         <div className="min-w-0">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">通知中心</h1>
         </div>

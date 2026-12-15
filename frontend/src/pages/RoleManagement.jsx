@@ -17,12 +17,13 @@ import { useUnsavedChanges } from '../hooks/useUnsavedChanges'
 
 // 后端 /roles/modules 未及时热更新时，仍保证矩阵能画出这些行
 const LOCAL_MODULE_FALLBACK = {
-  asset_discovery: ['view', 'edit', 'delete'],
+  asset_discovery: ['view', 'edit', 'import', 'export'],
   asset_department: ['view', 'edit', 'delete', 'import', 'export'],
   bigscreen: ['view'],
   bigscreen2: ['view'],
   ticket_monitor: ['view'],
   open_api: ['view', 'edit'],
+  alert_ops_rule: ['view', 'edit'],
   file_receive: ['view', 'download', 'delete', 'manage'],
   org: ['view', 'edit'],
 }
@@ -33,10 +34,17 @@ const LOCAL_MODULE_LABELS = {
   bigscreen2: '盾立方指挥大屏',
   ticket_monitor: '工单监控大屏',
   open_api: 'API开放',
+  alert_ops_rule: '运营规则',
   file_receive: '文件接收',
   org: '组织架构',
 }
 const LOCAL_ACTION_LABELS = {}
+
+// 页面只读依赖：勾选左侧模块的查看权限时，自动带出支撑页面所需的只读模块，
+// 避免账号能进页面、但页面依赖的统计/模板接口 403。
+const MODULE_VIEW_DEPENDENCIES = {
+  asset_list: ['asset_overview', 'asset_templates'],
+}
 
 function mergeModuleDef(modData) {
   const modules = { ...LOCAL_MODULE_FALLBACK, ...(modData?.modules || {}) }
@@ -71,32 +79,32 @@ const MODULE_GROUPS = [
   {
     key: 'workspace',
     label: '运营中心',
-    modules: ['dashboard', 'bigscreen', 'bigscreen2', 'approval', 'ban_workflow', 'chat'],
+    modules: ['dashboard', 'bigscreen', 'bigscreen2', 'approval', 'chat', 'ban_workflow'],
   },
   {
     key: 'orchestration',
-    label: '智能体编排',
+    label: '工作室',
     modules: ['agent', 'workflow_list', 'workflow_editor', 'skill', 'tool', 'knowledge_base'],
+  },
+  {
+    key: 'threat',
+    label: '威胁分析',
+    modules: ['alert', 'alert_ops_rule'],
   },
   {
     key: 'resources',
     label: '资源管理',
-    modules: ['asset_overview', 'asset_list', 'asset_templates', 'asset_discovery', 'report', 'ip_library', 'deliverable'],
+    modules: ['asset_overview', 'asset_list', 'asset_templates', 'asset_discovery', 'deliverable', 'ip_library', 'report'],
   },
   {
     key: 'operations',
     label: '运营管理',
-    modules: ['duty_member', 'duty_schedule', 'duty_leave', 'duty_log', 'duty_dashboard', 'file_receive'],
-  },
-  {
-    key: 'ticket',
-    label: '工单',
-    modules: ['ticket', 'ticket_monitor', 'ticket_config'],
+    modules: ['duty_member', 'duty_schedule', 'duty_leave', 'duty_log', 'duty_dashboard', 'ticket', 'ticket_monitor', 'ticket_config', 'file_receive'],
   },
   {
     key: 'config',
     label: '连接配置',
-    modules: ['llm_config', 'device', 'strategy', 'alert', 'alert_rule', 'monitor'],
+    modules: ['llm_config', 'device', 'strategy', 'alert_rule', 'monitor'],
   },
   {
     key: 'monitor',
@@ -111,7 +119,7 @@ const MODULE_GROUPS = [
 ]
 
 // 所有动作列表（用于表头）
-const ALL_ACTIONS = ['view', 'edit', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'download', 'manage']
+const ALL_ACTIONS = ['view', 'edit', 'delete', 'execute', 'approve', 'export', 'import', 'publish', 'handle', 'pause', 'score', 'download', 'manage']
 
 // 检查是否拥有全部权限
 function hasAllPermissions(permissions, moduleDef) {
@@ -581,6 +589,20 @@ function RoleManagement() {
     setEditOpen(true)
   }
 
+  // 勾选页面模块的查看权限时，自动补齐其只读依赖模块（如资产清单依赖总览与模板）
+  const withViewDependencies = (permissions, moduleName, action, willSelect, nextActions) => {
+    const nextPermissions = { ...permissions, [moduleName]: nextActions }
+    if (!willSelect || action !== 'view') return nextPermissions
+    for (const dep of MODULE_VIEW_DEPENDENCIES[moduleName] || []) {
+      const depActions = nextPermissions[dep] || []
+      if (!((moduleDef.modules || {})[dep] || []).includes('view')) continue
+      if (!depActions.includes('view')) {
+        nextPermissions[dep] = [...depActions, 'view']
+      }
+    }
+    return nextPermissions
+  }
+
   // 切换某个模块的某个动作（含权限依赖：勾选 edit/delete/execute/approve 时自动勾选 view）
   const togglePermission = (moduleName, action) => {
     setForm((prev) => {
@@ -605,7 +627,7 @@ function RoleManagement() {
       }
       return {
         ...prev,
-        permissions: { ...prev.permissions, [moduleName]: nextActions },
+        permissions: withViewDependencies(prev.permissions, moduleName, action, willSelect, nextActions),
       }
     })
     setDirty(true)
@@ -614,10 +636,13 @@ function RoleManagement() {
   const setModuleAll = (moduleName, actions, selectAll) => {
     setForm((prev) => ({
       ...prev,
-      permissions: {
-        ...prev.permissions,
-        [moduleName]: selectAll ? [...actions] : [],
-      },
+      permissions: withViewDependencies(
+        prev.permissions,
+        moduleName,
+        'view',
+        selectAll,
+        selectAll ? [...actions] : [],
+      ),
     }))
     setDirty(true)
   }

@@ -182,6 +182,13 @@ def _build_request(
         # 提前报清晰错误，避免把空凭据发给设备换来难以定位的 401
         if not auth[0] or not auth[1]:
             raise ValueError("设备 basic 认证凭据为空（未配置或解密失败，请检查设备账号密码配置）")
+    elif auth_type == "foeye3":
+        # 测绘平台认证：Api-Token 直接放请求头，不走 Bearer
+        token = decrypt_device_secret(device.api_key or "").strip()
+        if not token:
+            raise ValueError("设备未配置测绘平台 Api-Token（未配置或解密失败）")
+        headers["Api-Token"] = token
+        headers["Accept"] = "application/json"
     # none: 不添加认证
 
     # 4) 请求体
@@ -582,14 +589,16 @@ def execute_device_action(
         return {"success": False, "status_code": None, "response_body": None,
                 "error": str(exc), "latency_ms": 0}
     start = _time.perf_counter()
-    # 若调用方未显式传超时，则用设备配置，缺省 30
-    timeout = timeout if timeout is not None else (device.timeout or 30)
-    verify = bool(device.verify_tls)
-    max_retries = device.max_retries if device.max_retries is not None else 0
+    # 直接使用设备自身连接参数
+    dev_for_build = device
+    # 若调用方未显式传超时，则用设备/Profile 配置，缺省 30
+    timeout = timeout if timeout is not None else (dev_for_build.timeout or 30)
+    verify = bool(dev_for_build.verify_tls)
+    max_retries = dev_for_build.max_retries if dev_for_build.max_retries is not None else 0
 
     try:
         method, url, headers, auth, req_body = _build_request(
-            device, action, params, skip_required_check=skip_required_check
+            dev_for_build, action, params, skip_required_check=skip_required_check
         )
     except ValueError as exc:
         return {"success": False, "status_code": None, "response_body": None,
@@ -606,9 +615,9 @@ def execute_device_action(
     # 设备 HTTP（含青藤登录与重试退避）。因此先把 HTTP 阶段需要的属性快照成
     # 纯值对象，rollback 后到 HTTP 结束一律使用快照，不再触碰 ORM 实例。
     dev_snap = SimpleNamespace(
-        id=device.id, name=device.name, api_url=device.api_url,
-        auth_type=device.auth_type, username=device.username,
-        password=device.password, api_key=device.api_key,
+        id=device.id, name=device.name, api_url=dev_for_build.api_url,
+        auth_type=dev_for_build.auth_type, username=dev_for_build.username,
+        password=dev_for_build.password, api_key=dev_for_build.api_key,
     )
     act_snap = SimpleNamespace(
         id=action.id, name=action.name, auth_type=action.auth_type,
@@ -634,6 +643,13 @@ def execute_device_action(
     auth_type = act_snap.auth_type or "api_key"
     if auth_type == "inherit":  # 动作继承设备的认证方式
         auth_type = dev_snap.auth_type or "api_key"
+    # 测绘平台（Foeye3）无法直连时通过 FOEYE3_PROXY 显式走代理；
+    # 其他设备仍 trust_env=False 直连，不受 HTTP(S)_PROXY 影响。
+    proxy = None
+    if auth_type == "foeye3":
+        from app.config import settings
+
+        proxy = (settings.FOEYE3_PROXY or "").strip() or None
     if auth_type == "qingteng":
         if "/v1/api/auth" in url:
             req_body = {
@@ -765,8 +781,11 @@ def execute_device_action(
         )
 
     def _do_request() -> httpx.Response:
-        # 设备对接走本机网络直连，忽略代理环境变量
-        with httpx.Client(timeout=timeout, verify=verify, trust_env=False) as client:
+        # 设备对接默认走本机网络直连，忽略代理环境变量；
+        # 测绘平台按 FOEYE3_PROXY 配置显式走代理。
+        with httpx.Client(
+            timeout=timeout, verify=verify, trust_env=False, proxy=proxy
+        ) as client:
             return client.request(
                 method=method,
                 url=url,
@@ -827,6 +846,13 @@ def execute_device_action(
             success = False
             biz_msg = resp_body.get("msg") or resp_body.get("message") or ""
             error = f"椒图业务错误 code={biz_code or '-'}: {biz_msg}"
+    # 测绘平台业务码：HTTP 200 但 code!=200 视为失败（如 Token 失效）
+    if auth_type == "foeye3" and isinstance(resp_body, dict):
+        biz_code = str(resp_body.get("code") or "")
+        if biz_code != "200":
+            success = False
+            biz_msg = resp_body.get("message") or resp_body.get("msg") or ""
+            error = f"测绘业务错误 code={biz_code or '-'}: {biz_msg}"
     logger.info("设备动作执行完成: status=%s, success=%s, device=%s, action=%s",
                 r.status_code, success, dev_snap.id, act_snap.id)
 

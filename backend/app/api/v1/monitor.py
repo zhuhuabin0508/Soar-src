@@ -379,6 +379,14 @@ def monitor_logs(
 # ======================================================================
 # 服务健康
 # ======================================================================
+@router.get("/bus", dependencies=[Depends(require_permission("monitor", "view"))])
+def monitor_bus() -> dict:
+    """L1 采集总线指标：各队列深度、最老事件年龄、丢弃数与丢弃率。"""
+    from app.core.log_receiver_manager.bus import get_bus
+
+    return get_bus().stats()
+
+
 @router.get("/health", dependencies=[Depends(require_permission("monitor", "view"))])
 def monitor_health(db: Session = Depends(get_db)) -> dict:
     """服务健康：解析服务状态 / 数据库连接与连接数 / 待处理积压。"""
@@ -410,7 +418,17 @@ def monitor_health(db: Session = Depends(get_db)) -> dict:
             "error": db_error,
         },
         "backlog": backlog,
+        "bus": _bus_stats_safe(),
     }
+
+
+def _bus_stats_safe() -> dict:
+    try:
+        from app.core.log_receiver_manager.bus import get_bus
+
+        return get_bus().stats()
+    except Exception:  # noqa: BLE001
+        return {}
 
 
 # ======================================================================

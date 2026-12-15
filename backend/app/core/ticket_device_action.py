@@ -612,7 +612,9 @@ def ban_record_reason(params: Any, ticket_no: str) -> str:
     return text or f"工单同步：{ticket_no}"
 
 
-def sync_block_ip_record(db, ticket, node: dict, device: Device, params: dict) -> None:
+def sync_block_ip_record(
+    db, ticket, node: dict, device: Device, params: dict, operator: str = "",
+) -> None:
     from app.core.ip_validation import IPValidationError, validate_ban_target
     from app.models.workflow_ban import BanRecord
 
@@ -631,6 +633,9 @@ def sync_block_ip_record(db, ticket, node: dict, device: Device, params: dict) -
         .first()
     )
     if dup is not None:
+        # 旧版本写入的历史记录可能缺归属地区，重新同步时补全
+        if not (dup.region or "").strip():
+            dup.region = resolve_ban_region(db, ip)
         return
     permanent, seconds = _duration_to_ban(params.get("duration"))
     if not permanent and seconds < 0:
@@ -651,10 +656,13 @@ def sync_block_ip_record(db, ticket, node: dict, device: Device, params: dict) -
         ticket_no=ticket.ticket_no,
         ticket_node=node_key,
         ban_device=device.name or None,
+        ban_operator=(operator or "system")[:64],
     ))
 
 
-def sync_unblock_ip_record(db, ticket, node: dict, device: Device, params: dict) -> None:
+def sync_unblock_ip_record(
+    db, ticket, node: dict, device: Device, params: dict, operator: str = "",
+) -> None:
     """解封成功：把同工单对应封禁台账标记为已解封（撤销补偿）。"""
     from app.core.ip_validation import IPValidationError, validate_ban_target
     from app.models.workflow_ban import BanRecord
@@ -696,14 +704,16 @@ _WORKBENCH_SYNC_HANDLERS = {
 
 def sync_device_outcome_to_workbench(
     db, ticket, node: dict, device: Device, action: DeviceAction, params: dict,
+    operator: str = "",
 ) -> bool:
     """设备动作执行成功后按动作类型同步信息到工作台。
 
     - 返回 True 表示该动作类型已注册同步且已执行；未注册的类型不做任何事
+    - operator 为触发本次设备动作的账号，写入封禁台账的操作人字段
     - 调用方应将其置于独立 SAVEPOINT 中：同步失败仅回滚自身，不阻塞工单流转
     """
     handler = _WORKBENCH_SYNC_HANDLERS.get(str(action.action_type or ""))
     if handler is None:
         return False
-    handler(db, ticket, node, device, params)
+    handler(db, ticket, node, device, params, operator=operator)
     return True

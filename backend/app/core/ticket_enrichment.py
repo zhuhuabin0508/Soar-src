@@ -57,9 +57,11 @@ v2 结构（多 IP，写入 ``Ticket.enrichment_data``，随工单全程流转�
 - **full / lite 分级存储**：风险 IP（恶意 / 高危情报 / 重要资产 / 前
   ``LITE_FULL_TOP`` 个）保留全字段，其余仅存结论级精简键，控制 JSON
   列体积；重新研判（requery）时升级为 full；
-- **同步 / 后台切换**：IP 数 ≤ ``SYNC_ENRICH_LIMIT``（20）同步构建
-  （发起响应即带全量研判）；更多时先落 pending 占位（发起不阻塞），
-  ``start_enrichment_bg`` 后台线程补全后回写，前端轮询 stats.pending；
+- **同步 / 后台切换**：工单发起固定走后台（``force_background=True``）：
+  先落 pending 占位、工单立即可见，``start_enrichment_bg`` 后台线程补全
+  后回写，前端轮询 stats.pending——避免知道创宇/360 等外部情报接口不可达
+  时，建单请求被串行 HTTP 超时拖慢（生产实测可达数十秒）；其它需要同步
+  结果的调用方仍可按 ``SYNC_ENRICH_LIMIT``（20）同步构建；
 - 字段定位：首节点字段中 type=ip 且 key 为 src_ip / dst_ip
   （兜底 alert_field_mapping）；
 - 开关：``auto_asset`` / ``auto_intel`` / ``auto_agent`` 独立控制，
@@ -1764,16 +1766,22 @@ def _agent_bg_worker(ticket_id: int, ips: list[str], title: str) -> None:
 # ---------------------------------------------------------------------------
 
 def build_ticket_enrichment(
-    db, field_defs: list, values: dict, title: str = ""
+    db, field_defs: list, values: dict, title: str = "", *,
+    force_background: bool = False,
 ) -> tuple[Optional[dict], Optional[dict], list[str]]:
     """构建工单自动研判 v2（多 IP）。
 
+    Args:
+        force_background: True 时无论 IP 数多少都只返回 pending 占位与
+            后台计划，不执行任何资产/情报查询（发起工单使用：工单先落库
+            返回，外部接口查询全部转后台，避免建单请求被 HTTP 超时阻塞）。
+
     Returns:
         ``(enrichment, bg_plan, agent_ips)``：
-        - ``enrichment``：完整研判结果；IP 数超过 ``SYNC_ENRICH_LIMIT``
-          时为 pending 占位结构（stats.pending=True，条目仅含
-          ip/roles/pending），由调用方在工单落库后调用
-          ``start_enrichment_bg`` 补全；
+        - ``enrichment``：完整研判结果；``force_background=True`` 或 IP 数
+          超过 ``SYNC_ENRICH_LIMIT`` 时为 pending 占位结构
+          （stats.pending=True，条目仅含 ip/roles/pending），由调用方在
+          工单落库后调用 ``start_enrichment_bg`` 补全；
         - ``bg_plan``：非 None 表示需要后台补全；
         - ``agent_ips``：同步模式下需要智能体研判的 IP（由调用方调用
           ``start_agent_analysis_bg``；后台模式下由 enrichment worker
@@ -1821,8 +1829,9 @@ def build_ticket_enrichment(
             **({"total_original": len(order)} if truncated else {}),
         }
 
-    # IP 数超过同步阈值：先落 pending 占位，工单落库后由后台线程补全
-    if len(ips) > SYNC_ENRICH_LIMIT:
+    # IP 数超过同步阈值，或调用方强制后台（工单发起）：先落 pending 占位，
+    # 工单落库后由后台线程补全，请求内不做任何外部查询
+    if force_background or len(ips) > SYNC_ENRICH_LIMIT:
         shell_entries = [
             {
                 "ip": p["ip"],

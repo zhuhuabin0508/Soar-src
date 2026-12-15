@@ -65,9 +65,14 @@ import ReceiverList from './pages/logcollect/ReceiverList'
 import SourceEntryList from './pages/logcollect/SourceEntryList'
 import SourceEntryDetail from './pages/logcollect/SourceEntryDetail'
 import AlertList from './pages/AlertList'
+import AlertOpsRules from './pages/AlertOpsRules'
 import AlertRules from './pages/AlertRules'
+import EventPolicies from './pages/EventPolicies'
+import LookupLists from './pages/LookupLists'
+import XdrQueries from './pages/XdrQueries'
 import AlertRuleEditPage from './pages/AlertRuleEditPage'
 import IngestionMonitor from './pages/IngestionMonitor'
+import EventSpine from './pages/EventSpine'
 import LineageView from './pages/LineageView'
 import BanTriggerRules from './pages/ban/BanTriggerRules'
 import TicketCenter from './pages/TicketCenter'
@@ -234,11 +239,17 @@ const router = createBrowserRouter([
           { path: '/strategies/new', element: <RequirePermission perm={['strategy', 'view']} label="解析模板"><StrategyEdit /></RequirePermission> },
           { path: '/strategies/:id/edit', element: <RequirePermission perm={['strategy', 'view']} label="解析模板"><StrategyEdit /></RequirePermission> },
           // 告警接入 - 告警列表 / 告警规则 / 解析入库监控
-          { path: '/alerts', element: <RequirePermission perm={['alert', 'view']} label="告警列表"><AlertList /></RequirePermission> },
+          // 威胁分析 - 安全告警分析 / 运营规则（GPT 研判结论微调、告警白名单）
+          { path: '/alerts', element: <RequirePermission perm={['alert', 'view']} label="安全告警分析"><AlertList /></RequirePermission> },
+          { path: '/alert-ops-rules', element: <RequirePermission perm={['alert_ops_rule', 'view']} label="运营规则"><AlertOpsRules /></RequirePermission> },
           { path: '/alert-rules', element: <RequirePermission perm={['alert_rule', 'view']} label="告警规则"><AlertRules /></RequirePermission> },
           { path: '/alert-rules/new', element: <RequirePermission perm={['alert_rule', 'view']} label="告警规则"><AlertRuleEditPage /></RequirePermission> },
           { path: '/alert-rules/:id/edit', element: <RequirePermission perm={['alert_rule', 'view']} label="告警规则"><AlertRuleEditPage /></RequirePermission> },
+          { path: '/event-policies', element: <RequirePermission perm={['alert_rule', 'view']} label="事件策略"><EventPolicies /></RequirePermission> },
+          { path: '/lookup-lists', element: <RequirePermission perm={['alert_rule', 'view']} label="名单库"><LookupLists /></RequirePermission> },
+          { path: '/xdr-queries', element: <RequirePermission perm={['device', 'view']} label="XDR 查询游标"><XdrQueries /></RequirePermission> },
           { path: '/ingest-monitor', element: <RequirePermission perm={['monitor', 'view']} label="入库监控"><IngestionMonitor /></RequirePermission> },
+          { path: '/event-spine', element: <RequirePermission perm={['device', 'view']} label="事件脊柱"><EventSpine /></RequirePermission> },
           { path: '/lineage', element: <RequirePermission perm={['device', 'view']} label="数据血缘"><LineageView /></RequirePermission> },
           // 告警自动封禁工作流：触发规则独立页面；审批/封禁/历史已合并进工作台 Tab
           { path: '/ban-workflow/instances', element: <Navigate to="/approvals?tab=all" replace /> },

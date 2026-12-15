@@ -17,6 +17,7 @@ from app.engine.enum_translator import translate as enum_translate
 from app.engine.extractor import apply_rule_map, extract_fields
 from app.engine.rule_matcher import resolve_rule
 from app.engine.strategy_loader import StrategyLoader, get_path
+from app.engine.taxonomy_translator import translate_threat_taxonomy
 from app.engine.validator import run_validations
 from app.core.timezone import BEIJING_TZ
 
@@ -27,6 +28,10 @@ ERR_JSON_PARSE = "json_parse_failed"
 ERR_NO_STRATEGY = "no_strategy_matched"
 ERR_DB_WRITE = "db_write_failed"
 ERR_VALIDATION = "field_validation_failed"
+
+# 分类编码归档键：分类字典翻译前的取值（如 XDR 数字编码）写入
+# extensions[TAXONOMY_RAW_EXT_KEY]，告警聚合键按它取值（见 normalizer_stage._aggregation_key）
+TAXONOMY_RAW_EXT_KEY = "threat_taxonomy_raw"
 
 
 class ParseSink(Protocol):
@@ -177,6 +182,17 @@ class ParseEngine:
         enum_translate(fields, enum_specs, rule_map.get("enum_maps") or {})
         apply_rule_map(fields, rule_map, raw, result.warnings)
 
+        # 5.1 层级分类字典翻译（如 XDR 数字编码 → 中文威胁分类）
+        taxonomy_spec = rule_map.get("threat_taxonomy") or config.get("threat_taxonomy") or {}
+        # 翻译前的取值先留存：告警聚合键须按翻译前的编码计算，否则分类字典补齐前入库的
+        # 首条告警（保留编码）与补齐后入库的同类告警（中文）聚合键不同，无法合并
+        taxonomy_raw = {
+            str(taxonomy_spec[f"{name}_field"]): fields.get(taxonomy_spec[f"{name}_field"])
+            for name in ("class", "type", "sub_type")
+            if taxonomy_spec.get(f"{name}_field")
+        }
+        translated = translate_threat_taxonomy(fields, taxonomy_spec, raw)
+
         # 6. 校验（失败不阻断，记入 warnings，状态降为 partial）
         validation_warnings = run_validations(fields, rule_map.get("validations") or [])
         result.warnings.extend(validation_warnings)
@@ -186,6 +202,9 @@ class ParseEngine:
         for src in rule.get("extension_fields") or config.get("extension_fields") or []:
             if src in data:
                 extensions[src] = data[src]
+        if translated and taxonomy_raw:
+            # 被字典翻译过的分类字段：翻译前的编码随扩展字段归档，供聚合键取值
+            extensions[TAXONOMY_RAW_EXT_KEY] = taxonomy_raw
         fields["extensions"] = json.dumps(extensions, ensure_ascii=False)
         fields["strategy_id"] = result.strategy_id
         fields["device_type"] = config.get("device_type") or fields.get("device_type", "")

@@ -96,6 +96,30 @@ celery_app.conf.beat_schedule = {
         "task": "cleanup_file_receive",
         "schedule": 600.0,
     },
+    # XDR 威胁分类：每 2 分钟把近期仍为数字编码的告警批量翻译为中文
+    "enrich-xdr-threat-taxonomy": {
+        "task": "enrich_xdr_threat_taxonomy",
+        "schedule": crontab(minute="*/2"),
+    },
+    "enrich-xdr-alert-context": {
+        "task": "enrich_xdr_alert_context",
+        "schedule": crontab(minute="1-59/2"),
+    },
+    # 告警综合分析：每 5 分钟回收超时仍停留在排队中/分析中的分析记录（置为失败）
+    "sweep-stale-alert-analyses": {
+        "task": "sweep_stale_alert_analyses",
+        "schedule": crontab(minute="*/5"),
+    },
+    # 磁盘管控：每 5 分钟按各模块规则清理历史日志/数据（配置见系统设置-磁盘管控）
+    "disk-governance-check": {
+        "task": "disk_governance_check",
+        "schedule": crontab(minute="*/5"),
+    },
+    # 定时备份：每分钟检查是否到达备份策略的计划时间
+    "scan-backup-schedule": {
+        "task": "scan_backup_schedule",
+        "schedule": crontab(minute="*"),
+    },
 }
 
 # 统一资产：多来源归集暂缓（UNIFIED_ASSET_ENABLED=false 时不注册夜间任务）

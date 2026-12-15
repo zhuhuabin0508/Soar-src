@@ -50,3 +50,6 @@ docs/跨系统文件接收功能设计方案.md
 docs/跨系统文件接收上传对接指南.md
 .backup_20261110/
 *.bak
+
+# 代码包的误拷贝副本
+backend/app/app/

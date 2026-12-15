@@ -4,9 +4,9 @@
   "status": "enabled",
   "version": "1.30",
   "route_rules": {
-    "match_type": "exact",
+    "match_type": "regex",
     "match_field": "type",
-    "match_value": "security_alert"
+    "match_value": "^(?:security_alert|ndr-update-alert|edr-update-alert|ALERT)$"
   },
   "outer_wrapper": {
     "data_path": "data",
@@ -50,7 +50,7 @@
     {
       "source": "devices",
       "target": "devices",
-      "type": "json_object_to_string"
+      "type": "json_array_to_string"
     },
     {
       "source": "agentId",
@@ -60,7 +60,7 @@
     {
       "source": "hostIp",
       "target": "host_ip",
-      "type": "comma_split_to_json"
+      "type": "comma_split_to_json_unique"
     },
     {
       "source": "groupId",
@@ -168,17 +168,17 @@
     {
       "source": "srcIp",
       "target": "src_ip",
-      "type": "json_array_to_string"
+      "type": "json_array_to_string_unique"
     },
     {
       "source": "srcPort",
       "target": "src_port",
-      "type": "string"
+      "type": "first_value"
     },
     {
       "source": "srcAssetId",
       "target": "src_asset_id",
-      "type": "string"
+      "type": "first_value"
     },
     {
       "source": "srcIpTag",
@@ -190,7 +190,7 @@
     {
       "source": "srcRegionId",
       "target": "src_region_id",
-      "type": "string"
+      "type": "first_value"
     },
     {
       "source": "srcRegionName",
@@ -200,22 +200,22 @@
     {
       "source": "dstIp",
       "target": "dst_ip",
-      "type": "json_array_to_string"
+      "type": "json_array_to_string_unique"
     },
     {
       "source": "dstPort",
       "target": "dst_port",
-      "type": "string"
+      "type": "first_value"
     },
     {
       "source": "dstAssetId",
       "target": "dst_asset_id",
-      "type": "string"
+      "type": "first_value"
     },
     {
       "source": "dstRegionId",
       "target": "dst_region_id",
-      "type": "string"
+      "type": "first_value"
     },
     {
       "source": "dstRegionName",
@@ -237,7 +237,7 @@
     {
       "source": "xffClientIp",
       "target": "xff_client_ip",
-      "type": "json_array_to_string"
+      "type": "json_array_to_string_unique"
     },
     {
       "source": "xffClientIpCountry",
@@ -253,6 +253,108 @@
       "source": "xffClientIpCity",
       "target": "src_city",
       "type": "string"
+    },
+    {
+      "source": "url",
+      "target": "url",
+      "type": "string"
+    },
+    {
+      "source": "url",
+      "target": "domain",
+      "type": "url_to_domain"
+    },
+    {
+      "source": "httpUri",
+      "target": "http_uri",
+      "type": "string"
+    },
+    {
+      "source": "reqMethod",
+      "target": "http_method",
+      "type": "string"
+    },
+    {
+      "source": "respStatus",
+      "target": "http_status",
+      "type": "int",
+      "default": -1
+    },
+    {
+      "source": "referer",
+      "target": "referer",
+      "type": "string"
+    },
+    {
+      "source": "userAgent",
+      "target": "user_agent",
+      "type": "string"
+    },
+    {
+      "source": "reqContentType",
+      "target": "request_content_type",
+      "type": "string"
+    },
+    {
+      "source": "respContentType",
+      "target": "response_content_type",
+      "type": "string"
+    },
+    {
+      "source": "requestHead",
+      "target": "request_head",
+      "type": "string"
+    },
+    {
+      "source": "requestBody",
+      "target": "request_body",
+      "type": "string"
+    },
+    {
+      "source": "responseHead",
+      "target": "response_head",
+      "type": "string"
+    },
+    {
+      "source": "responseBody",
+      "target": "response_body",
+      "type": "string"
+    },
+    {
+      "source": "packetData",
+      "target": "packet_data",
+      "type": "string"
+    },
+    {
+      "source": "fileName",
+      "target": "file_name",
+      "type": "string"
+    },
+    {
+      "source": "filePath",
+      "target": "file_path",
+      "type": "string"
+    },
+    {
+      "source": "virusName",
+      "target": "virus_name",
+      "type": "first_value"
+    },
+    {
+      "source": "loginUser",
+      "target": "login_user",
+      "type": "string"
+    },
+    {
+      "source": "loginType",
+      "target": "login_type",
+      "type": "string"
+    },
+    {
+      "source": "loginSuccess",
+      "target": "login_success",
+      "type": "bool_to_int",
+      "default": -1
     },
     {
       "source": "riskLevel",
@@ -385,11 +487,25 @@
       "40": "N+E"
     }
   },
+  "threat_taxonomy": {
+    "dictionary": "xdr_alert_rule_taxonomy",
+    "key_sources": [
+      "data.alertRuleId",
+      "data.threatClass",
+      "data.threatType",
+      "data.threatSubType",
+      "data.name"
+    ],
+    "key_separator": "|",
+    "class_field": "threat_class",
+    "type_field": "threat_type",
+    "sub_type_field": "threat_sub_type"
+  },
   "validations": [
     {
       "field": "uuid",
       "rule": "regex",
-      "pattern": "^alert-\\d{10}-\\w{5}$",
+      "pattern": "^alert-(?:\\d{10}-\\w{5}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
       "severity": "warning"
     },
     {
@@ -487,8 +603,13 @@
         "conditions": [
           {
             "field": "type",
-            "op": "eq",
-            "value": "security_alert"
+            "op": "in",
+            "value": [
+              "security_alert",
+              "ndr-update-alert",
+              "edr-update-alert",
+              "ALERT"
+            ]
           }
         ]
       },
@@ -524,7 +645,7 @@
           {
             "source": "devices",
             "target": "devices",
-            "type": "json_object_to_string"
+            "type": "json_array_to_string"
           },
           {
             "source": "agentId",
@@ -534,7 +655,7 @@
           {
             "source": "hostIp",
             "target": "host_ip",
-            "type": "comma_split_to_json"
+            "type": "comma_split_to_json_unique"
           },
           {
             "source": "groupId",
@@ -642,17 +763,17 @@
           {
             "source": "srcIp",
             "target": "src_ip",
-            "type": "json_array_to_string"
+            "type": "json_array_to_string_unique"
           },
           {
             "source": "srcPort",
             "target": "src_port",
-            "type": "string"
+            "type": "first_value"
           },
           {
             "source": "srcAssetId",
             "target": "src_asset_id",
-            "type": "string"
+            "type": "first_value"
           },
           {
             "source": "srcIpTag",
@@ -664,7 +785,7 @@
           {
             "source": "srcRegionId",
             "target": "src_region_id",
-            "type": "string"
+            "type": "first_value"
           },
           {
             "source": "srcRegionName",
@@ -674,22 +795,22 @@
           {
             "source": "dstIp",
             "target": "dst_ip",
-            "type": "json_array_to_string"
+            "type": "json_array_to_string_unique"
           },
           {
             "source": "dstPort",
             "target": "dst_port",
-            "type": "string"
+            "type": "first_value"
           },
           {
             "source": "dstAssetId",
             "target": "dst_asset_id",
-            "type": "string"
+            "type": "first_value"
           },
           {
             "source": "dstRegionId",
             "target": "dst_region_id",
-            "type": "string"
+            "type": "first_value"
           },
           {
             "source": "dstRegionName",
@@ -711,7 +832,7 @@
           {
             "source": "xffClientIp",
             "target": "xff_client_ip",
-            "type": "json_array_to_string"
+            "type": "json_array_to_string_unique"
           },
           {
             "source": "xffClientIpCountry",
@@ -727,6 +848,108 @@
             "source": "xffClientIpCity",
             "target": "src_city",
             "type": "string"
+          },
+          {
+            "source": "url",
+            "target": "url",
+            "type": "string"
+          },
+          {
+            "source": "url",
+            "target": "domain",
+            "type": "url_to_domain"
+          },
+          {
+            "source": "httpUri",
+            "target": "http_uri",
+            "type": "string"
+          },
+          {
+            "source": "reqMethod",
+            "target": "http_method",
+            "type": "string"
+          },
+          {
+            "source": "respStatus",
+            "target": "http_status",
+            "type": "int",
+            "default": -1
+          },
+          {
+            "source": "referer",
+            "target": "referer",
+            "type": "string"
+          },
+          {
+            "source": "userAgent",
+            "target": "user_agent",
+            "type": "string"
+          },
+          {
+            "source": "reqContentType",
+            "target": "request_content_type",
+            "type": "string"
+          },
+          {
+            "source": "respContentType",
+            "target": "response_content_type",
+            "type": "string"
+          },
+          {
+            "source": "requestHead",
+            "target": "request_head",
+            "type": "string"
+          },
+          {
+            "source": "requestBody",
+            "target": "request_body",
+            "type": "string"
+          },
+          {
+            "source": "responseHead",
+            "target": "response_head",
+            "type": "string"
+          },
+          {
+            "source": "responseBody",
+            "target": "response_body",
+            "type": "string"
+          },
+          {
+            "source": "packetData",
+            "target": "packet_data",
+            "type": "string"
+          },
+          {
+            "source": "fileName",
+            "target": "file_name",
+            "type": "string"
+          },
+          {
+            "source": "filePath",
+            "target": "file_path",
+            "type": "string"
+          },
+          {
+            "source": "virusName",
+            "target": "virus_name",
+            "type": "first_value"
+          },
+          {
+            "source": "loginUser",
+            "target": "login_user",
+            "type": "string"
+          },
+          {
+            "source": "loginType",
+            "target": "login_type",
+            "type": "string"
+          },
+          {
+            "source": "loginSuccess",
+            "target": "login_success",
+            "type": "bool_to_int",
+            "default": -1
           },
           {
             "source": "riskLevel",
@@ -867,7 +1090,7 @@
           {
             "field": "uuid",
             "rule": "regex",
-            "pattern": "^alert-\\d{10}-\\w{5}$",
+            "pattern": "^alert-(?:\\d{10}-\\w{5}|[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12})$",
             "severity": "warning"
           },
           {

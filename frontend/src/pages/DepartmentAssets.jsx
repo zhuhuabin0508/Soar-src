@@ -5,7 +5,7 @@ import {
 import { departmentAssetsApi } from '../api/departmentAssets'
 import { Modal } from '../components/Dialog'
 import { confirm } from '../components/ConfirmDialog'
-import DataScopeHint, { useDataScopeSummary } from '../components/DataScopeHint'
+import { useDataScopeSummary } from '../hooks/useDataScopeSummary'
 import { toast } from '../store/toastStore'
 import {
   PageContainer, PageHeader, Card, DataTable, Pagination, SearchInput, CompactSelect,
@@ -416,8 +416,6 @@ export default function DepartmentAssets() {
           </>
         }
       />
-
-      <DataScopeHint summary={scopeSummary} className="mb-3" />
 
       <Card>
         <div className="flex flex-wrap items-center gap-2">

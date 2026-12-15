@@ -940,6 +940,118 @@ def delete_category(
     return None
 
 
+@router.post("/categories/batch-delete")
+def batch_delete_categories(
+    payload: dict,
+    db: Session = Depends(get_db),
+    current_user: User = Depends(require_permission("deliverable", "delete")),
+):
+    """批量删除目录，可选递归删除其下全部子目录和材料。
+
+    - 请求体 ``{"ids": [1, 2], "recursive": false}``，最多 50 个。
+    - ``recursive=false``（默认）：仅当所选目录都为空时才删除；只要任一目录含子目录或
+      材料就不删除任何内容，返回 ``has_children=true`` 及内容统计，由前端二次确认后带
+      ``recursive=true`` 重新提交（检测与删除都以服务端数据为准，避免前端目录树过期）。
+    - ``recursive=true``：递归删除所选目录及其全部后代目录、目录内材料（含落盘文件）。
+    - 同时选中祖先和其后代目录时，只按祖先整棵子树统计和删除一次。
+    - 不存在的 ID 计入 ``not_found``，不影响其余目录；落盘文件删除失败仅记日志。
+    """
+    raw_ids = payload.get("ids") if isinstance(payload, dict) else None
+    if not isinstance(raw_ids, list) or not raw_ids:
+        raise HTTPException(status_code=400, detail="请选择要删除的目录")
+    if len(raw_ids) > BATCH_MOVE_MAX:
+        raise HTTPException(
+            status_code=400,
+            detail=f"批量删除最多 {BATCH_MOVE_MAX} 个目录，请减少选择数量",
+        )
+    recursive = bool(payload.get("recursive"))
+
+    # 去重 + 转整 + 过滤不存在的目录
+    selected: list[int] = []
+    not_found = 0
+    for x in raw_ids:
+        try:
+            iid = int(x)
+        except (TypeError, ValueError):
+            not_found += 1
+            continue
+        if iid in selected:
+            continue
+        exists = (
+            db.query(ServiceCategory.id)
+            .filter(ServiceCategory.id == iid)
+            .first()
+        )
+        if exists is None:
+            not_found += 1
+        else:
+            selected.append(iid)
+
+    descendants = {cid: set(_collect_descendant_ids(db, cid)) for cid in selected}
+    roots = [
+        cid for cid in selected
+        if not any(cid in descendants[other] for other in selected if other != cid)
+    ]
+    all_ids: set[int] = set(roots)
+    for cid in roots:
+        all_ids.update(descendants[cid])
+    category_count = len(all_ids) - len(roots)
+    deliverable_count = 0
+    if all_ids:
+        deliverable_count = (
+            db.query(func.count(Deliverable.id))
+            .filter(Deliverable.category_id.in_(all_ids))
+            .scalar() or 0
+        )
+
+    # 未确认递归：目录非空时不删除，先返回内容统计供二次确认
+    has_children = category_count > 0 or deliverable_count > 0
+    if has_children and not recursive:
+        return {
+            "deleted_categories": 0,
+            "deleted_deliverables": 0,
+            "not_found": not_found,
+            "has_children": True,
+            "category_count": category_count,
+            "deliverable_count": deliverable_count,
+        }
+
+    deliverables = (
+        db.query(Deliverable).filter(Deliverable.category_id.in_(all_ids)).all()
+        if all_ids else []
+    )
+    # 先收集落盘文件名，再删除数据库记录（统一 commit）
+    to_remove_files = [(d.id, d.filename, d.stored_name) for d in deliverables]
+    for d in deliverables:
+        db.delete(d)
+    if all_ids:
+        db.query(ServiceCategory).filter(
+            ServiceCategory.id.in_(all_ids)
+        ).delete(synchronize_session=False)
+    db.commit()
+
+    for did, filename, stored_name in to_remove_files:
+        try:
+            path = _stored_path(stored_name)
+            if os.path.isfile(path):
+                os.remove(path)
+        except OSError as exc:
+            logger.warning("批量删除目录材料文件失败: id=%s stored=%s (%s)", did, stored_name, exc)
+
+    logger.info(
+        "目录已批量删除: categories=%s, deliverables=%s, recursive=%s, operator=%s",
+        len(all_ids), len(to_remove_files), recursive, current_user.username,
+    )
+    return {
+        "deleted_categories": len(all_ids),
+        "deleted_deliverables": len(to_remove_files),
+        "not_found": not_found,
+        "has_children": has_children,
+        "category_count": category_count,
+        "deliverable_count": deliverable_count,
+    }
+
+
 # 导出目录时单次最多打包文件数（防止一次性打包过多导致内存/磁盘溢出）
 CATEGORY_EXPORT_MAX_FILES = 500
 

@@ -27,6 +27,7 @@ from app.core.timezone import beijing_now
 from app.database import SessionLocal
 from app.models.device import Device, DeviceAction
 from app.models.ticket import Ticket, TicketDeviceRun
+from app.models.user import User
 
 logger = logging.getLogger(__name__)
 
@@ -158,7 +159,14 @@ def execute_ticket_device_run(self, run_id: int) -> dict:
                             None,
                         )
                     if ticket and node:
-                        sync_device_outcome_to_workbench(db, ticket, node, device, action, params)
+                        creator = (
+                            db.query(User).filter(User.id == run.created_by_id).first()
+                            if run.created_by_id else None
+                        )
+                        sync_device_outcome_to_workbench(
+                            db, ticket, node, device, action, params,
+                            operator=(creator.username if creator else "system"),
+                        )
             except Exception:
                 logger.exception("工单设备动作成功后同步工作台失败 run_id=%s", run.id)
         else:

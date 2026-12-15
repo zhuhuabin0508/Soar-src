@@ -303,3 +303,18 @@ export function diffFlow(a, b) {
   const identical = !added.length && !removed.length && !changed.length && !general.length
   return { added, removed, changed, general, identical }
 }
+
+// 告警一键发起：挑选与告警字段映射匹配最多的流程（映射字段在告警上有值的数量）
+export function pickPrefillFlow(flows, alert) {
+  let best = null
+  let bestScore = 0
+  for (const flow of flows || []) {
+    let score = 0
+    flatFieldDefs(flow.first_node?.fields).forEach((f) => {
+      const v = alert?.[f.alert_field_mapping]
+      if (f.alert_field_mapping && v !== undefined && v !== null && v !== '' && !(Array.isArray(v) && !v.length)) score += 1
+    })
+    if (score > bestScore) { best = flow; bestScore = score }
+  }
+  return best
+}

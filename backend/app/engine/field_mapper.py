@@ -3,10 +3,15 @@
 按策略 ``field_mappings`` 定义，把源数据字段转换为目标标准模型字段。
 支持的 type：
 - string / int / float / bool
+- first_value：数组取首元素（标量原样转字符串；聚合告警的标量字段用）
+- url_to_domain：URL → 域名（提取主机名，主机为 IP 或无法解析时为空串）
+- bool_to_int：布尔 → 1/0（未知为 -1）
 - json_array_to_string：数组 → JSON 字符串
+- json_array_to_string_unique：数组去重 → JSON 字符串（IP 列表用）
 - json_object_to_string：对象 → JSON 字符串
-- timestamp_to_datetime：秒级时间戳 → datetime（时区取 timezone_field 指定字段值）
 - comma_split_to_json：逗号分隔字符串 → JSON 数组字符串
+- comma_split_to_json_unique：逗号分隔字符串去重 → JSON 数组字符串
+- timestamp_to_datetime：秒级时间戳 → datetime（时区取 timezone_field 指定字段值）
 - enum_int：int 枚举（翻译由 enum_translator 完成，这里只做 int 转换）
 """
 import json
@@ -54,7 +59,8 @@ def convert_value(value: Any, conv_type: str, tz_value: Any = None) -> Any:
         ValueError: 类型转换无法完成（调用方捕获后记入 parse_warnings）。
     """
     if conv_type == "string":
-        return "" if value is None else str(value)
+        # 去掉 NUL 字符：数据库 text 列无法存储（报文/响应体可能含二进制内容）
+        return "" if value is None else str(value).replace("\x00", "")
 
     if conv_type == "int":
         if value is None or value == "":
@@ -72,6 +78,44 @@ def convert_value(value: Any, conv_type: str, tz_value: Any = None) -> Any:
             return value.strip().lower() in ("true", "1", "yes", "on")
         return bool(value)
 
+    if conv_type == "first_value":
+        if isinstance(value, (list, tuple)):
+            value = value[0] if value else None
+        return "" if value is None else str(value)
+
+    if conv_type == "url_to_domain":
+        # 从 URL 提取域名（去掉协议、端口、路径）；主机为 IP 或无法解析时返回空串
+        from urllib.parse import urlsplit
+
+        text = str(value or "").strip()
+        if not text:
+            return ""
+        host = (urlsplit(text if "://" in text else "//" + text).hostname or "").strip().lower()
+        if not host:
+            return ""
+        import ipaddress
+
+        try:
+            ipaddress.ip_address(host)
+        except ValueError:
+            return host
+        return ""
+
+    if conv_type == "bool_to_int":
+        # 布尔 → 1/0（未知值 → -1），用于登录结果等标准字段
+        if isinstance(value, str):
+            low = value.strip().lower()
+            if low in ("true", "1", "yes", "on", "success", "成功"):
+                return 1
+            if low in ("false", "0", "no", "off", "fail", "失败"):
+                return 0
+            return -1
+        if value is True or value == 1:
+            return 1
+        if value is False or value == 0:
+            return 0
+        return -1
+
     if conv_type == "json_array_to_string":
         if value is None or value == "":
             return "[]"
@@ -88,6 +132,32 @@ def convert_value(value: Any, conv_type: str, tz_value: Any = None) -> Any:
                 pass
         # 单值也包装为数组
         return json.dumps([value], ensure_ascii=False)
+
+    if conv_type == "json_array_to_string_unique":
+        # 数组去重后转 JSON 字符串（聚合告警会对同一 IP 重复上报，去重后避免误计数）
+        if value is None or value == "":
+            return "[]"
+        items = value
+        if isinstance(items, str):
+            s = items.strip()
+            parsed = None
+            if s.startswith("[") and s.endswith("]"):
+                try:
+                    parsed = json.loads(s)
+                except (ValueError, TypeError):
+                    parsed = None
+            items = parsed if isinstance(parsed, list) else [value]
+        elif not isinstance(items, (list, tuple)):
+            items = [items]
+        unique = []
+        seen = set()
+        for item in items:
+            key = "" if item is None else str(item).strip()
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            unique.append(key)
+        return json.dumps(unique, ensure_ascii=False)
 
     if conv_type == "json_object_to_string":
         if value is None:
@@ -134,6 +204,16 @@ def convert_value(value: Any, conv_type: str, tz_value: Any = None) -> Any:
             return json.dumps(list(value), ensure_ascii=False)
         parts = [p.strip() for p in str(value).split(",") if p.strip()]
         return json.dumps(parts, ensure_ascii=False)
+
+    if conv_type == "comma_split_to_json_unique":
+        if value is None:
+            return "[]"
+        if isinstance(value, (list, tuple)):
+            parts = [str(p).strip() for p in value if str(p).strip()]
+        else:
+            parts = [p.strip() for p in str(value).split(",") if p.strip()]
+        # dict.fromkeys 去重且保留首次出现顺序
+        return json.dumps(list(dict.fromkeys(parts)), ensure_ascii=False)
 
     if conv_type == "enum_int":
         if value is None or value == "":
@@ -225,9 +305,9 @@ def apply_mappings(
 
 def _type_default(conv_type: str) -> Any:
     """各转换类型的缺省默认值。"""
-    if conv_type in ("string",):
+    if conv_type in ("string", "first_value"):
         return ""
-    if conv_type in ("int", "enum_int"):
+    if conv_type in ("int", "enum_int", "bool_to_int"):
         return 0
     if conv_type == "float":
         return 0.0

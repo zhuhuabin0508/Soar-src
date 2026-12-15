@@ -286,8 +286,40 @@ class AssetLibEnricher:
             logger.exception("资产库富化异常（忽略）")
 
 
+class LookupListEnricher:
+    """L4 名单富化：把命中 LookupList 的 IP/域名写入 enrichments。
+
+    对启用中的名单逐一匹配 host_ip/src_ip/dst_ip（ip 名单）或
+    alert_name（domain/string 名单），命中结果写入
+    ``enrichments["lookup_hits"]``，最终归档到 extensions.enrichment。
+    """
+
+    name = "lookup_list"
+
+    def enrich(self, norm, db) -> None:  # pragma: no cover - 依赖 DB/缓存
+        try:
+            from app.core.lookup_list import list_specs, match
+
+            hits = []
+            for name, spec in list_specs().items():
+                fields = (
+                    ("host_ip", "src_ip", "dst_ip")
+                    if (spec.get("type") or "string") == "ip"
+                    else ("alert_name", "user_name")
+                )
+                for field in fields:
+                    value = norm.get_field(field)
+                    if value and match(value, name):
+                        hits.append({"list": name, "field": field, "value": str(value)[:255]})
+            if hits:
+                norm.enrichments.setdefault("lookup_hits", []).extend(hits[:50])
+        except Exception:  # noqa: BLE001
+            logger.exception("LookupList 富化异常（忽略）")
+
+
 enricher_registry.register(AssetEnricher)
 enricher_registry.register(AssetLibEnricher)
+enricher_registry.register(LookupListEnricher)
 
 
 @stage_registry.register

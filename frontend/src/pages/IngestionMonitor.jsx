@@ -623,6 +623,7 @@ export default function IngestionMonitor() {
   const [strategyId, setStrategyId] = useState(0)
   const [riskData, setRiskData] = useState([])
   const [topThreats, setTopThreats] = useState([])
+  const [busStats, setBusStats] = useState(null)
   const [loading, setLoading] = useState(false)
   // 状态指标条当前激活的快捷筛选 key（'' | ok | partial | fail | idle）
   const [statusChip, setStatusChip] = useState('')
@@ -635,12 +636,14 @@ export default function IngestionMonitor() {
       monitorApi.trend(trendWindow, strategyId),
       monitorApi.riskDistribution(),
       monitorApi.topThreats(10),
-    ]).then(([ov, ss, tr, risk, top]) => {
+      monitorApi.bus(),
+    ]).then(([ov, ss, tr, risk, top, bus]) => {
       setOverview(ov)
       setStrategyStats(ss.items || [])
       setTrendData(tr.series || [])
       setRiskData(risk.items || [])
       setTopThreats(top.items || [])
+      setBusStats(bus)
     }).catch((e) => toast.error(e.message || '监控数据加载失败'))
       .finally(() => setLoading(false))
   }, [trendWindow, strategyId])
@@ -680,7 +683,7 @@ export default function IngestionMonitor() {
     { icon: Timer, label: '平均解析耗时', value: fmtNum(today?.avg_parse_ms), suffix: 'ms', delta: pctDelta(today?.avg_parse_ms, yesterday?.avg_parse_ms), trend },
   ]
 
-  // 模板维度统计表（点击行跳转告警列表按设备类型过滤）
+  // 模板维度统计表（点击行跳转安全告警分析按设备类型过滤）
   const strategyColumns = [
     { key: 'strategy_name', header: '模板名称', width: '260px', render: (r) => <span className="max-w-[240px] truncate font-medium" title={r.strategy_name}>{r.strategy_name}</span> },
     { key: 'device_type', header: '设备类型', width: '130px', render: (r) => <span className="text-muted-foreground">{r.device_type || '--'}</span> },
@@ -717,7 +720,8 @@ export default function IngestionMonitor() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="shrink-0 border-b border-border bg-card">
+        <div className="flex items-center justify-between gap-4 px-6 py-4">
         <div className="flex min-w-0 items-baseline gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">解析入库监控</h1>
           {!loading && overview && (
@@ -731,13 +735,13 @@ export default function IngestionMonitor() {
             <RefreshCw className={`mr-1 h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} /> 刷新
           </button>
         </div>
+        </div>
+        <div className="px-6 pb-4">
+          <PillTabs items={TABS} value={tab} onChange={setTab} />
+        </div>
       </header>
 
       <div className="flex-1 overflow-y-auto p-6">
-      {/* Tab 栏 */}
-      <div className="mb-4">
-        <PillTabs items={TABS} value={tab} onChange={setTab} />
-      </div>
 
       {tab === 'overview' && (
         <div className="space-y-4">
@@ -806,8 +810,70 @@ export default function IngestionMonitor() {
             </div>
           )}
 
+          {/* 采集队列与背压（L1 多队列隔离） */}
+          {!loading && busStats && (
+            <Card
+              title="采集队列与背压"
+              description="按用途隔离队列；队列深度、最老事件年龄与丢弃率反映消费压力"
+              actions={(
+                <span className="flex items-center gap-2 text-xs text-muted-foreground">
+                  <Badge variant={busStats.single_queue ? 'neutral' : 'info'}>
+                    {busStats.single_queue ? '单队列模式' : '多队列模式'}
+                  </Badge>
+                  总深度 {fmtNum(busStats.qsize)}/{fmtNum(busStats.maxsize)} · 丢弃 {fmtNum(busStats.dropped)}
+                  {busStats.drop_ratio > 0 ? `（${(busStats.drop_ratio * 100).toFixed(2)}%）` : ''}
+                </span>
+              )}
+            >
+              {busStats.single_queue ? (
+                <div className="text-xs text-muted-foreground">
+                  当前通过 LOG_BUS_SINGLE_QUEUE=1 回退为单队列；设置后重启生效。
+                </div>
+              ) : (
+                <div className="overflow-x-auto rounded-lg border border-border">
+                  <table className="w-full text-left text-xs">
+                    <thead className="bg-muted">
+                      <tr>
+                        <th className="px-3 py-2">队列</th>
+                        <th className="px-3 py-2">深度</th>
+                        <th className="px-3 py-2">容量</th>
+                        <th className="px-3 py-2">最老事件</th>
+                        <th className="px-3 py-2">已接收</th>
+                        <th className="px-3 py-2">丢弃</th>
+                        <th className="px-3 py-2">丢弃率</th>
+                        <th className="px-3 py-2">Worker</th>
+                      </tr>
+                    </thead>
+                    <tbody>
+                      {Object.entries(busStats.queues || {}).map(([name, q]) => {
+                        const oldest = Number(q.oldest_age_s || 0)
+                        const dropRatio = Number(q.drop_ratio || 0)
+                        return (
+                          <tr key={name} className="border-t border-border">
+                            <td className="px-3 py-2 font-mono text-foreground">{name}</td>
+                            <td className={`px-3 py-2 tabular-nums ${q.qsize > 0 ? 'text-foreground' : 'text-muted-foreground'}`}>{fmtNum(q.qsize)}</td>
+                            <td className="px-3 py-2 tabular-nums text-muted-foreground">{fmtNum(q.maxsize)}</td>
+                            <td className={`px-3 py-2 tabular-nums ${oldest >= 30 ? 'font-medium text-destructive' : oldest >= 10 ? 'text-warning' : 'text-muted-foreground'}`}>
+                              {oldest > 0 ? `${oldest.toFixed(1)}s` : '--'}
+                            </td>
+                            <td className="px-3 py-2 tabular-nums text-muted-foreground">{fmtNum(q.accepted)}</td>
+                            <td className={`px-3 py-2 tabular-nums ${q.dropped > 0 ? 'text-destructive' : 'text-muted-foreground'}`}>{fmtNum(q.dropped)}</td>
+                            <td className={`px-3 py-2 tabular-nums ${dropRatio > 0 ? 'text-warning' : 'text-muted-foreground'}`}>
+                              {dropRatio > 0 ? `${(dropRatio * 100).toFixed(2)}%` : '0%'}
+                            </td>
+                            <td className="px-3 py-2 tabular-nums text-muted-foreground">{q.workers}</td>
+                          </tr>
+                        )
+                      })}
+                    </tbody>
+                  </table>
+                </div>
+              )}
+            </Card>
+          )}
+
           {/* 模板维度统计表 */}
-          <Card title="模板维度统计" description="点击行查看该模板的告警明细（跳转告警列表）" className="p-0" bodyClassName="p-0">
+          <Card title="模板维度统计" description="点击行查看该模板的告警明细（跳转安全告警分析）" className="p-0" bodyClassName="p-0">
             <DataTable
               className="table-stagger"
               columns={strategyColumns}
@@ -815,7 +881,7 @@ export default function IngestionMonitor() {
               loading={loading}
               rowKey={(r) => (r.strategy_id == null ? 'none' : r.strategy_id)}
               onRowClick={(r) => {
-                if (!guardNavPermission('alert', 'view', '告警列表')) return
+                if (!guardNavPermission('alert', 'view', '安全告警分析')) return
                 if (r.device_type) navigate(`/alerts?device_type=${encodeURIComponent(r.device_type)}`)
                 else if (r.strategy_id == null) navigate('/alerts')
               }}

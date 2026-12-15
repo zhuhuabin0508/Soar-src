@@ -100,6 +100,24 @@ export const govCloudApi = {
     qs.set('resource_type', resourceType)
     return request(`/govcloud/jiaotu/sync/status?${qs.toString()}`)
   },
+  // 内网资产测绘（Foeye3）：IP 资产 + 端口服务异步同步（每台设备两个批次）
+  syncIntranetMapping: ({ deviceIds = [], mode = 'full' } = {}) => request(
+    '/govcloud/intranet-mapping/sync',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        device_ids: deviceIds,
+        mode: mode === 'incremental' ? 'incremental' : 'full',
+      }),
+    },
+  ),
+  intranetMappingSyncStatus: ({ batchId, deviceId, resourceType = 'intranet_mapping_host' } = {}) => {
+    const qs = new URLSearchParams()
+    if (batchId) qs.set('batch_id', String(batchId))
+    if (deviceId) qs.set('device_id', String(deviceId))
+    qs.set('resource_type', resourceType)
+    return request(`/govcloud/intranet-mapping/sync/status?${qs.toString()}`)
+  },
   // 青藤组件异步同步：返回每台设备的批次 ID，随后轮询 componentSyncStatus
   syncQingtengComponents: ({ deviceIds = [], mode = 'full', sources = [] } = {}) => request(
     '/govcloud/qingteng/component-sync',

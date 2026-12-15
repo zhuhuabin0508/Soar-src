@@ -31,6 +31,9 @@ export const monitorApi = {
   logs: ({ level = '', keyword = '', afterId = 0, limit = 200 } = {}) =>
     request(`/monitor/logs${_qs({ level, keyword, after_id: afterId, limit })}`),
 
+  // 采集总线队列与背压指标（L1：多队列深度/最老事件/丢弃率）
+  bus: () => request('/monitor/bus'),
+
   // 服务健康：解析服务 / 数据库连接 / 待处理积压
   health: () => request('/monitor/health'),
 

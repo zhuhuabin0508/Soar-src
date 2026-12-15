@@ -261,7 +261,8 @@ def _rule_to_engine_dict(r) -> dict:
 def get_alert_aggregation_config(rule_id) -> dict | None:
     """查询规则的告警聚合配置（复用规则缓存；未配置返回 None）。
 
-    供 Normalizer 阶段在告警落库前做同键同窗合并。
+    供 Normalizer 阶段在告警落库前做同键同窗合并；返回 None 时
+    Normalizer 回退系统默认合并策略（同攻击手法 + 同目标，忽略源 IP）。
     """
     if not rule_id:
         return None

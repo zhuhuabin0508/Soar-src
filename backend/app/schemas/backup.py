@@ -84,6 +84,7 @@ class BackupStrategyRequest(BaseModel):
     enabled: bool = Field(False, description="是否启用自动备份")
     period: str = Field("daily", description="备份周期：daily / weekly / monthly")
     time: str = Field("02:00", description="备份时间（HH:MM）")
+    timeout_minutes: int = Field(60, ge=5, le=720, description="单次备份/恢复的执行超时（分钟，5-720）")
     retention_count: int = Field(10, description="保留最近 N 份")
     retention_days: int = Field(30, description="保留 N 天")
     scope: str = Field("full", description="备份范围")

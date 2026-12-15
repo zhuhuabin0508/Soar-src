@@ -636,6 +636,12 @@ def start_log_receiver_manager() -> None:
         bus = get_bus()
         bus.set_handler(run_pipeline_for_event)
         bus.start()
+        # L2：恢复 pending/failed 事件；仅持锁 worker 启动，避免重复重放
+        try:
+            from app.core.event_spine import start_spine_recovery
+            start_spine_recovery(bus)
+        except Exception:  # noqa: BLE001
+            logger.exception("事件脊柱恢复线程启动失败（不影响接收）")
 
         t = threading.Thread(target=_run_health_check, daemon=True, name="log-receiver-health")
         t.start()

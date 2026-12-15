@@ -79,6 +79,12 @@ def _match_op(actual: Any, op: str, expected: Any) -> bool:
             return str(expected) in str(actual)
         if op == "in_cidr":
             return _ip_in_cidrs(actual, expected)
+        if op in ("in_list", "not_in_list"):
+            if not expected:
+                return False
+            from app.core.lookup_list import match as lookup_match
+
+            return lookup_match(actual, str(expected), negate=(op == "not_in_list"))
         if op in ("gte", "lte", "gt", "lt"):
             a, b = float(actual), float(expected)
             return {"gte": a >= b, "lte": a <= b, "gt": a > b, "lt": a < b}[op]

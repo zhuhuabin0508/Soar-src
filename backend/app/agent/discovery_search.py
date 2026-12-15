@@ -38,6 +38,8 @@ _IP_COLUMNS = {
     # 椒图：主机以内外网 IP 检索；明细行冗余主机 IP 便于直接查组件/端口
     "jiaotu_host": ("intranet_ip", "extranet_ip"),
     "jiaotu_asset": ("intranet_ip", "extranet_ip"),
+    # 青藤资产明细（账号 / 用户组 / Web 应用 / Web 站点）：以展示 IP 为主，其余 IP 列兼容查询
+    "qingteng_asset": ("display_ip", "internal_ip", "external_ip"),
 }
 _CIDR_COLUMNS = {
     "e_government_network": ("cidr",),
@@ -64,6 +66,10 @@ _TEXT_COLUMNS = {
     "jiaotu_asset": (
         "machine_name", "name", "version", "protocol", "path",
         "intranet_ip", "module", "jiaotu_device_name",
+    ),
+    "qingteng_asset": (
+        "hostname", "name", "version", "path", "module", "biz_group",
+        "qingteng_device_name",
     ),
 }
 
@@ -151,6 +157,9 @@ def _extra_text(model, key: str):
     # Excel 表的 JSONB 列是 extra_excel；青藤主机表是 extra（键体系也不同，
     # 查询不存在的键返回 NULL 不命中，无害——这里只为兼容两种列名不抛 AttributeError）
     extra_col = getattr(model, "extra_excel", None) or getattr(model, "extra", None)
+    if extra_col is None:
+        # 该类型没有 JSON 扩展列（如椒图 / 青藤资产明细，原始数据在 payload）
+        return None
     return extra_col[key].astext
 
 
@@ -260,7 +269,11 @@ def _query_table(db, resource_type: str, mode: str, token: str, limit: int) -> t
     if mode == "ip":
         columns = _columns(model, _IP_COLUMNS.get(resource_type, ()))
         clauses = [column == token for column in columns]
-        clauses.extend(_extra_text(model, key) == token for key in EXTRA_IP_KEYS)
+        clauses.extend(
+            extra == token
+            for key in EXTRA_IP_KEYS
+            if (extra := _extra_text(model, key)) is not None
+        )
     elif mode == "cidr":
         columns = _columns(model, _CIDR_COLUMNS.get(resource_type, ()))
         clauses = [column == token for column in columns]
@@ -271,7 +284,11 @@ def _query_table(db, resource_type: str, mode: str, token: str, limit: int) -> t
         columns = _columns(model, _TEXT_COLUMNS.get(resource_type, ()))
         like = f"%{token}%"
         clauses = [column.ilike(like) for column in columns]
-        clauses.extend(_extra_text(model, key).ilike(like) for key in EXTRA_NAME_KEYS)
+        clauses.extend(
+            extra.ilike(like)
+            for key in EXTRA_NAME_KEYS
+            if (extra := _extra_text(model, key)) is not None
+        )
     if not clauses:
         return [], False
     # 全字段返回：各资源类型字段集不同（云主机有 vcpu/内存/磁盘，网络资源有

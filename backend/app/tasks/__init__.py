@@ -18,6 +18,13 @@ from app.tasks.govcloud_sync_tasks import (
 )
 from app.tasks.tool_health_tasks import check_tool_health
 from app.tasks.tool_eval_tasks import run_tool_evals
+from app.tasks.foeye3_asset_tasks import sync_foeye3_assets
+from app.tasks.xdr_taxonomy_tasks import enrich_xdr_threat_taxonomy
+from app.tasks.xdr_related_log_tasks import enrich_xdr_alert_context, fetch_alert_related_log
+from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
+from app.tasks.alert_correction_tasks import process_alert_correction_turn
+from app.tasks.backup_tasks import scan_backup_schedule
+from app.tasks.disk_governance_tasks import disk_governance_check
 
 __all__ = [
     "execute_workflow",
@@ -35,4 +42,12 @@ __all__ = [
     "sync_tianqing_endpoints_task",
     "check_tool_health",
     "run_tool_evals",
+    "sync_foeye3_assets",
+    "enrich_xdr_threat_taxonomy",
+    "enrich_xdr_alert_context",
+    "fetch_alert_related_log",
+    "analyze_alert_comprehensive",
+    "process_alert_correction_turn",
+    "scan_backup_schedule",
+    "disk_governance_check",
 ]

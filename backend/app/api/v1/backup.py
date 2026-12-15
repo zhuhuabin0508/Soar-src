@@ -12,23 +12,30 @@
 - 完整性校验
 - 存储管理与过期清理
 - 上传本地备份文件
-- 自动备份调度器（后台线程）
+- 定时备份调度检查（由 Celery Beat 每分钟触发）
 
-备份策略存储在 SystemConfig 表（``backup.strategy.*`` 前缀），调度器在应用启动时
-启动，每分钟检查是否到达计划时间，到达则触发 pg_dump 备份并按保留策略清理旧备份。
+备份策略存储在 SystemConfig 表（``backup.strategy.*`` 前缀）。Beat 每分钟调用一次
+``run_scheduled_backup_if_due()``，到达计划时间则触发 pg_dump 备份（gzip 压缩导出），
+并清理过期备份的记录与文件。单次备份/恢复的执行超时由策略中的 ``timeout_minutes`` 控制。
 """
 import hashlib
 import logging
 import os
+import shutil
 import subprocess
+import tempfile
 import threading
 import time as _time
 from datetime import datetime, timedelta
+
+from sqlalchemy import text
 
 from app.core.timezone import beijing_now, beijing_now_iso
 
 from fastapi import APIRouter, Depends, File, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
+from sqlalchemy import or_
+from sqlalchemy.engine import make_url
 from sqlalchemy.orm import Session
 
 from app.config import settings
@@ -57,12 +64,52 @@ router = APIRouter(
 # 备份文件存放目录
 BACKUP_DIR = "/app/backups"
 
+# 压缩导出：pg_dump 输出经 gzip 写入，新备份文件以此结尾
+DUMP_SUFFIX = ".sql.gz"
+# 「仅配置数据」范围排除数据的原始日志表（保留表结构）
+RAW_LOG_TABLES = ("device_receive_logs", "event_spine", "parse_error_queue")
+# 备份期间磁盘必须保留的最小可用空间（取固定值与百分比中的较大者）
+MIN_FREE_BYTES = 2 * 1024 ** 3
+MIN_FREE_RATIO = 0.02
+GB = 1024 ** 3
+RUN_LOCK_KEY = "backup:run_lock"
+
+def _db_conn_from_url() -> dict:
+    """从 DATABASE_URL 解析 pg_dump / psql 的连接参数（解析失败返回空）。"""
+    try:
+        url = make_url(settings.DATABASE_URL)
+    except Exception:  # noqa: BLE001
+        logger.warning("DATABASE_URL 无法解析，数据库连接参数回退默认值")
+        return {}
+    return {
+        "DB_USER": url.username,
+        "DB_PASSWORD": url.password,
+        "DB_HOST": url.host,
+        "DB_PORT": url.port,
+        "DB_NAME": url.database,
+    }
+
+
+_DB_FROM_URL = _db_conn_from_url()
+
+
+def _db_conn(name: str, default):
+    """数据库连接参数：显式配置的 DB_* 环境变量优先，未配置时取 DATABASE_URL 的解析值。
+
+    只注入了连接串的进程（如执行定时备份的后台任务容器）据此连到数据库所在主机，
+    而不是默认的本机地址。
+    """
+    if name in os.environ or name in getattr(settings, "model_fields_set", ()):
+        return getattr(settings, name, None) or os.environ.get(name, default)
+    return _DB_FROM_URL.get(name) or default
+
+
 # 数据库连接参数
-DB_USER = getattr(settings, "DB_USER", None) or os.environ.get("DB_USER", "postgres")
-DB_PASSWORD = getattr(settings, "DB_PASSWORD", None) or os.environ.get("DB_PASSWORD", "postgres")
-DB_HOST = getattr(settings, "DB_HOST", None) or os.environ.get("DB_HOST", "localhost")
-DB_PORT = getattr(settings, "DB_PORT", None) or os.environ.get("DB_PORT", "5432")
-DB_NAME = getattr(settings, "DB_NAME", None) or os.environ.get("DB_NAME", "soar")
+DB_USER = _db_conn("DB_USER", "postgres")
+DB_PASSWORD = _db_conn("DB_PASSWORD", "postgres")
+DB_HOST = _db_conn("DB_HOST", "localhost")
+DB_PORT = _db_conn("DB_PORT", "5432")
+DB_NAME = _db_conn("DB_NAME", "soar")
 
 # 系统版本（用于备份记录与版本兼容性校验）
 SYSTEM_VERSION = getattr(settings, "APP_VERSION", None) or "1.0.0"
@@ -72,6 +119,7 @@ DEFAULT_STRATEGY = {
     "enabled": False,
     "period": "daily",
     "time": "02:00",
+    "timeout_minutes": 60,
     "retention_count": 10,
     "retention_days": 30,
     "scope": "full",
@@ -103,6 +151,15 @@ def _compute_checksum(file_path: str, algo: str = "sha256") -> str:
     return h.hexdigest()
 
 
+def _open_text(path: str):
+    """以文本方式打开 SQL 备份文件（兼容 gzip 压缩与未压缩）。"""
+    if path.endswith(".gz"):
+        import gzip
+
+        return gzip.open(path, "rt", encoding="utf-8", errors="ignore")
+    return open(path, "r", encoding="utf-8", errors="ignore")
+
+
 def _get_strategy(db: Session) -> dict:
     """从 SystemConfig 读取备份策略，未配置的用默认值填充。"""
     configs = (
@@ -115,7 +172,7 @@ def _get_strategy(db: Session) -> dict:
     for k, v in db_map.items():
         if k in ("enabled", "is_encrypted"):
             result[k] = str(v).strip().lower() in ("true", "1", "yes", "on")
-        elif k in ("retention_count", "retention_days"):
+        elif k in ("retention_count", "retention_days", "timeout_minutes"):
             try:
                 result[k] = int(v)
             except (ValueError, TypeError):
@@ -138,14 +195,197 @@ def _set_strategy(db: Session, strategy: dict) -> None:
     db.commit()
 
 
-def _run_pg_dump(file_path: str) -> None:
-    """执行 pg_dump 导出全库。"""
+def _pg_env() -> dict:
+    return {**os.environ, "PGPASSWORD": DB_PASSWORD}
+
+
+def _min_free_bytes() -> int:
+    usage = shutil.disk_usage(BACKUP_DIR)
+    return max(MIN_FREE_BYTES, int(usage.total * MIN_FREE_RATIO))
+
+
+def _run_pipeline(
+    cmds: list[list[str]],
+    env: dict,
+    timeout: int,
+    output: str | None = None,
+    guard_disk: bool = False,
+) -> None:
+    """执行命令管道（前一条的输出作为后一条的输入）。
+
+    ``output`` 非空时把最后一条命令的输出写入该文件，否则丢弃。
+    超过 ``timeout`` 秒，或 ``guard_disk`` 开启且备份盘可用空间低于保留线时，终止全部命令。
+    任一命令失败时抛出 ``CalledProcessError``（带失败命令的 stderr）。
+    """
+    procs: list[subprocess.Popen] = []
+    err_files: list = []
+    try:
+        sink = open(output, "wb") if output else None
+        try:
+            prev_stdout = None
+            for idx, cmd in enumerate(cmds):
+                err_file = tempfile.TemporaryFile()
+                proc = subprocess.Popen(
+                    cmd, env=env, stdin=prev_stdout,
+                    stdout=sink if idx == len(cmds) - 1 else subprocess.PIPE,
+                    stderr=err_file,
+                )
+                if prev_stdout is not None:
+                    prev_stdout.close()
+                procs.append(proc)
+                err_files.append(err_file)
+                prev_stdout = proc.stdout
+            deadline = _time.time() + timeout
+            while procs[-1].poll() is None:
+                if _time.time() > deadline:
+                    raise subprocess.TimeoutExpired(cmds[0], timeout)
+                if guard_disk and shutil.disk_usage(BACKUP_DIR).free < _min_free_bytes():
+                    raise RuntimeError(
+                        "磁盘可用空间低于保留线，已中止备份；请清理磁盘或改用「仅配置数据」范围"
+                    )
+                _time.sleep(1)
+        finally:
+            if sink:
+                sink.close()
+        last = procs[-1]
+        # 优先报告带错误输出的命令；最后一条命令失败时总是视为失败
+        for proc, cmd, err_file in reversed(list(zip(procs, cmds, err_files))):
+            if proc.returncode == 0:
+                continue
+            err_file.seek(0)
+            stderr = err_file.read()
+            if stderr or proc is last:
+                raise subprocess.CalledProcessError(proc.returncode, cmd, stderr=stderr)
+    finally:
+        for proc in procs:
+            if proc.poll() is None:
+                proc.kill()
+        for err_file in err_files:
+            err_file.close()
+
+
+def _run_pg_dump(file_path: str, scope: str = "full", timeout: int = 3600) -> None:
+    """导出全库并经 gzip 压缩写入 file_path。
+
+    ``scope="config"`` 时排除原始日志表的数据（保留表结构）。
+    超时或备份盘可用空间低于保留线时终止导出。
+    """
     cmd = [
         "pg_dump", "-U", DB_USER, "-h", DB_HOST, "-p", str(DB_PORT),
-        "-d", DB_NAME, "-f", file_path,
+        "-d", DB_NAME, "-f", "-",
     ]
-    env = {**os.environ, "PGPASSWORD": DB_PASSWORD}
-    subprocess.run(cmd, env=env, timeout=300, check=True, capture_output=True)
+    if scope == "config":
+        cmd.extend(f"--exclude-table-data=public.{t}" for t in RAW_LOG_TABLES)
+    _run_pipeline([cmd, ["gzip"]], env=_pg_env(), timeout=timeout, output=file_path, guard_disk=True)
+
+
+def _precheck_free_space(scope: str) -> None:
+    """备份前检查备份盘可用空间，明显不足时直接失败，避免写满磁盘。
+
+    压缩导出按至少 4 倍压缩比估算下限；估算不准时由导出期间的保留线检查兜底。
+    """
+    try:
+        db = SessionLocal()
+        try:
+            total = db.execute(
+                text("SELECT pg_database_size(:name)"), {"name": DB_NAME}
+            ).scalar() or 0
+            if scope == "config":
+                raw = db.execute(
+                    text(
+                        "SELECT COALESCE(sum(pg_total_relation_size(c.oid)), 0) FROM pg_class c "
+                        "WHERE c.relkind = 'r' AND c.relname = ANY(:tables)"
+                    ),
+                    {"tables": list(RAW_LOG_TABLES)},
+                ).scalar() or 0
+                total -= raw
+        finally:
+            db.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("备份前空间预估失败，跳过预检: %s", exc)
+        return
+    need = max(int(total) // 4, MIN_FREE_BYTES)
+    free = shutil.disk_usage(BACKUP_DIR).free
+    if free < need + _min_free_bytes():
+        raise RuntimeError(
+            f"备份盘可用空间不足（可用 {free / GB:.0f} GB，预计至少需要 {need / GB:.0f} GB），"
+            "请先清理磁盘或改用「仅配置数据」范围"
+        )
+
+
+_run_lock = threading.Lock()
+# 运行锁的过期时间：覆盖策略允许的最大超时（720 分钟）并留出余量
+RUN_LOCK_TTL_SECONDS = 720 * 60 + 300
+
+
+def _acquire_run_lock() -> str | None:
+    """获取跨进程备份运行锁，返回锁类型（redis / local）；已被占用时返回 None。
+
+    Redis 不可用时退化为进程内锁。
+    """
+    try:
+        from app.core.redis_client import get_redis
+
+        if get_redis().set(RUN_LOCK_KEY, "1", nx=True, ex=RUN_LOCK_TTL_SECONDS):
+            return "redis"
+        return None  # Redis 可用但锁已被其他任务持有
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("备份 Redis 锁不可用，退化进程内锁: %s", exc)
+    return "local" if _run_lock.acquire(blocking=False) else None
+
+
+def _release_run_lock(kind: str | None) -> None:
+    if kind == "redis":
+        try:
+            from app.core.redis_client import get_redis
+
+            get_redis().delete(RUN_LOCK_KEY)
+        except Exception:  # noqa: BLE001
+            pass
+    elif kind == "local":
+        _run_lock.release()
+
+
+def _notify_failure(db: Session, record: BackupRecord, err: str) -> None:
+    """备份失败时推送通知中心并写入审计日志（不阻断主流程）。"""
+    try:
+        from app.core.audit import log_audit
+
+        log_audit(
+            db, username="system", action="execute", resource_type="backup",
+            resource_id=str(record.id), result="failed",
+            detail={"name": record.name, "backup_type": record.backup_type, "error": err[:500]},
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("备份失败审计写入失败（忽略）: %s", exc)
+    try:
+        from app.core.notification_dispatch import dispatch_notification
+
+        dispatch_notification(
+            db, event_type="system_alert", title="数据备份失败",
+            content=f"备份「{record.name}」执行失败：{err[:200]}。请检查磁盘空间，或调整备份范围与执行超时。",
+            related_type="backup", related_id=record.id,
+        )
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("备份失败通知发送失败（忽略）: %s", exc)
+
+
+def _mark_failed(db: Session, record: BackupRecord, err: str, start: float) -> None:
+    """把备份标记为失败，并删除已写出的半成品文件。"""
+    if os.path.isfile(record.file_path):
+        try:
+            os.remove(record.file_path)
+        except OSError as exc:
+            logger.warning("删除残留备份文件失败: %s, %s", record.file_path, exc)
+    record.status = "failed"
+    record.error_message = err
+    record.completed_at = beijing_now()
+    record.duration_seconds = round(_time.time() - start, 2)
+    db.commit()
+    db.refresh(record)
+    logger.error("备份失败: id=%s, error=%s", record.id, err)
+    _notify_failure(db, record, err)
 
 
 def _do_backup(
@@ -185,7 +425,7 @@ def _create_backup_record(
     """创建 running 状态的备份记录（不执行 pg_dump）。"""
     os.makedirs(BACKUP_DIR, exist_ok=True)
     ts = beijing_now().strftime("%Y%m%d_%H%M%S")
-    file_name = f"backup_{ts}.sql"
+    file_name = f"backup_{ts}{DUMP_SUFFIX}"
     file_path = os.path.join(BACKUP_DIR, file_name)
     display_name = name or f"backup_{ts}"
 
@@ -220,8 +460,17 @@ def _execute_backup(record_id: int) -> None:
             logger.error("备份记录不存在: id=%s", record_id)
             return
         start = _time.time()
+        strategy = _get_strategy(db)
+        timeout_minutes = int(strategy.get("timeout_minutes") or 60)
         try:
-            _run_pg_dump(record.file_path)
+            lock_kind = _acquire_run_lock()
+            if lock_kind is None:
+                raise RuntimeError("已有备份任务正在执行，请稍后再试")
+            try:
+                _precheck_free_space(record.scope or "full")
+                _run_pg_dump(record.file_path, record.scope or "full", timeout=timeout_minutes * 60)
+            finally:
+                _release_run_lock(lock_kind)
             size_mb = os.path.getsize(record.file_path) / (1024 * 1024)
             checksum = _compute_checksum(record.file_path)
             record.file_size_mb = round(size_mb, 2)
@@ -239,24 +488,57 @@ def _execute_backup(record_id: int) -> None:
             )
         except subprocess.CalledProcessError as exc:
             err = (exc.stderr.decode("utf-8", errors="ignore") if exc.stderr else str(exc))
-            record.status = "failed"
-            record.error_message = err
-            record.completed_at = beijing_now()
-            record.duration_seconds = round(_time.time() - start, 2)
-            db.commit()
-            db.refresh(record)
-            logger.error("备份失败: id=%s, error=%s", record.id, err)
+            _mark_failed(db, record, err, start)
         except subprocess.TimeoutExpired:
-            err = "pg_dump 执行超时（300 秒）"
-            record.status = "failed"
-            record.error_message = err
-            record.completed_at = beijing_now()
-            record.duration_seconds = round(_time.time() - start, 2)
-            db.commit()
-            db.refresh(record)
-            logger.error("备份超时: id=%s", record.id)
+            _mark_failed(db, record, f"pg_dump 执行超时（{timeout_minutes} 分钟）", start)
+        except Exception as exc:  # noqa: BLE001
+            _mark_failed(db, record, str(exc) or exc.__class__.__name__, start)
     finally:
         db.close()
+
+
+def _purge_allowed(db: Session, strategy: dict) -> bool:
+    """是否存在比所有待过期备份都新的成功备份（执行过期清理的前提）。
+
+    待过期备份 = 已标记过期，或按保留策略（份数 / 天数）将被标记为过期的记录。
+    最近一次备份失败时返回 False：此时继续清理会把可用的历史备份删光。
+    """
+    latest = db.query(BackupRecord).order_by(BackupRecord.created_at.desc()).first()
+    if latest is None or latest.status != "completed":
+        return False
+    cutoff = beijing_now() - timedelta(days=int(strategy.get("retention_days", 30)))
+    candidates = (
+        db.query(BackupRecord)
+        .filter(or_(BackupRecord.expired.is_(True), BackupRecord.created_at < cutoff))
+        .all()
+    )
+    # 按份数超出保留范围的记录（最近 N 份之外）
+    candidates += (
+        db.query(BackupRecord)
+        .filter(BackupRecord.status == "completed")
+        .order_by(BackupRecord.created_at.desc())
+        .offset(int(strategy.get("retention_count", 10)))
+        .all()
+    )
+    return all(latest.created_at > r.created_at for r in candidates)
+
+
+def _notify_purge_skipped(db: Session) -> None:
+    """跳过过期备份清理时通知管理员（不阻断主流程）。"""
+    logger.warning("最近一次备份未成功或缺少保留期内的成功备份，已跳过过期备份清理")
+    try:
+        from app.core.notification_dispatch import dispatch_notification
+
+        dispatch_notification(
+            db, event_type="system_alert", title="已跳过过期备份清理",
+            content="最近一次备份未成功，或没有保留期内的新成功备份，本次未清理过期备份，"
+                    "以免删光可用的历史备份。请检查备份失败原因并尽快恢复备份。",
+            related_type="backup", created_by="system",
+        )
+        db.commit()
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        logger.warning("跳过清理通知发送失败（忽略）: %s", exc)
 
 
 def _cleanup_by_retention(db: Session, strategy: dict) -> int:
@@ -296,91 +578,72 @@ def _cleanup_by_retention(db: Session, strategy: dict) -> int:
     return deleted
 
 
-# ============ 自动备份调度器（后台线程） ============
+# ============ 定时备份调度检查（Celery Beat 每分钟调用） ============
 
-_scheduler_started = False
-_scheduler_lock = threading.Lock()
+LAST_RUN_KEY = "backup.strategy._last_run"
 
 
-def _backup_scheduler_loop() -> None:
-    """自动备份调度器：每分钟检查是否到达计划时间，到达则触发备份。
+def _scheduled_occurrence(now: datetime, period: str, run_time: str) -> tuple[datetime, str]:
+    """计算不晚于 now 的最近一次计划时间及其标识。"""
+    try:
+        hh, mm = run_time.split(":")
+        hour, minute = int(hh), int(mm)
+    except (ValueError, AttributeError):
+        hour, minute = 2, 0
+    stamp = {"hour": hour, "minute": minute, "second": 0, "microsecond": 0}
+    if period == "weekly":
+        occurrence = (now - timedelta(days=now.weekday())).replace(**stamp)
+        if occurrence > now:
+            occurrence -= timedelta(days=7)
+    elif period == "monthly":
+        occurrence = now.replace(day=1).replace(**stamp)
+        if occurrence > now:
+            occurrence = (occurrence - timedelta(days=1)).replace(day=1)
+    else:
+        occurrence = now.replace(**stamp)
+        if occurrence > now:
+            occurrence -= timedelta(days=1)
+    return occurrence, occurrence.strftime("%Y-%m-%d %H:%M")
 
-    启动时由 main.py 调用 start_backup_scheduler() 启动守护线程。
+
+def run_scheduled_backup_if_due() -> dict:
+    """到达自动备份计划时间后执行一次备份，并清理过期备份的记录与文件。
+
+    由 Celery Beat 每分钟触发、在 Worker 中执行。按「最近一次计划时间」判断：
+    同一计划只执行一次；到点时服务不可用，恢复后会补执行。
     """
-    logger.info("备份调度器已启动，每分钟检查计划时间")
-    last_run_key = "backup.strategy._last_run"
-    while True:
-        try:
-            db = SessionLocal()
-            try:
-                strategy = _get_strategy(db)
-                if not strategy.get("enabled"):
-                    _time.sleep(60)
-                    continue
-                now = beijing_now()
-                period = strategy.get("period", "daily")
-                run_time = strategy.get("time", "02:00")
-                try:
-                    hh, mm = run_time.split(":")
-                    target_h, target_m = int(hh), int(mm)
-                except (ValueError, AttributeError):
-                    target_h, target_m = 2, 0
-
-                # 判断是否到达计划时间
-                due = False
-                if period == "daily":
-                    due = now.hour == target_h and now.minute == target_m
-                elif period == "weekly":
-                    # 每周一
-                    due = now.weekday() == 0 and now.hour == target_h and now.minute == target_m
-                elif period == "monthly":
-                    # 每月 1 号
-                    due = now.day == 1 and now.hour == target_h and now.minute == target_m
-
-                if not due:
-                    _time.sleep(60)
-                    continue
-
-                # 防止同一分钟内重复执行
-                last_run_cfg = db.query(SystemConfig).filter(SystemConfig.key == last_run_key).first()
-                last_run_str = last_run_cfg.value if last_run_cfg else ""
-                current_key = now.strftime("%Y-%m-%d %H:%M")
-                if last_run_str == current_key:
-                    _time.sleep(60)
-                    continue
-
-                logger.info("触发自动备份: period=%s, time=%s", period, run_time)
-                _do_backup(
-                    db, backup_type="scheduled", scope=strategy.get("scope", "full"),
-                    storage_location=strategy.get("storage_location", "local"),
-                    is_encrypted=bool(strategy.get("is_encrypted", False)),
-                    created_by="scheduler",
-                )
-                # 更新最后执行时间
-                if last_run_cfg:
-                    last_run_cfg.value = current_key
-                else:
-                    db.add(SystemConfig(key=last_run_key, value=current_key, description="调度器最后执行时间"))
-                db.commit()
-                # 清理过期
-                _cleanup_by_retention(db, strategy)
-            finally:
-                db.close()
-        except Exception as exc:  # noqa: BLE001
-            logger.exception("备份调度器异常: %s", exc)
-        _time.sleep(60)
-
-
-def start_backup_scheduler() -> None:
-    """启动备份调度器守护线程（幂等，仅启动一次）。"""
-    global _scheduler_started
-    with _scheduler_lock:
-        if _scheduler_started:
-            return
-        _scheduler_started = True
-    t = threading.Thread(target=_backup_scheduler_loop, daemon=True, name="backup-scheduler")
-    t.start()
-    logger.info("备份调度器线程已启动")
+    db = SessionLocal()
+    try:
+        strategy = _get_strategy(db)
+        if not strategy.get("enabled"):
+            return {"ran": False, "reason": "自动备份未启用"}
+        now = beijing_now()
+        _, occurrence_key = _scheduled_occurrence(now, str(strategy.get("period", "daily")), str(strategy.get("time", "02:00")))
+        cfg = db.query(SystemConfig).filter(SystemConfig.key == LAST_RUN_KEY).first()
+        if cfg and cfg.value == occurrence_key:
+            return {"ran": False, "reason": "本次计划已执行"}
+        # 先登记再执行：任务被重复投递或执行耗时较长时不会重复触发
+        if cfg:
+            cfg.value = occurrence_key
+        else:
+            db.add(SystemConfig(key=LAST_RUN_KEY, value=occurrence_key, description="调度器最后执行时间"))
+        db.commit()
+        logger.info("触发自动备份: period=%s, time=%s", strategy.get("period"), strategy.get("time"))
+        _do_backup(
+            db, backup_type="scheduled", scope=strategy.get("scope", "full"),
+            storage_location=strategy.get("storage_location", "local"),
+            is_encrypted=bool(strategy.get("is_encrypted", False)),
+            created_by="scheduler",
+        )
+        # 清理前确认存在比待过期备份更新的成功备份：否则不清理（也不标记过期，
+        # 已标记过期的备份在页面上不可下载 / 恢复），保留全部历史备份并通知管理员
+        if not _purge_allowed(db, strategy):
+            _notify_purge_skipped(db)
+            return {"ran": True, "expired": 0, "purged": 0, "purge_skipped": True}
+        expired = _cleanup_by_retention(db, strategy)
+        return {"ran": True, "expired": expired, "purged": _purge_expired(db)}
+    finally:
+        db.close()
 
 
 # ============ 路由 ============
@@ -446,11 +709,12 @@ def set_strategy(
     db: Session = Depends(get_db),
     _: User = Depends(require_permission("system_config", "edit")),
 ) -> dict:
-    """更新备份策略配置（启用后调度器按计划自动备份）。"""
+    """更新备份策略配置（启用后由定时任务按计划自动备份）。"""
     strategy = {
         "enabled": payload.enabled,
         "period": payload.period,
         "time": payload.time,
+        "timeout_minutes": payload.timeout_minutes,
         "retention_count": payload.retention_count,
         "retention_days": payload.retention_days,
         "scope": payload.scope,
@@ -594,6 +858,8 @@ def backup_detail(
     modules = []
     if scope == "full":
         modules = [{"module": k, "tables": v} for k, v in MODULE_TABLES.items()]
+    elif scope == "config":
+        modules = [{"module": k, "tables": v} for k, v in MODULE_TABLES.items()]
     else:
         for m in scope.split(","):
             m = m.strip()
@@ -659,6 +925,24 @@ def verify_backup(
     }
 
 
+def _purge_expired(db: Session) -> int:
+    """删除所有标记为过期的备份记录及其文件，返回清理数量。"""
+    expired = db.query(BackupRecord).filter(BackupRecord.expired.is_(True)).all()
+    deleted = 0
+    for r in expired:
+        if os.path.isfile(r.file_path):
+            try:
+                os.remove(r.file_path)
+            except OSError as exc:
+                logger.warning("删除过期备份文件失败: %s, %s", r.file_path, exc)
+                continue
+        db.delete(r)
+        deleted += 1
+    db.commit()
+    logger.info("清理过期备份: deleted=%d", deleted)
+    return deleted
+
+
 @router.post("/cleanup-expired")
 def cleanup_expired(
     db: Session = Depends(get_db),
@@ -669,22 +953,9 @@ def cleanup_expired(
     Returns:
         ``{deleted, failed}`` 清理数量统计。
     """
-    expired = db.query(BackupRecord).filter(BackupRecord.expired.is_(True)).all()
-    deleted = 0
-    failed = 0
-    for r in expired:
-        if os.path.isfile(r.file_path):
-            try:
-                os.remove(r.file_path)
-                deleted += 1
-            except OSError:
-                failed += 1
-        else:
-            deleted += 1
-        db.delete(r)
-    db.commit()
-    logger.info("清理过期备份: deleted=%d, failed=%d", deleted, failed)
-    return {"deleted": deleted, "failed": failed}
+    expired = db.query(BackupRecord).filter(BackupRecord.expired.is_(True)).count()
+    deleted = _purge_expired(db)
+    return {"deleted": deleted, "failed": expired - deleted}
 
 
 @router.post("/upload")
@@ -699,7 +970,7 @@ async def upload_backup(
     """
     if not file.filename:
         raise HTTPException(status_code=400, detail="未提供文件名")
-    allowed_ext = (".sql", ".bak", ".tar.gz", ".zip", ".dump")
+    allowed_ext = (".sql", ".bak", ".tar.gz", ".zip", ".dump", ".sql.gz")
     lower_name = file.filename.lower()
     if not (lower_name.endswith(allowed_ext)):
         raise HTTPException(status_code=400, detail=f"不支持的文件格式，仅支持 {', '.join(allowed_ext)}")
@@ -809,7 +1080,7 @@ def restore_backup(
         if target_tables:
             tmp_path = record.file_path + f".partial_{beijing_now().strftime('%H%M%S')}.sql"
             try:
-                with open(record.file_path, "r", encoding="utf-8", errors="ignore") as src, \
+                with _open_text(record.file_path) as src, \
                      open(tmp_path, "w", encoding="utf-8") as dst:
                     capturing = False
                     for line in src:
@@ -826,14 +1097,21 @@ def restore_backup(
                 logger.warning("部分恢复提取失败，回退全量: %s", exc)
                 restore_file = record.file_path
 
-    cmd = [
+    psql_cmd = [
         "psql", "-U", DB_USER, "-h", DB_HOST, "-p", str(DB_PORT),
-        "-d", DB_NAME, "-f", restore_file,
+        "-d", DB_NAME,
     ]
-    env = {**os.environ, "PGPASSWORD": DB_PASSWORD}
+    timeout_minutes = int(_get_strategy(db).get("timeout_minutes") or 60)
 
     try:
-        subprocess.run(cmd, env=env, timeout=300, check=True, capture_output=True)
+        if restore_file.endswith(".gz"):
+            # 压缩备份：gunzip 解压后直接送入 psql，不落盘
+            _run_pipeline([["gunzip", "-c", restore_file], psql_cmd], env=_pg_env(), timeout=timeout_minutes * 60)
+        else:
+            subprocess.run(
+                psql_cmd + ["-f", restore_file], env=_pg_env(),
+                timeout=timeout_minutes * 60, check=True, capture_output=True,
+            )
         logger.info("恢复完成: backup_id=%s, mode=%s", backup_id, payload.mode)
         return RestoreResponse(
             success=True,
@@ -848,7 +1126,7 @@ def restore_backup(
         logger.error("恢复失败: backup_id=%s, error=%s", backup_id, err)
         return RestoreResponse(success=False, message=f"恢复失败: {err}", backup_id=backup_id)
     except subprocess.TimeoutExpired:
-        err = "psql 执行超时（300 秒）"
+        err = f"psql 执行超时（{timeout_minutes} 分钟）"
         record.status = "failed"
         record.error_message = err
         db.commit()

@@ -52,6 +52,7 @@ export function ConfirmDialog({
   variant = 'danger',
   onConfirm,
   onCancel,
+  zIndex = 'z-modal',
 }) {
   return (
     <Modal
@@ -59,6 +60,7 @@ export function ConfirmDialog({
       title={title}
       onClose={onCancel}
       maxWidth="max-w-md"
+      zIndex={zIndex}
       footer={
         <>
           <button type="button" onClick={onCancel} className="btn-secondary btn-sm">
@@ -93,7 +95,9 @@ function _setState(updater) {
   _listeners.forEach((fn) => fn())
 }
 
-let _state = { open: false, title: '', message: '', confirmText: '确定', cancelText: '取消', variant: 'danger' }
+let _state = {
+  open: false, title: '', message: '', confirmText: '确定', cancelText: '取消', variant: 'danger', zIndex: 'z-modal',
+}
 
 /**
  * 命令式确认弹窗，返回 Promise<boolean>。
@@ -103,6 +107,7 @@ let _state = { open: false, title: '', message: '', confirmText: '确定', cance
  * @param {string} [opts.confirmText='确定']
  * @param {string} [opts.cancelText='取消']
  * @param {'danger'|'warning'|'info'} [opts.variant='danger']
+ * @param {string} [opts.zIndex='z-modal'] 层级类；从更高层抽屉内调用时需传更高的层级
  * @returns {Promise<boolean>} true=确认，false=取消
  */
 export function confirm(opts = {}) {
@@ -115,6 +120,7 @@ export function confirm(opts = {}) {
       confirmText: opts.confirmText || '确定',
       cancelText: opts.cancelText || '取消',
       variant: opts.variant || 'danger',
+      zIndex: opts.zIndex || 'z-modal',
     }))
   })
 }
@@ -144,6 +150,7 @@ export function ConfirmDialogHost() {
       confirmText={s.confirmText}
       cancelText={s.cancelText}
       variant={s.variant}
+      zIndex={s.zIndex}
       onConfirm={() => _resolve(true)}
       onCancel={() => _resolve(false)}
     />

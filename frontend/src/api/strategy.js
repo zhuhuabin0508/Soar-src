@@ -27,8 +27,27 @@ export const strategyApi = {
   // 模板详情：线上版本 config + 草稿 draft_config（存在时）+ 版本摘要
   detail: (id) => request(`/ingest/strategies/${id}`),
   // 发布草稿：draft_config 替换线上 config，生成版本快照 + 审计
-  publish: (id, remark = '') =>
-    request(`/ingest/strategies/${id}/publish`, { method: 'POST', body: { remark } }),
+  // breakGlassReason：R5 归一化回放门禁未通过时的破例原因（留证放行）
+  publish: (id, remark = '', breakGlassReason = '') =>
+    request(`/ingest/strategies/${id}/publish`, {
+      method: 'POST',
+      body: { remark, break_glass_reason: breakGlassReason },
+    }),
+  // R5 真实样本：列表/新增/更新/删除（样本随模板保存，不随版本快照）
+  samples: (id) => request(`/ingest/strategies/${id}/samples`),
+  createSample: (id, body) => request(`/ingest/strategies/${id}/samples`, { method: 'POST', body }),
+  updateSample: (id, sampleId, body) =>
+    request(`/ingest/strategies/${id}/samples/${sampleId}`, { method: 'PUT', body }),
+  removeSample: (id, sampleId) =>
+    request(`/ingest/strategies/${id}/samples/${sampleId}`, { method: 'DELETE' }),
+  // 回放全部启用样本并落一条门禁证明（不发布）
+  replaySamples: (id, useDraft = true, threshold = null) =>
+    request(`/ingest/strategies/${id}/replay`, {
+      method: 'POST',
+      body: { use_draft: useDraft, ...(threshold != null ? { threshold } : {}) },
+    }),
+  // 历史门禁证明（发布/手动回放均记录）
+  proofs: (id, limit = 20) => request(`/ingest/strategies/${id}/proofs?limit=${limit}`),
   // 丢弃草稿（恢复以线上版本为准）
   discardDraft: (id) => request(`/ingest/strategies/${id}/draft`, { method: 'DELETE' }),
   // 版本历史列表（含 is_current 标记）

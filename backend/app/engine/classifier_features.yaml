@@ -57,7 +57,7 @@ device_types:
     validators: []
 
   # ------------------------------------------------------------------
-  # 深信服 XDR 安全告警（REST/推送 JSON，type=security_alert 外层标记）
+  # 深信服 XDR 安全告警（REST/推送 JSON；外层 type 区分安全告警/NDR/EDR 推送）
   # ------------------------------------------------------------------
   - device_type: sangfor_xdr
     specificity: 90
@@ -67,6 +67,6 @@ device_types:
     match:
       type: all
       conditions:
-        - { field: type, op: eq, value: security_alert }
+        - { field: type, op: in, value: [security_alert, ndr-update-alert, edr-update-alert, ALERT] }
         - { field: data, op: exists }
     validators: []

@@ -102,6 +102,8 @@ from app.dependencies import (
     get_current_user, has_permission_for_user, is_admin, require_permission,
 )
 from app.devices.action_executor import execute_device_action
+from app.models.alert_event import AlertEvent
+from app.models.alert_handle_log import AlertHandleLog
 from app.models.ban_hit_stat import BanHitStat
 from app.models.ban_hit_daily import BanHitDaily
 from app.models.device import Device, DeviceAction
@@ -1200,6 +1202,40 @@ def ticket_cc_options(
 
 # ============ 发起 ============
 
+def _link_ticket_to_alert(db, alert_id: int, ticket, flow_name: str, current_user) -> None:
+    """告警一键发起工单后回写告警：未处置 → 生成事件，并追加处置时间线。
+
+    仅「未处置」告警变更状态，已有处置结论（已加白/误报等）保持原状。
+    回写处置状态属于告警处置操作：当前用户具备告警处置权限（alert:handle）时才变更
+    状态并记录一条「发起工单」处置记录；无权限时仅保留工单与告警的关联。
+    不提交事务，由调用方统一 commit / rollback。
+    """
+    if not has_permission_for_user(db, current_user, "alert", "handle"):
+        return
+    alert = db.query(AlertEvent).filter(AlertEvent.id == alert_id).first()
+    if alert is None:
+        return
+    from_status = alert.deal_status if alert.deal_status is not None else 0
+    to_status = from_status
+    if from_status == 0:
+        alert.deal_status = 10
+        alert.deal_status_name = "生成事件"
+        alert.handled_at = beijing_now()
+        to_status = 10
+    db.add(AlertHandleLog(
+        alert_id=alert.id,
+        action="create_ticket",
+        from_status=from_status,
+        to_status=to_status,
+        from_assignee=alert.assignee_name or "",
+        to_assignee=alert.assignee_name or "",
+        operator_id=current_user.id,
+        operator_name=current_user.display_name or current_user.username,
+        comment=f"发起工单 {ticket.ticket_no}（{flow_name}）",
+    ))
+    db.flush()
+
+
 @router.post("", status_code=201)
 def create_ticket(
     body: TicketCreate,
@@ -1231,6 +1267,14 @@ def create_ticket(
     if not admin and not (start_groups & my_groups):
         raise HTTPException(status_code=403, detail="您不属于该流程的可发起分组")
 
+    # 关联告警：告警必须存在；编号与 UUID 同时给出时必须指向同一条告警
+    if body.related_alert_id is not None:
+        related_alert = db.query(AlertEvent).filter(AlertEvent.id == body.related_alert_id).first()
+        if related_alert is None:
+            raise HTTPException(status_code=404, detail="关联告警不存在")
+        if body.related_alert_uuid and related_alert.uuid != body.related_alert_uuid:
+            raise HTTPException(status_code=422, detail="关联告警编号与告警 UUID 不一致")
+
     # 字段校验（先剔除未命中匹配规则的扩展字段值，再校验必填/类型/枚举；
     # 引用联动字段选项 = 本工单已提交值 + 本次提交值）
     values = strip_hidden_field_values(
@@ -1259,14 +1303,16 @@ def create_ticket(
 
     end = is_end_node(target)
     # 自动研判：对 src_ip/dst_ip 全部有效 IP 做资产匹配 + 威胁情报 + 智能体
-    # 研判（按字段开关，失败不阻塞发起）；IP 数 > 同步阈值时返回 pending
-    # 占位（bg_plan 非空），工单落库后由后台线程补全
+    # 研判（按字段开关，失败不阻塞发起）。发起链路强制后台：这里只生成
+    # pending 占位与后台计划，工单先落库返回，外部接口查询由后台线程补全，
+    # 避免知道创宇/360 等情报接口不可达时把提交卡在串行 HTTP 超时上
     enrichment = None
     enrich_bg_plan = None
     enrich_agent_ips: list[str] = []
     try:
         enrichment, enrich_bg_plan, enrich_agent_ips = build_ticket_enrichment(
-            db, start_node.get("fields") or [], values, title=body.title
+            db, start_node.get("fields") or [], values, title=body.title,
+            force_background=True,
         )
     except Exception as exc:  # noqa: BLE001
         logger.warning("工单自动研判失败（忽略，不阻塞发起）: %s", exc)
@@ -1362,11 +1408,23 @@ def create_ticket(
         _notify_next_group(db, ticket, target.get("name") or route_to, sorted(_csv_group_ids(ticket)))
     db.commit()
     db.refresh(ticket)
+    # 告警一键发起：具备告警处置权限时，未处置告警置为「生成事件」并写处置时间线；
+    # 无权限时只保留关联（失败不影响工单）
+    if body.related_alert_id:
+        try:
+            _link_ticket_to_alert(db, body.related_alert_id, ticket, flow.name, current_user)
+            db.commit()
+        except Exception:  # noqa: BLE001
+            db.rollback()
+            logger.warning(
+                "告警回写工单关联失败: alert=%s ticket=%s",
+                body.related_alert_id, ticket.id, exc_info=True,
+            )
     # 自动研判后台异步执行（不阻塞发起，完成后回写 enrichment_data）：
-    # - IP 数超同步阈值：enrichment 后台线程先补全资产/情报（bg_plan 内
-    #   含 agent 标记，worker 完成后同线程链式执行智能体研判，避免双线
-    #   程并发回写相互覆盖）；
-    # - 同步路径：仅智能体研判（LLM 耗时）转后台线程。
+    # - 发起链路固定后台：enrichment 后台线程补全资产/情报（bg_plan 内含
+    #   agent 标记，worker 完成后同线程链式执行智能体研判，避免双线程
+    #   并发回写相互覆盖）；
+    # - 兜底：同步构建路径（其它调用方）仅智能体研判（LLM 耗时）转后台。
     if enrich_bg_plan is not None:
         start_enrichment_bg(ticket.id, enrich_bg_plan, body.title)
     elif enrich_agent_ips:
@@ -3300,6 +3358,9 @@ def _sync_ban_from_ticket(db: Session, ticket: Ticket, node: dict, values: dict,
         .first()
     )
     if dup is not None:
+        # 旧版本写入的历史记录可能缺归属地区，重新同步时补全
+        if not (dup.region or "").strip():
+            dup.region = resolve_ban_region(db, ip)
         return
     now = beijing_now()
     record = BanRecord(
@@ -3316,6 +3377,7 @@ def _sync_ban_from_ticket(db: Session, ticket: Ticket, node: dict, values: dict,
         ticket_no=ticket.ticket_no,
         ticket_node=str(node.get("key") or ""),
         ban_device=device or None,
+        ban_operator=(user.username or "")[:64],
     )
     db.add(record)
     logger.info(

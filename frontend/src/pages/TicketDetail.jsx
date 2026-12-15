@@ -1122,7 +1122,7 @@ export default function TicketDetail() {
               {ticket.related_alert_id && (
                 <span className="flex items-center gap-1">
                   <Link2 className="h-3.5 w-3.5" />
-                  关联告警：<Link to={`/alerts?alert_id=${ticket.related_alert_id}`} onClick={(e) => { if (!guardNavPermission('alert', 'view', '告警列表')) e.preventDefault() }} className="text-primary hover:underline">#{ticket.related_alert_id}</Link>
+                  关联告警：<Link to={`/alerts?alert_id=${ticket.related_alert_id}`} onClick={(e) => { if (!guardNavPermission('alert', 'view', '安全告警分析')) e.preventDefault() }} className="text-primary hover:underline">#{ticket.related_alert_id}</Link>
                 </span>
               )}
             </div>
@@ -1182,19 +1182,17 @@ export default function TicketDetail() {
             )}
           </div>
         </div>
-      </div>
-
-      {/* Tab 行：工单详情（流转历史）/ 安全上下文（自动研判） */}
-      <div className="mb-4">
-        <PillTabs
-          items={[
-            { key: 'detail', label: '工单详情', icon: ClipboardList },
-            { key: 'enrich', label: '安全上下文', icon: ShieldCheck },
-            { key: 'score', label: '价值评分', icon: Gauge },
-          ]}
-          value={activeTab}
-          onChange={setActiveTab}
-        />
+        <div className="mt-4">
+          <PillTabs
+            items={[
+              { key: 'detail', label: '工单详情', icon: ClipboardList },
+              { key: 'enrich', label: '安全上下文', icon: ShieldCheck },
+              { key: 'score', label: '价值评分', icon: Gauge },
+            ]}
+            value={activeTab}
+            onChange={setActiveTab}
+          />
+        </div>
       </div>
 
       <div className="flex items-start gap-4">

@@ -1705,6 +1705,7 @@ def _record_item(db: Session, r: BanRecord) -> dict:
         "record_id": r.record_id or "",
         "ban_source": r.ban_source or "auto",
         "ban_source_label": _BAN_SOURCE_LABELS.get(r.ban_source or "auto", r.ban_source or "auto"),
+        "ban_operator": r.ban_operator or "",
         "source_instance_id": r.source_instance_id,
         # 工单同步来源信息（ban_source=ticket 时有值）
         "ticket_id": r.ticket_id,
@@ -1973,6 +1974,8 @@ def sync_banned_ips_to_device(
         r.ban_device = target_device.name
         r.expire_time = expire_time
         r.created_at = now
+        # 导入待同步记录在实际下发成功时记录执行同步的操作人
+        r.ban_operator = (user.username or "")[:64]
         body_data = result.get("response_body")
         r.record_id = ban_target.extract_record_id(body_data)
         # 同步 legacy 已封禁 IP 表（其他页面/智能体工具读该表）
@@ -2099,10 +2102,14 @@ def _apply_ban_record_filters(
         query = query.filter(
             BanRecord.expire_time <= _parse_ban_filter_date(expire_from, end_of_day=True)
         )
-    # 解封操作人（当前台账仅记录解封操作人，封禁发起人未单独落库）
+    # 操作人：同时匹配封禁发起人与解封操作人
     op_kw = (operator or "").strip()
     if op_kw:
-        query = query.filter(BanRecord.unban_operator.ilike(f"%{op_kw}%"))
+        like = f"%{op_kw}%"
+        query = query.filter(or_(
+            BanRecord.ban_operator.ilike(like),
+            BanRecord.unban_operator.ilike(like),
+        ))
     return query
 
 
@@ -2118,7 +2125,7 @@ def list_banned_ips(
     created_to: str = Query("", description="开始封禁时间止（YYYY-MM-DD，含当天）"),
     expire_from: str = Query("", description="解封时间起（YYYY-MM-DD）"),
     expire_to: str = Query("", description="解封时间止（YYYY-MM-DD，含当天）"),
-    operator: str = Query("", description="解封操作人关键词"),
+    operator: str = Query("", description="操作人关键词（封禁/解封）"),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
@@ -2718,6 +2725,7 @@ def _issue_manual_ban(
             ban_device=device.name,
             record_id=record_id,
             status="active",
+            ban_operator=(user.username or "")[:64],
         )
         db.add(record)
         # 同步 legacy 已封禁 IP 表
@@ -2834,6 +2842,7 @@ _WB_EXPORT_FIELDS = {
     "reason": ("封禁原因", lambda r: r.reason or ""),
     "region": ("归属地区", lambda r: r.region or ""),
     "ban_source": ("封禁方式", lambda r: _BAN_SOURCE_LABELS.get(r.ban_source, r.ban_source or "")),
+    "ban_operator": ("操作人", lambda r: r.ban_operator or ""),
     "status": ("当前状态", lambda r: _RECORD_STATUS_LABELS.get(r.status, r.status)),
     "created_at": ("开始封禁时间", lambda r: r.created_at.strftime("%Y-%m-%d %H:%M:%S") if r.created_at else ""),
     "expire_time": ("解封时间", lambda r: r.expire_time.strftime("%Y-%m-%d %H:%M:%S") if r.expire_time else ""),
@@ -2856,7 +2865,7 @@ def export_banned_ips_csv(
     created_to: str = Query("", description="开始封禁时间止（YYYY-MM-DD，含当天）"),
     expire_from: str = Query("", description="解封时间起（YYYY-MM-DD）"),
     expire_to: str = Query("", description="解封时间止（YYYY-MM-DD，含当天）"),
-    operator: str = Query("", description="解封操作人关键词"),
+    operator: str = Query("", description="操作人关键词（封禁/解封）"),
     fields: str = Query("", description="逗号分隔的导出字段 key；不传导出全部字段"),
     db: Session = Depends(get_db),
     user: User = Depends(get_current_user),
@@ -3061,6 +3070,7 @@ def import_banned_ips_csv(
             ban_device=data["ban_device"] or None,
             ban_source="import",
             status=_PENDING_SYNC_STATUS,
+            ban_operator=(user.username or "")[:64],
         ))
         imported += 1
 

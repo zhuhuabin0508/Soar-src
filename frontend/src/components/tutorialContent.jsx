@@ -521,7 +521,7 @@ export const DASHBOARD_TUTORIAL = [
         <ul className="ml-4 list-disc space-y-1">
           <li><b>KPI 卡片</b>：今日告警、自动处置成功率、MTTR（平均处置时长）、待审批数，带环比微标</li>
           <li><b>近 7 日趋势</b>：自动化处置 vs 人工介入双折线对比</li>
-          <li><b>告警分类占比</b>：环形图，点击扇区下钻到该类告警列表</li>
+          <li><b>告警分类占比</b>：环形图，点击扇区下钻到该类安全告警分析</li>
           <li><b>Top 10 恶意攻击源 IP</b>：横向柱状排行，点击下钻</li>
         </ul>
         <p>所有模块点击后弹出 HalfDrawer 抽屉展示过滤后的明细。</p>

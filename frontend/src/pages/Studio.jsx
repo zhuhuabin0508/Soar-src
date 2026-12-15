@@ -194,7 +194,7 @@ function Studio() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex shrink-0 items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="flex shrink-0 items-center justify-between gap-4 bg-card px-6 py-4">
         <div className="min-w-0">
           <div className="flex items-center gap-3">
             <h1 className="text-2xl font-semibold tracking-tight text-foreground">工作室</h1>
@@ -262,7 +262,7 @@ function Studio() {
         </div>
       </header>
 
-      <div className="flex shrink-0 items-center gap-3 border-b border-border px-6 py-3">
+      <div className="flex shrink-0 items-center gap-3 border-b border-border bg-card px-6 py-3">
         <PillTabs
           items={TABS.map((t) => ({ key: t.id, label: t.label }))}
           value={tab}

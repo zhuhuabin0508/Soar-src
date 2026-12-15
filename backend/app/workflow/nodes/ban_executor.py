@@ -11,7 +11,7 @@ from app.core.timezone import beijing_now
 from datetime import timedelta
 
 from app.models.banned_ip import BannedIP
-from app.models.workflow_ban import BanRecord, WorkflowInstance
+from app.models.workflow_ban import ApprovalTicket, BanRecord, WorkflowInstance
 from app.database import close_db_session
 from app.workflow import ban_client
 from app.workflow.audit import write_audit
@@ -84,6 +84,17 @@ def _persist_ban_after_api(
     record.record_id = record_id
     record.ban_source = ban_source
     record.status = "active"
+    # 操作人：审批封禁取审批人账号，自动封禁标记 system
+    if ban_source == "approval":
+        ticket = (
+            db.query(ApprovalTicket)
+            .filter(ApprovalTicket.workflow_instance_id == instance.id)
+            .order_by(ApprovalTicket.id.desc())
+            .first()
+        )
+        record.ban_operator = (ticket.approver if ticket and ticket.approver else "system")[:64]
+    else:
+        record.ban_operator = "system"
     db.commit()
 
     # 同步 legacy 已封禁 IP 表（既有封禁工作台立即可见）

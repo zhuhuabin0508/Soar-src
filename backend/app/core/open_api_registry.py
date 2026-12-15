@@ -96,7 +96,11 @@ def list_alerts(db: Session, params: dict) -> tuple[list[dict], int]:
     deal_status = params.get("deal_status")
     if deal_status not in (None, ""):
         try:
-            query = query.filter(AlertEvent.deal_status == int(deal_status))
+            code = int(deal_status)
+            # 未处置包含新入库的 -1，与 alerts.py 口径一致
+            query = query.filter(
+                AlertEvent.deal_status.in_((0, -1)) if code == 0 else AlertEvent.deal_status == code
+            )
         except (TypeError, ValueError):
             pass
     risk_level = params.get("risk_level")
@@ -384,8 +388,8 @@ def get_dashboard_stats(db: Session, params: dict) -> tuple[dict, int]:
 
     alert_total = db.query(AlertEvent).count()
     alert_today = db.query(AlertEvent).filter(AlertEvent.occur_timestamp >= today_start).count()
-    # 处置状态口径与 alerts.py 一致：0=未处置/待确认
-    alert_unhandled = db.query(AlertEvent).filter(AlertEvent.deal_status == 0).count()
+    # 处置状态口径与 alerts.py 一致：0 与新入库默认的 -1 均为未处置
+    alert_unhandled = db.query(AlertEvent).filter(AlertEvent.deal_status.in_((0, -1))).count()
     ban_total = db.query(BannedIP).count()
     ban_active = db.query(BannedIP).filter(BannedIP.status == "active").count()
     ticket_total = db.query(Ticket).filter(Ticket.archived.is_(False)).count()

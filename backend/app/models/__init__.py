@@ -7,9 +7,23 @@ from app.models.agent import Agent
 from app.models.agent_file import AgentFile
 from app.models.alert_event import AlertEvent
 from app.models.alert_handle_log import AlertHandleLog
+from app.models.alert_related_log import AlertRelatedLog
+from app.models.alert_agent_analysis import AlertAgentAnalysis
 from app.models.alert_rule import AlertRule
 from app.models.alert_rule_group import AlertRuleGroup
 from app.models.alert_rule_hit import AlertRuleHit
+from app.models.alert_ops_rule import AlertOpsRule
+from app.models.alert_correction import (
+    AlertCorrectionSession,
+    AlertCorrectionTurn,
+    AlertExperienceRule,
+    AlertExperienceRuleHit,
+)
+from app.models.event_analysis import EventAnalysisRun, EventEvidence
+from app.models.event_policy import EventPolicy, EventPolicyDecision
+from app.models.event_spine import EventSpine
+from app.models.normalization import NormalizationProof, NormalizationSample
+from app.models.xdr_query import XdrQueryCursor
 from app.models.anbotong_whitelist import AnbotongWhitelist
 from app.models.asset import (
     Asset,
@@ -72,6 +86,8 @@ from app.models.log_receiver import (
 )
 from app.models.jiaotu_asset_item import JiaotuAssetItem
 from app.models.jiaotu_host import JiaotuHostAsset
+from app.models.foeye3_host import Foeye3HostAsset
+from app.models.foeye3_service import Foeye3ServiceAsset
 from app.models.qingteng_host import QingtengHostAsset
 from app.models.qingteng_component import QingtengComponentAsset
 from app.models.qingteng_asset_item import QingtengAssetItem
@@ -84,6 +100,7 @@ from app.models.ip_library import (
     IpLibOverseas,
 )
 from app.models.log_source_entry import LogSourceEntry
+from app.models.lookup_list import LookupList, LookupListVersion
 from app.models.ticket import (
     TicketGroup,
     TicketGroupMember,
@@ -177,6 +194,14 @@ __all__ = [
     "AuditLog",
     "BannedIP",
     "BanHitStat",
+    "EventPolicy",
+    "EventPolicyDecision",
+    "EventSpine",
+    "EventAnalysisRun",
+    "EventEvidence",
+    "NormalizationProof",
+    "NormalizationSample",
+    "XdrQueryCursor",
 
     "ChatMessage",
     "ChatSession",
@@ -232,9 +257,12 @@ __all__ = [
     "Deliverable",
     "AlertEvent",
     "AlertHandleLog",
+    "AlertRelatedLog",
+    "AlertAgentAnalysis",
     "AlertRule",
     "AlertRuleGroup",
     "AlertRuleHit",
+    "AlertOpsRule",
     "AnbotongWhitelist",
     "ParseStrategy",
     "ParseStrategyVersion",
@@ -246,6 +274,8 @@ __all__ = [
     "StatsDailyModelCallDim",
     "LogReceiver",
     "LogSourceEntry",
+    "LookupList",
+    "LookupListVersion",
     "DeviceReceiveLog",
     "DeviceReceiveMetric",
     "TicketGroup",
@@ -265,4 +295,8 @@ __all__ = [
     "BanRecord",
     "MonitorLog",
     "AgentInvocationLog",
+    "AlertCorrectionSession",
+    "AlertCorrectionTurn",
+    "AlertExperienceRule",
+    "AlertExperienceRuleHit",
 ]

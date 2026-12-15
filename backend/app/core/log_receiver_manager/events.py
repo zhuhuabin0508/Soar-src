@@ -30,6 +30,7 @@ class RawEvent:
     raw: str                    # 原始报文文本
     meta: dict = field(default_factory=dict)       # topic/partition、游标等适配器附加信息
     receiver: dict = field(default_factory=dict)   # 渠道配置快照（扁平 dict，沿用现有结构）
+    spine_id: Optional[int] = None                 # L2：事件脊柱行 ID（重放/状态回写）
 
     def to_dict(self) -> dict:
         """序列化为可 JSON 化 dict（跨进程总线如 KafkaBus 使用）。"""
@@ -43,6 +44,7 @@ class RawEvent:
             "raw": self.raw,
             "meta": self.meta,
             "receiver": self.receiver,
+            "spine_id": self.spine_id,
         }
 
     @classmethod
@@ -61,6 +63,7 @@ class RawEvent:
             raw=d.get("raw") or "",
             meta=d.get("meta") or {},
             receiver=d.get("receiver") or {},
+            spine_id=d.get("spine_id"),
         )
 
 
@@ -114,6 +117,27 @@ _ALERT_FIELD_MAP: dict[str, str] = {
     "direction_name": "direction_name",
     "protocol": "protocol",
     "xff_client_ip": "xff_client_ip",
+    # 应用层（HTTP）/ 文件与恶意代码 / 登录
+    "url": "url",
+    "http_uri": "http_uri",
+    "domain": "domain",
+    "http_method": "http_method",
+    "http_status": "http_status",
+    "referer": "referer",
+    "user_agent": "user_agent",
+    "request_content_type": "request_content_type",
+    "response_content_type": "response_content_type",
+    "request_head": "request_head",
+    "request_body": "request_body",
+    "response_head": "response_head",
+    "response_body": "response_body",
+    "packet_data": "packet_data",
+    "file_name": "file_name",
+    "file_path": "file_path",
+    "virus_name": "virus_name",
+    "login_user": "login_user",
+    "login_type": "login_type",
+    "login_success": "login_success",
     # 主体（ECS host.* / user.*）
     "host_ip": "host_ip",
     "asset_id": "asset_id",
@@ -124,6 +148,16 @@ _ALERT_FIELD_MAP: dict[str, str] = {
     "account_id": "account_id",
     "account_name": "account_name",
     "agent_id": "agent_id",
+    # L3 Event v1 活动投影
+    "event_schema_version": "event_schema_version",
+    "actor_id": "actor_id",
+    "actor_kind": "actor_kind",
+    "actor_name": "actor_name",
+    "action": "action",
+    "resource_type": "resource_type",
+    "resource_id": "resource_id",
+    "resource_name": "resource_name",
+    "outcome": "outcome",
     # 时间
     "occur_timestamp": "occur_timestamp",
     "first_timestamp": "first_timestamp",
@@ -196,6 +230,27 @@ class NormalizedEvent:
     direction_name: Any = None
     protocol: Any = None
     xff_client_ip: Any = None
+    # 应用层（HTTP）/ 文件与恶意代码 / 登录
+    url: Any = None
+    http_uri: Any = None
+    domain: Any = None
+    http_method: Any = None
+    http_status: Any = None
+    referer: Any = None
+    user_agent: Any = None
+    request_content_type: Any = None
+    response_content_type: Any = None
+    request_head: Any = None
+    request_body: Any = None
+    response_head: Any = None
+    response_body: Any = None
+    packet_data: Any = None
+    file_name: Any = None
+    file_path: Any = None
+    virus_name: Any = None
+    login_user: Any = None
+    login_type: Any = None
+    login_success: Any = None
     # ECS host.* / user.*
     host_ip: Any = None
     asset_id: Any = None
@@ -206,6 +261,16 @@ class NormalizedEvent:
     account_id: Any = None
     account_name: Any = None
     agent_id: Any = None
+    # L3 Event v1 活动投影
+    event_schema_version: Any = None
+    actor_id: Any = None
+    actor_kind: Any = None
+    actor_name: Any = None
+    action: Any = None
+    resource_type: Any = None
+    resource_id: Any = None
+    resource_name: Any = None
+    outcome: Any = None
     # 时间
     occur_timestamp: Any = None
     first_timestamp: Any = None

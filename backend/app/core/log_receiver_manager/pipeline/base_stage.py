@@ -1,7 +1,8 @@
 """流水线组件基类与流转对象。
 
-范式化流水线五步（每步可插拔组件，按 config 构造）：
-    预处理插件链 → ①Parser → ②Filter → ③Enricher → ④Translator → ⑤Normalizer
+范式化流水线七步（每步可插拔组件，按 config 构造）：
+    预处理插件链 → ①Parser → ②Filter → ③Enricher → ④Translator
+    → ⑤EventPolicy → ⑥AlertRule → ⑦Normalizer
 
 - ``PipelineData``：单条 RawEvent 在流水线中的累积状态；
 - ``BaseStage``：步骤抽象，``process(data, sink, db)`` 原地更新 data。

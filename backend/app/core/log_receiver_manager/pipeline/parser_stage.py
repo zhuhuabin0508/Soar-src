@@ -19,6 +19,7 @@ from typing import Optional
 from app.core.timezone import BEIJING_TZ
 from app.engine.classifier import ERR_UNKNOWN_LOG_TYPE, ClassifierRouter
 
+from ..activity_projection import apply_activity_projection
 from ..events import NormalizedEvent
 from ..registry import stage_registry
 from .base_stage import BaseStage, PipelineData
@@ -106,4 +107,6 @@ class ParserStage(BaseStage):
                 )
                 continue
             data.results.append(result)
-            data.normalized.append(NormalizedEvent.from_parse_result(result))
+            norm = NormalizedEvent.from_parse_result(result)
+            apply_activity_projection(norm)
+            data.normalized.append(norm)

@@ -157,7 +157,7 @@ curl -H "X-API-Key: ak_xxxx:sk_xxxx" "http://<平台地址>/api/v1/open"
 
 | 参数 | 类型 | 说明 |
 |---|---|---|
-| `deal_status` | int | 处置状态：`0` 未处置 / `1` 已处置（以平台实际枚举为准） |
+| `deal_status` | int | 处置状态：`0` 未处置（含新入库的 `-1`） / `1` 已处置（以平台实际枚举为准） |
 | `risk_level` | int | 风险等级 |
 | `keyword` | string | 关键字，匹配告警名称 / UUID / 源IP |
 

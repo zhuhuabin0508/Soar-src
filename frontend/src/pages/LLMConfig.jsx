@@ -915,7 +915,7 @@ function LLMConfig() {
 
   return (
     <div className="flex h-full w-full flex-col overflow-hidden bg-background text-foreground">
-      <header className="flex items-center justify-between gap-4 border-b border-border bg-card px-6 py-4">
+      <header className="flex items-center justify-between gap-4 bg-card px-6 py-4">
         <div className="flex min-w-0 items-center gap-3">
           <h1 className="text-2xl font-semibold tracking-tight text-foreground">模型设置</h1>
           {activeTab === 'configs' && <span className="text-xs text-muted-foreground">共 {filteredRows.length} 个</span>}

@@ -14,7 +14,8 @@ class RawEventBus(ABC):
     """原始事件总线（生产者=各适配器，消费者=流水线 worker 池）。"""
 
     @abstractmethod
-    def publish(self, event: RawEvent, blocking: bool = False, timeout: float = 5.0) -> bool:
+    def publish(self, event: RawEvent, blocking: bool = False, timeout: float = 5.0,
+                persist: bool = True) -> bool:
         """投递一条原始事件。
 
         - ``blocking=False``：队列满即丢弃并背压计数，返回 False；

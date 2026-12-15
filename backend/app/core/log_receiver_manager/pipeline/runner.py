@@ -17,11 +17,13 @@ import os
 import threading
 from typing import Optional
 
+from app.core.event_spine import mark_done, mark_failed, mark_processing
 from app.database import SessionLocal
 
 from .alert_rule_stage import AlertRuleStage
 from .base_stage import PipelineData
 from .enricher_stage import EnricherStage
+from .event_policy_stage import EventPolicyStage
 from .filter_stage import FilterStage
 from .normalizer_stage import NormalizerStage
 from .parser_stage import ParserStage
@@ -42,6 +44,7 @@ _STAGE_ORDER: list = [
     ("filter", FilterStage),
     ("enricher", EnricherStage),
     ("translator", TranslatorStage),
+    ("event_policy", EventPolicyStage),
     ("alert_rule", AlertRuleStage),
     ("normalizer", NormalizerStage),
 ]
@@ -149,7 +152,8 @@ class PipelineRunner:
     # 执行（原 _ingest_through_pipeline 迁入）
     # ------------------------------------------------------------------
     def run(self, event) -> None:
-        """把一条 RawEvent 送入五步流水线（异常吞掉，不影响 worker）。"""
+        """把一条 RawEvent 送入流水线（异常吞掉，不影响 worker）。"""
+        mark_processing(getattr(event, "spine_id", None))
         db = SessionLocal()
         try:
             sink = ReceiverSink(db, event.receiver, event.source_ip)
@@ -164,6 +168,7 @@ class PipelineRunner:
                 # （此前直接 return 未 commit，received 行被回滚丢失，
                 # 导致渠道/条目累计计数与明细统计脱节）
                 db.commit()
+                mark_done(getattr(event, "spine_id", None))
                 return
 
             # 3) 五步流水线
@@ -172,9 +177,11 @@ class PipelineRunner:
                 stage.process(data, sink, db)
 
             db.commit()
+            mark_done(getattr(event, "spine_id", None))
         except Exception as exc:  # noqa: BLE001
             logger.exception("日志接收解析管道异常: %s", exc)
             db.rollback()
+            mark_failed(getattr(event, "spine_id", None), f"{type(exc).__name__}: {exc}")
         finally:
             db.close()
 
@@ -196,6 +203,8 @@ def run_pipeline_for_event(event) -> None:
         if entry is not None:
             entry_registry.bump(receiver.get("id"), source_ip)
             if not entry.get("enabled"):
+                from app.core.event_spine import mark_cancelled
+                mark_cancelled(getattr(event, "spine_id", None), "entry disabled")
                 return  # 条目已停用：丢弃该来源日志
             receiver = merge_receiver_entry(receiver, entry)
             # 写回事件：ParserStage（策略优先级链）与 ReceiverSink（明细归属）
