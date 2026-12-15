@@ -22,6 +22,9 @@ export default function AssetCenterList() {
   const [keyword, setKeyword] = useState('')
   const [claimStatus, setClaimStatus] = useState('unclaimed')
   const [hostProtection, setHostProtection] = useState('')
+  const [terminalProtection, setTerminalProtection] = useState('')
+  const [deployEnv, setDeployEnv] = useState('')
+  const [assetCategory, setAssetCategory] = useState('')
   const [selectedKeys, setSelectedKeys] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
@@ -41,7 +44,9 @@ export default function AssetCenterList() {
     try {
       const res = await assetCenterApi.listAssets({
         source, status, keyword, claim_status: claimStatus,
-        host_protection: hostProtection, page, page_size: pageSize,
+        host_protection: hostProtection, terminal_protection: terminalProtection,
+        deploy_env: deployEnv, asset_category: assetCategory,
+        page, page_size: pageSize,
       })
       setRows(res.items || [])
       setTotal(res.total || 0)
@@ -51,7 +56,7 @@ export default function AssetCenterList() {
     } finally {
       setLoading(false)
     }
-  }, [source, status, keyword, claimStatus, hostProtection, page, pageSize])
+  }, [source, status, keyword, claimStatus, hostProtection, terminalProtection, deployEnv, assetCategory, page, pageSize])
 
   useEffect(() => { loadOptions() }, [loadOptions])
   useEffect(() => { load() }, [load])
@@ -177,6 +182,19 @@ export default function AssetCenterList() {
             <option value="">全部防护状态</option>
             <option value="installed">已安装主机防护</option>
             <option value="uninstalled">未安装主机防护</option>
+          </CompactSelect>
+          <CompactSelect value={terminalProtection} onChange={(e) => { setTerminalProtection(e.target.value); setPage(1) }}>
+            <option value="">全部终端防护</option>
+            <option value="installed">已安装终端防护</option>
+            <option value="uninstalled">未安装终端防护</option>
+          </CompactSelect>
+          <CompactSelect value={deployEnv} onChange={(e) => { setDeployEnv(e.target.value); setPage(1) }}>
+            <option value="">全部部署环境</option>
+            {(options?.deploy_envs || []).map((item) => <option key={item} value={item}>{item}</option>)}
+          </CompactSelect>
+          <CompactSelect value={assetCategory} onChange={(e) => { setAssetCategory(e.target.value); setPage(1) }}>
+            <option value="">全部资产类别</option>
+            {(options?.asset_categories || []).map((item) => <option key={item} value={item}>{item}</option>)}
           </CompactSelect>
         </div>
       </Card>

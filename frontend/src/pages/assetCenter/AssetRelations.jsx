@@ -11,6 +11,7 @@ const TABS = [
   { key: 'os', label: '操作系统' },
   { key: 'ports', label: '端口协议' },
   { key: 'services', label: '开放服务' },
+  { key: 'duties', label: '权责' },
 ]
 
 const EMPTY_TEXT = {
@@ -19,6 +20,7 @@ const EMPTY_TEXT = {
   os: '暂无操作系统数据',
   ports: '暂无端口数据',
   services: '暂无开放服务数据',
+  duties: '暂无权责数据（需 VDC 网段数据）',
 }
 
 export default function AssetRelations() {
@@ -60,6 +62,9 @@ export default function AssetRelations() {
         { key: 'port', header: '端口', width: '80px', render: (r) => r.port || '—' },
         { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
         { key: 'hostname', header: '主机名', width: '170px', render: (r) => r.hostname || '—' },
+        { key: 'api_source_platform', header: 'API 来源平台', width: '130px', render: (r) => r.api_source_platform || '—' },
+        { key: 'api_fetch_mode', header: '获取方式', width: '100px', render: (r) => r.api_fetch_mode || '—' },
+        { key: 'sync_batch', header: '同步批次', width: '100px', render: (r) => r.sync_batch || '—' },
         { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => r.updated_at || '—' },
       ]
     }
@@ -70,13 +75,25 @@ export default function AssetRelations() {
         { key: 'vendor', header: '服务商', width: '150px', render: (r) => r.vendor || '—' },
         { key: 'port', header: '端口', width: '80px', render: (r) => r.port || '—' },
         { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
-        { key: 'source', header: '来源', width: '90px', render: (r) => r.source || '—' },
+        { key: 'api_source_platform', header: 'API 来源平台', width: '130px', render: (r) => r.api_source_platform || '—' },
+        { key: 'api_fetch_mode', header: '获取方式', width: '100px', render: (r) => r.api_fetch_mode || '—' },
+        { key: 'sync_batch', header: '同步批次', width: '100px', render: (r) => r.sync_batch || '—' },
       ]
     }
     if (tab === 'os') {
       return [
         { key: 'os', header: '操作系统', width: '260px', render: (r) => r.os || '—' },
         { key: 'count', header: '资产数', width: '100px', numeric: true, render: (r) => r.count ?? 0 },
+      ]
+    }
+    if (tab === 'duties') {
+      return [
+        { key: 'business_system', header: '业务系统', width: '220px', render: (r) => r.business_system || '—' },
+        { key: 'level1_unit', header: '一级单位', width: '240px', render: (r) => r.level1_unit || '—' },
+        { key: 'level2_unit', header: '二级单位', width: '220px', render: (r) => r.level2_unit || '—' },
+        { key: 'level3_unit', header: '三级单位', width: '160px', render: (r) => r.level3_unit || '—' },
+        { key: 'cidr', header: 'VDC 网段', width: '160px', className: 'font-mono', render: (r) => r.cidr || '—' },
+        { key: 'cloud_type', header: '云类型', width: '100px', render: (r) => r.cloud_type || '—' },
       ]
     }
     return [
@@ -88,6 +105,9 @@ export default function AssetRelations() {
       { key: 'title', header: '标题', width: '200px', render: (r) => r.title || '—' },
       { key: 'server', header: '服务', width: '140px', render: (r) => r.server || '—' },
       { key: 'product', header: '产品指纹', width: '160px', render: (r) => r.product || '—' },
+      { key: 'api_source_platform', header: 'API 来源平台', width: '130px', render: (r) => r.api_source_platform || '—' },
+      { key: 'api_fetch_mode', header: '获取方式', width: '100px', render: (r) => r.api_fetch_mode || '—' },
+      { key: 'sync_batch', header: '同步批次', width: '100px', render: (r) => r.sync_batch || '—' },
       { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => r.updated_at || '—' },
     ]
   }, [tab])
@@ -100,7 +120,7 @@ export default function AssetRelations() {
     <PageContainer>
       <PageHeader
         title="资产关联分析"
-        extra={<span className="text-xs text-muted-foreground">组件 / 数据库 / OS / 端口 / 开放服务</span>}
+        extra={<span className="text-xs text-muted-foreground">组件 / 数据库 / OS / 端口 / 开放服务 / 权责</span>}
         tabs={<SegmentedTabs items={TABS} value={tab} onChange={(next) => { setTab(next); setPage(1) }} />}
         actions={
           <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>

@@ -33,7 +33,13 @@ from app.dependencies import get_current_user, require_permission
 from app.models.asset import Asset, AssetTypeTemplate
 from app.models.foeye3_host import Foeye3HostAsset
 from app.models.foeye3_service import Foeye3ServiceAsset
-from app.models.govcloud_asset import GovCloudBareMetal, GovCloudCloudHost, GovCloudImportBatch
+from app.models.govcloud_asset import (
+    GovCloudBareMetal,
+    GovCloudCloudHost,
+    GovCloudElasticIP,
+    GovCloudImportBatch,
+    GovCloudNetwork,
+)
 from app.models.jiaotu_asset_item import JiaotuAssetItem
 from app.models.jiaotu_host import JiaotuHostAsset
 from app.models.qingteng_component import QingtengComponentAsset
@@ -1664,6 +1670,9 @@ def asset_relations(
                 "name": r.name or "", "version": r.version or "",
                 "type": r.component_type or r.source_type or "", "vendor": r.publisher or "",
                 "port": r.port or "", "ip": r.display_ip or "", "hostname": r.hostname or "",
+                "api_source_platform": "青藤万相",
+                "api_fetch_mode": "只读API",
+                "sync_batch": str(getattr(r, "batch_id", "") or ""),
                 "updated_at": to_beijing_iso(r.updated_at) if r.updated_at else "",
             } for r in rows],
         }
@@ -1677,6 +1686,7 @@ def asset_relations(
             cast(QingtengComponentAsset.port, Text).label("port"),
             cast(QingtengComponentAsset.display_ip, Text).label("ip"),
             literal("青藤").label("source"),
+            cast(QingtengComponentAsset.batch_id, Text).label("batch_id"),
         ).where(QingtengComponentAsset.source_type == "dbinfo")
         jt_stmt = select(
             cast(JiaotuAssetItem.name, Text).label("name"),
@@ -1685,6 +1695,7 @@ def asset_relations(
             cast(JiaotuAssetItem.port, Text).label("port"),
             cast(JiaotuAssetItem.intranet_ip, Text).label("ip"),
             literal("椒图").label("source"),
+            cast(JiaotuAssetItem.batch_id, Text).label("batch_id"),
         ).where(JiaotuAssetItem.module == "database")
         if like:
             qt_stmt = qt_stmt.where(QingtengComponentAsset.name.ilike(like))
@@ -1705,7 +1716,40 @@ def asset_relations(
                 "name": row["name"] or "", "version": row["version"] or "",
                 "vendor": row["vendor"] or "", "port": row["port"] or "",
                 "ip": row["ip"] or "", "source": row["source"] or "",
+                "api_source_platform": row["source"] or "",
+                "api_fetch_mode": "只读API",
+                "sync_batch": row["batch_id"] or "",
             } for row in rows],
+        }
+
+    if tab == "duties":
+        # 权责视图：以 VDC 网段自带的三级单位与业务系统作为责任归属来源
+        like = keyword.strip().lower()
+        rows = db.execute(
+            select(Asset.identifier, Asset.extra_fields).where(Asset.type_code == "vdc")
+        ).all()
+        items = []
+        for identifier, extra in rows:
+            data = extra if isinstance(extra, dict) else {}
+            biz = str(data.get("business_system") or "")
+            l1 = str(data.get("level1_unit") or "")
+            l2 = str(data.get("level2_unit") or "")
+            l3 = str(data.get("level3_unit") or "")
+            cidr = identifier or ""
+            haystack = " ".join((cidr, biz, l1, l2, l3)).lower()
+            if like and like not in haystack:
+                continue
+            items.append({
+                "business_system": biz, "level1_unit": l1, "level2_unit": l2,
+                "level3_unit": l3, "cidr": cidr,
+                "cloud_type": str(data.get("cloud_type") or ""),
+            })
+        items.sort(key=lambda item: (item["business_system"], item["cidr"]))
+        total = len(items)
+        start = (page - 1) * page_size
+        return {
+            "total": total, "page": page, "page_size": page_size,
+            "items": items[start:start + page_size],
         }
 
     if tab == "os":
@@ -1739,11 +1783,167 @@ def asset_relations(
                 "ip": r.ip or "", "port": r.port or "", "protocol": r.protocol or "",
                 "domain": r.domain or "", "subdomain": r.subdomain or "",
                 "title": r.title or "", "server": r.server or "", "product": r.product or "",
+                "api_source_platform": "内网资产测绘",
+                "api_fetch_mode": "只读API",
+                "sync_batch": str(getattr(r, "batch_id", "") or ""),
                 "updated_at": to_beijing_iso(r.updated_at) if r.updated_at else "",
             } for r in rows],
         }
 
     raise HTTPException(status_code=404, detail=f"未知关联分析 Tab: {tab}")
+
+
+# ============================================================================
+# M4 IP 段配发（组织架构 / 安全域 / 业务域 / 公网地址）
+# ============================================================================
+
+def _clean_department(value, fallback: str = "") -> str:
+    """综合运管部门字段存在纯数字 ID 串（如 1143...-1143...），无展示意义时改用兜底值。"""
+    text = str(value or "").strip()
+    if not text:
+        return fallback
+    if all(ch.isdigit() or ch == "-" for ch in text):
+        return fallback or "—"
+    return text
+
+
+def _vdc_rows(db: Session) -> list[dict]:
+    rows = db.execute(
+        select(Asset.identifier, Asset.extra_fields).where(Asset.type_code == "vdc")
+    ).all()
+    result = []
+    for identifier, extra in rows:
+        data = extra if isinstance(extra, dict) else {}
+        result.append({
+            "cidr": identifier or "",
+            "level1_unit": str(data.get("level1_unit") or ""),
+            "level2_unit": str(data.get("level2_unit") or ""),
+            "level3_unit": str(data.get("level3_unit") or ""),
+            "business_system": str(data.get("business_system") or ""),
+            "cloud_type": str(data.get("cloud_type") or ""),
+        })
+    return result
+
+
+@router.get("/ip-allocation/{tab}", dependencies=[Depends(require_permission("asset_list", "view"))])
+def ip_allocation(
+    tab: str,
+    keyword: str = Query("", max_length=128),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=200),
+    db: Session = Depends(get_db),
+) -> dict:
+    like = f"%{keyword.strip()}%" if keyword else ""
+    plain = keyword.strip().lower()
+
+    if tab == "org":
+        stmt = select(
+            GovCloudNetwork.user_department.label("department"),
+            GovCloudNetwork.applicant_department.label("applicant_department"),
+            GovCloudNetwork.cloud_env_type.label("cloud_env_type"),
+            GovCloudNetwork.network_type.label("network_type"),
+            GovCloudNetwork.ip_address.label("ip_address"),
+            GovCloudNetwork.mask.label("mask"),
+        ).where(GovCloudNetwork.user_department != "")
+        if like:
+            stmt = stmt.where(or_(
+                GovCloudNetwork.user_department.ilike(like),
+                GovCloudNetwork.ip_address.ilike(like),
+            ))
+        total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+        rows = db.execute(
+            stmt.order_by(GovCloudNetwork.user_department, GovCloudNetwork.ip_address)
+            .offset((page - 1) * page_size).limit(page_size)
+        ).mappings().all()
+        return {
+            "total": total, "page": page, "page_size": page_size,
+            "items": [{
+                "department": _clean_department(row["department"], row["applicant_department"] or ""),
+                "applicant_department": _clean_department(row["applicant_department"]),
+                "cloud_env_type": row["cloud_env_type"] or "",
+                "network_type": row["network_type"] or "",
+                "ip_address": row["ip_address"] or "",
+                "mask": row["mask"] or "",
+            } for row in rows],
+        }
+
+    if tab == "security":
+        items = [item for item in _vdc_rows(db)
+                 if not plain or plain in " ".join(item.values()).lower()]
+        items.sort(key=lambda item: (item["level1_unit"], item["cidr"]))
+        total = len(items)
+        start = (page - 1) * page_size
+        note = ""
+        if not items:
+            note = "VDC 网段数据为空，需同步综合运管 VDC 资源"
+        return {
+            "total": total, "page": page, "page_size": page_size,
+            "items": items[start:start + page_size], "note": note,
+        }
+
+    if tab == "business":
+        # 座机/手机/邮箱三类主数据尚未提供，本 Tab 先按三级单位聚合
+        aggregated: dict[str, dict] = {}
+        for item in _vdc_rows(db):
+            unit = item["level3_unit"] or item["level2_unit"] or "未填报"
+            if plain and plain not in " ".join(item.values()).lower():
+                continue
+            bucket = aggregated.setdefault(unit, {
+                "unit": unit, "cidr_count": 0, "systems": set(),
+            })
+            bucket["cidr_count"] += 1
+            if item["business_system"]:
+                bucket["systems"].add(item["business_system"])
+        items = [
+            {"unit": bucket["unit"], "cidr_count": bucket["cidr_count"],
+             "system_count": len(bucket["systems"])}
+            for bucket in aggregated.values()
+        ]
+        items.sort(key=lambda item: item["cidr_count"], reverse=True)
+        total = len(items)
+        start = (page - 1) * page_size
+        return {
+            "total": total, "page": page, "page_size": page_size,
+            "items": items[start:start + page_size],
+            "note": "运维负责人座机 / 手机 / 邮箱暂无数据来源，需业务方补录",
+        }
+
+    if tab == "public":
+        stmt = select(
+            GovCloudElasticIP.ip_address.label("ip_address"),
+            GovCloudElasticIP.floatip_address.label("floatip_address"),
+            GovCloudElasticIP.bandwidth.label("bandwidth"),
+            GovCloudElasticIP.bind_instance.label("bind_instance"),
+            GovCloudElasticIP.user_department.label("department"),
+            GovCloudElasticIP.cloud_env_type.label("cloud_env_type"),
+            GovCloudElasticIP.ip_type.label("ip_type"),
+        )
+        if like:
+            stmt = stmt.where(or_(
+                GovCloudElasticIP.ip_address.ilike(like),
+                GovCloudElasticIP.floatip_address.ilike(like),
+                GovCloudElasticIP.user_department.ilike(like),
+            ))
+        total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
+        rows = db.execute(
+            stmt.order_by(GovCloudElasticIP.ip_address)
+            .offset((page - 1) * page_size).limit(page_size)
+        ).mappings().all()
+        return {
+            "total": total, "page": page, "page_size": page_size,
+            "items": [{
+                "ip_address": row["ip_address"] or "",
+                "floatip_address": row["floatip_address"] or "",
+                "bandwidth": row["bandwidth"] or "",
+                "bind_instance": row["bind_instance"] or "",
+                "department": _clean_department(row["department"]),
+                "cloud_env_type": row["cloud_env_type"] or "",
+                "ip_type": row["ip_type"] or "",
+            } for row in rows],
+            "note": "域名 / 运营商暂无数据来源，需业务方补录",
+        }
+
+    raise HTTPException(status_code=404, detail=f"未知 IP 段配发 Tab: {tab}")
 
 
 # ============================================================================

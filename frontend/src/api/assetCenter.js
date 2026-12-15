@@ -72,6 +72,9 @@ export const assetCenterApi = {
     ),
 
   relations: (tab, params = {}) => request(`/asset-center/relations/${tab}${buildQuery(params)}`),
+
+  // IP 段配发：组织架构 / 安全域 / 业务域 / 公网地址
+  ipAllocation: (tab, params = {}) => request(`/asset-center/ip-allocation/${tab}${buildQuery(params)}`),
 }
 
 export default assetCenterApi

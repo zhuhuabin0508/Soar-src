@@ -60,6 +60,7 @@ import AssetProtection from './pages/assetCenter/AssetProtection'
 import AssetExposure from './pages/assetCenter/AssetExposure'
 import AssetRelations from './pages/assetCenter/AssetRelations'
 import AssetEntry from './pages/assetCenter/AssetEntry'
+import IpAllocation from './pages/assetCenter/IpAllocation'
 import IpLibrary from './pages/IpLibrary'
 import DutyMemberManagement from './pages/DutyMemberManagement'
 import DutySchedule from './pages/DutySchedule'
@@ -193,6 +194,7 @@ const router = createBrowserRouter([
           { path: '/assets/center/exposure', element: <RequirePermission perm={['asset_discovery', 'view']} label="暴露面测绘"><AssetExposure /></RequirePermission> },
           { path: '/assets/center/relations', element: <RequirePermission perm={['asset_list', 'view']} label="资产关联分析"><AssetRelations /></RequirePermission> },
           { path: '/assets/center/entry', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntry /></RequirePermission> },
+          { path: '/assets/center/ip-allocation', element: <RequirePermission perm={['asset_list', 'view']} label="IP段配发"><IpAllocation /></RequirePermission> },
           { path: '/assets/department', element: <RequirePermission perm={['asset_department', 'view']} label="部门资产"><DepartmentAssets /></RequirePermission> },
           { path: '/assets/templates', element: <RequirePermission perm={['asset_templates', 'view']} label="类型模板"><AssetTemplates /></RequirePermission> },
           { path: '/assets/discovery', element: <RequirePermission perm={['asset_discovery', 'view']} label="资产发现"><GovCloudAssets /></RequirePermission> },

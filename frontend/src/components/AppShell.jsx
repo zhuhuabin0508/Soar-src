@@ -84,6 +84,7 @@ export const NAV_GROUPS = [
         children: [
           { to: '/assets/center', icon: PieChart, label: '资产信息总览', end: true, perm: ['asset_overview', 'view'] },
           { to: '/assets/center/list', icon: ListIcon, label: '待认领资产', end: true, perm: ['asset_list', 'view'] },
+          { to: '/assets/center/ip-allocation', icon: Network, label: 'IP段配发', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/discovery', icon: Network, label: '资产发现中心', end: true, perm: ['asset_discovery', 'view'] },
           { to: '/assets/center/protection', icon: ShieldCheck, label: '安全防护', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/relations', icon: Network, label: '关联分析', end: true, perm: ['asset_list', 'view'] },
@@ -260,6 +261,7 @@ const BREADCRUMB_MAP = {
   '/assets/center/relations': ['资源管理', '资产中心', '关联分析'],
   '/assets/center/exposure': ['资源管理', '资产中心', '暴露面测绘'],
   '/assets/center/entry': ['资源管理', '资产中心', '资产录入'],
+  '/assets/center/ip-allocation': ['资源管理', '资产中心', 'IP段配发'],
   '/deliverables': ['资源管理', '材料管理'],
   '/reports/templates': ['资源管理', '报告中心', '模板库'],
   '/reports/configs': ['资源管理', '报告中心', '报告配置'],
