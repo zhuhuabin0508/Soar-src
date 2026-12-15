@@ -17,7 +17,7 @@ class ApprovalItem(BaseModel):
     """
 
     execution_id: int
-    workflow_id: int
+    workflow_id: Optional[int] = None
     workflow_name: str
     status: str
     created_at: Optional[BeijingDatetime] = None
