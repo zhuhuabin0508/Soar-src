@@ -14,6 +14,7 @@ from app.api.v1 import (
     alert_corrections,
     alerts,
     approvals,
+    asset_center,
     asset_templates,
     assets,
     auth,
@@ -133,6 +134,8 @@ api_router.include_router(disk_governance.router)
 api_router.include_router(banned_ips.router)
 # 资产管理
 api_router.include_router(assets.router)
+# 资产中心（跨来源统一资产视图：总览/待认领/发现/防护/关联）
+api_router.include_router(asset_center.router)
 # 部门资产（部门自维护台账，演示版字段）
 api_router.include_router(department_assets.router)
 # 资产类型模板
