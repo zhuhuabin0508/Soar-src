@@ -1,0 +1,180 @@
+import { useCallback, useEffect, useMemo, useState } from 'react'
+import { CheckCircle2, RefreshCw, Undo2 } from 'lucide-react'
+import { assetV7Api } from '../../api/assetV7'
+import { confirm } from '../../components/ConfirmDialog'
+import { toast } from '../../store/toastStore'
+import { hasPermission } from '../../utils/permissions'
+import {
+  Badge, Card, DataTable, ErrorState, PageContainer, PageHeader, Pagination, SegmentedTabs, SearchInput,
+} from '../../components/ui'
+
+const TABS = [
+  { key: 'pending', label: '待入库' },
+  { key: 'rejected', label: '已退回' },
+  { key: 'approved', label: '已通过' },
+  { key: 'all', label: '全部' },
+]
+
+const STATUS_VARIANT = {
+  PENDING: 'warning',
+  APPROVED: 'success',
+  REJECTED: 'danger',
+  CANCELLED: 'neutral',
+}
+
+export default function InboundOrders() {
+  const canConfirm = hasPermission('asset_list', 'edit')
+  const [tab, setTab] = useState('pending')
+  const [rows, setRows] = useState([])
+  const [total, setTotal] = useState(0)
+  const [page, setPage] = useState(1)
+  const [pageSize, setPageSize] = useState(20)
+  const [keyword, setKeyword] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const res = await assetV7Api.inboundOrders({ tab, keyword, page, page_size: pageSize })
+      setRows(res.items || [])
+      setTotal(res.total || 0)
+    } catch (e) {
+      setError(e.message || '加载失败')
+    } finally {
+      setLoading(false)
+    }
+  }, [tab, keyword, page, pageSize])
+
+  useEffect(() => { load() }, [load])
+
+  const approve = useCallback(async (row) => {
+    const ok = await confirm({
+      title: '确认入库',
+      message: `确认将「${row.asset_name}」（${row.asset_code}）入库？确认后该资产进入台账统计口径。`,
+      confirmText: '确认入库',
+    })
+    if (!ok) return
+    try {
+      const res = await assetV7Api.approveInbound(row.order_no, { version: row.version })
+      toast.success(`已入库，资产编号 ${res.asset_code}`)
+      load()
+    } catch (e) {
+      toast.error(e.message || '确认失败')
+    }
+  }, [load])
+
+  const reject = useCallback(async (row) => {
+    // 退回原因必填 5–200 字（V7 §4.6.4）
+    const reason = window.prompt('请填写退回原因（至少 5 个字）', '')
+    if (!reason) return
+    if (reason.trim().length < 5) {
+      toast.error('退回原因至少 5 个字')
+      return
+    }
+    try {
+      await assetV7Api.rejectInbound(row.order_no, { version: row.version, reason: reason.trim() })
+      toast.success('已退回，等待提交人修改')
+      load()
+    } catch (e) {
+      toast.error(e.message || '退回失败')
+    }
+  }, [load])
+
+  const columns = useMemo(() => {
+    const cols = [
+      { key: 'order_no', header: '入库单号', width: '150px', className: 'font-mono text-xs', render: (r) => r.order_no },
+      { key: 'asset_code', header: '资产编号', width: '130px', className: 'font-mono text-xs', render: (r) => r.asset_code || '—' },
+      { key: 'asset_name', header: '资产名称', width: '180px', render: (r) => r.asset_name || '—' },
+      { key: 'ip', header: 'IP', width: '130px', className: 'font-mono', render: (r) => r.ip || '—' },
+      { key: 'category', header: '资产类别', width: '100px', render: (r) => r.category_l1_name || '—' },
+      { key: 'org_name', header: '所属单位', width: '150px', render: (r) => r.org_name || '—' },
+      { key: 'inbound_mode', header: '入库方式', width: '100px', render: (r) => r.inbound_mode_name || '—' },
+      { key: 'applicant', header: '提交人', width: '90px', render: (r) => r.applicant_name || '—' },
+      { key: 'applied_at', header: '提交时间', width: '150px', render: (r) => r.applied_at || '—' },
+      {
+        key: 'status',
+        header: '状态',
+        width: '100px',
+        render: (r) => <Badge variant={STATUS_VARIANT[r.status] || 'neutral'}>{r.status_label}</Badge>,
+      },
+    ]
+    if (tab === 'rejected') {
+      cols.push({ key: 'review_comment', header: '退回原因', width: '200px', render: (r) => r.review_comment || '—' })
+    }
+    if (tab === 'approved') {
+      cols.push({ key: 'reviewed_at', header: '确认时间', width: '150px', render: (r) => r.reviewed_at || '—' })
+    }
+    cols.push({
+      key: '_actions',
+      header: '操作',
+      width: '170px',
+      sticky: 'right',
+      render: (r) => (
+        <div className="flex gap-2">
+          {canConfirm && r.status === 'PENDING' && (
+            <>
+              <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>
+                <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />确认入库
+              </button>
+              <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => reject(r)}>
+                <Undo2 className="mr-0.5 inline h-3.5 w-3.5" />退回
+              </button>
+            </>
+          )}
+        </div>
+      ),
+    })
+    return cols
+  }, [tab, canConfirm, approve, reject])
+
+  if (error) {
+    return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
+  }
+
+  return (
+    <PageContainer>
+      <PageHeader
+        title="入库确认"
+        extra={<span className="text-xs text-muted-foreground">待入库 → 运维确认 → 已入库；提交人不能确认本人提交</span>}
+        actions={
+          <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
+            <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
+          </button>
+        }
+        tabs={<SegmentedTabs items={TABS} value={tab} onChange={(next) => { setTab(next); setPage(1) }} />}
+      />
+
+      <Card className="mt-4">
+        <div className="flex flex-wrap items-center gap-2">
+          <SearchInput
+            className="min-w-[260px] flex-1"
+            value={keyword}
+            onChange={(value) => { setKeyword(value); setPage(1) }}
+            onClear={() => { setKeyword(''); setPage(1) }}
+            placeholder="搜索入库单号 / 资产编号 / 名称 / IP"
+          />
+          <span className="text-xs text-muted-foreground">共 {total} 条</span>
+        </div>
+      </Card>
+
+      <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
+        <DataTable
+          columns={columns}
+          data={rows}
+          loading={loading}
+          rowKey="order_no"
+          emptyText={tab === 'pending' ? '暂无待入库资产' : '暂无记录'}
+        />
+      </div>
+      <Pagination
+        page={page}
+        pageSize={pageSize}
+        total={total}
+        onPageChange={setPage}
+        onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
+      />
+    </PageContainer>
+  )
+}

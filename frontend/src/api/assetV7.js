@@ -1,0 +1,96 @@
+// 资产模块 V7 API：真资产台账 / 信息系统 / 认领 / 入库退库 / 标签 / 趋势
+import request from './client'
+
+function buildQuery(params = {}) {
+  const qs = new URLSearchParams()
+  Object.entries(params).forEach(([key, value]) => {
+    if (value === undefined || value === null || value === '') return
+    if (Array.isArray(value)) {
+      value.forEach((item) => qs.append(key, item))
+    } else {
+      qs.set(key, value)
+    }
+  })
+  const query = qs.toString()
+  return query ? `?${query}` : ''
+}
+
+export const assetV7Api = {
+  // 真资产台账
+  ledger: (params) => request(`/asset/v7/ledger${buildQuery(params)}`),
+  ledgerStats: (params) => request(`/asset/v7/ledger/stats${buildQuery(params)}`),
+  ledgerDetail: (assetCode) => request(`/asset/v7/ledger/${encodeURIComponent(assetCode)}`),
+  ledgerChanges: (assetCode, params) =>
+    request(`/asset/v7/ledger/${encodeURIComponent(assetCode)}/changes${buildQuery(params)}`),
+  createAsset: (body) => request('/asset/v7/ledger', { method: 'POST', body }),
+  updateAsset: (assetCode, body) =>
+    request(`/asset/v7/ledger/${encodeURIComponent(assetCode)}`, { method: 'PUT', body }),
+
+  // 信息系统
+  systems: (params) => request(`/asset/v7/systems${buildQuery(params)}`),
+  systemDetail: (id) => request(`/asset/v7/systems/${id}`),
+  createSystem: (body) => request('/asset/v7/systems', { method: 'POST', body }),
+  updateSystem: (id, body) => request(`/asset/v7/systems/${id}`, { method: 'PUT', body }),
+  addSystemRelation: (id, body) =>
+    request(`/asset/v7/systems/${id}/relations`, { method: 'POST', body }),
+  removeRelation: (relId) => request(`/asset/v7/relations/${relId}`, { method: 'DELETE' }),
+
+  // 发现认领
+  claim: (discoveryKey) =>
+    request('/asset/v7/discovery/claim', {
+      method: 'POST',
+      body: { discovery_key: discoveryKey },
+    }),
+  unclaim: (discoveryKey) =>
+    request('/asset/v7/discovery/unclaim', {
+      method: 'POST',
+      body: { discovery_key: discoveryKey },
+    }),
+  batchMark: (body) => request('/asset/v7/discovery/marks/batch', { method: 'POST', body }),
+
+  // 入库确认
+  inboundOrders: (params) => request(`/asset/v7/inbound/orders${buildQuery(params)}`),
+  approveInbound: (orderNo, body = {}) =>
+    request(`/asset/v7/inbound/orders/${orderNo}/approve`, { method: 'POST', body }),
+  rejectInbound: (orderNo, body) =>
+    request(`/asset/v7/inbound/orders/${orderNo}/reject`, { method: 'POST', body }),
+  batchApproveInbound: (orders) =>
+    request('/asset/v7/inbound/orders/batch-approve', {
+      method: 'POST',
+      body: { orders },
+    }),
+
+  // 退库管理
+  outboundOrders: (params) => request(`/asset/v7/outbound/orders${buildQuery(params)}`),
+  applyOutbound: (body) => request('/asset/v7/outbound/orders', { method: 'POST', body }),
+  approveOutbound: (orderNo, body = {}) =>
+    request(`/asset/v7/outbound/orders/${orderNo}/approve`, { method: 'POST', body }),
+  rejectOutbound: (orderNo, body) =>
+    request(`/asset/v7/outbound/orders/${orderNo}/reject`, { method: 'POST', body }),
+  cancelOutbound: (orderNo, body = {}) =>
+    request(`/asset/v7/outbound/orders/${orderNo}/cancel`, { method: 'POST', body }),
+
+  // 分类标签
+  tags: (params) => request(`/asset/v7/tags${buildQuery(params)}`),
+  createTag: (body) => request('/asset/v7/tags', { method: 'POST', body }),
+  updateTag: (id, body) => request(`/asset/v7/tags/${id}`, { method: 'PUT', body }),
+  batchTag: (body) => request('/asset/v7/tags/batch', { method: 'POST', body }),
+  tagChanges: (params) => request(`/asset/v7/tags/changes${buildQuery(params)}`),
+
+  // 趋势
+  trend: (params) => request(`/asset/v7/metrics/trend${buildQuery(params)}`),
+
+  // 机房 / API 资产 / 网段
+  rooms: (params) => request(`/asset/v7/rooms${buildQuery(params)}`),
+  createRoom: (body) => request('/asset/v7/rooms', { method: 'POST', body }),
+  updateRoom: (id, body) => request(`/asset/v7/rooms/${id}`, { method: 'PUT', body }),
+  apis: (params) => request(`/asset/v7/apis${buildQuery(params)}`),
+  createApi: (body) => request('/asset/v7/apis', { method: 'POST', body }),
+  segments: (params) => request(`/asset/v7/segments${buildQuery(params)}`),
+  createSegment: (body) => request('/asset/v7/segments', { method: 'POST', body }),
+  updateSegment: (id, body) => request(`/asset/v7/segments/${id}`, { method: 'PUT', body }),
+  deleteSegment: (id) => request(`/asset/v7/segments/${id}`, { method: 'DELETE' }),
+  linkage: (ip) => request(`/asset/v7/linkage/ledger${buildQuery({ ip })}`),
+}
+
+export default assetV7Api

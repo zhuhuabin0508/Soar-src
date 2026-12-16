@@ -61,6 +61,13 @@ import AssetExposure from './pages/assetCenter/AssetExposure'
 import AssetRelations from './pages/assetCenter/AssetRelations'
 import AssetEntry from './pages/assetCenter/AssetEntry'
 import IpAllocation from './pages/assetCenter/IpAllocation'
+import AssetLedger from './pages/assetCenter/AssetLedger'
+import AssetEntryV7 from './pages/assetCenter/AssetEntryV7'
+import InboundOrders from './pages/assetCenter/InboundOrders'
+import OutboundOrders from './pages/assetCenter/OutboundOrders'
+import AssetTags from './pages/assetCenter/AssetTags'
+import BusinessSystems from './pages/assetCenter/BusinessSystems'
+import AssetTrend from './pages/assetCenter/AssetTrend'
 import IpLibrary from './pages/IpLibrary'
 import DutyMemberManagement from './pages/DutyMemberManagement'
 import DutySchedule from './pages/DutySchedule'
@@ -195,6 +202,14 @@ const router = createBrowserRouter([
           { path: '/assets/center/relations', element: <RequirePermission perm={['asset_list', 'view']} label="资产关联分析"><AssetRelations /></RequirePermission> },
           { path: '/assets/center/entry', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntry /></RequirePermission> },
           { path: '/assets/center/ip-allocation', element: <RequirePermission perm={['asset_list', 'view']} label="IP段配发"><IpAllocation /></RequirePermission> },
+          // 资产模块 V7：真资产台账与生命周期闭环
+          { path: '/assets/center/ledger', element: <RequirePermission perm={['asset_list', 'view']} label="真资产台账"><AssetLedger /></RequirePermission> },
+          { path: '/assets/center/entry-v7', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntryV7 /></RequirePermission> },
+          { path: '/assets/center/inbound', element: <RequirePermission perm={['asset_list', 'view']} label="入库确认"><InboundOrders /></RequirePermission> },
+          { path: '/assets/center/outbound', element: <RequirePermission perm={['asset_list', 'view']} label="退库管理"><OutboundOrders /></RequirePermission> },
+          { path: '/assets/center/tags', element: <RequirePermission perm={['asset_list', 'view']} label="分类标签"><AssetTags /></RequirePermission> },
+          { path: '/assets/center/systems', element: <RequirePermission perm={['asset_list', 'view']} label="信息系统管理"><BusinessSystems /></RequirePermission> },
+          { path: '/assets/center/trend', element: <RequirePermission perm={['asset_overview', 'view']} label="资产趋势看板"><AssetTrend /></RequirePermission> },
           { path: '/assets/department', element: <RequirePermission perm={['asset_department', 'view']} label="部门资产"><DepartmentAssets /></RequirePermission> },
           { path: '/assets/templates', element: <RequirePermission perm={['asset_templates', 'view']} label="类型模板"><AssetTemplates /></RequirePermission> },
           { path: '/assets/discovery', element: <RequirePermission perm={['asset_discovery', 'view']} label="资产发现"><GovCloudAssets /></RequirePermission> },
