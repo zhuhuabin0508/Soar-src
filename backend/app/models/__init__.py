@@ -50,6 +50,8 @@ from app.models.asset_v7 import (
     AssetDiscoveryMark,
     AssetEntryDraft,
     AssetFieldChange,
+    AssetImportBatch,
+    AssetImportRow,
     AssetLifecycleOrder,
     AssetSourceSyncState,
     AssetSystemRel,

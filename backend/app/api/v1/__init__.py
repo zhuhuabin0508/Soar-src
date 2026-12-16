@@ -17,6 +17,7 @@ from app.api.v1 import (
     asset_center,
     asset_templates,
     asset_v7,
+    asset_v7_import,
     asset_v7_meta,
     assets,
     auth,
@@ -142,6 +143,8 @@ api_router.include_router(asset_center.router)
 api_router.include_router(asset_v7.router)
 # 资产模块 V7：标签 / 趋势 / 机房 / API 资产 / 网段
 api_router.include_router(asset_v7_meta.router)
+# 资产模块 V7：批量导入中心（7 个模板）
+api_router.include_router(asset_v7_import.router)
 # 部门资产（部门自维护台账，演示版字段）
 api_router.include_router(department_assets.router)
 # 资产类型模板

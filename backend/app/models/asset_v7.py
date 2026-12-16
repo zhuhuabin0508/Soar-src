@@ -587,3 +587,69 @@ class AssetApiEndpoint(Base):
     api_address = Column(String(256), nullable=True)
     port = Column(Integer, nullable=True)
     created_at = Column(DateTime, default=beijing_now)
+
+
+class AssetImportBatch(Base):
+    """导入批次（TB-15，V7 §8.8）。
+
+    状态机：PARSING → VALIDATED → IMPORTING → COMPLETED / COMPLETED_WITH_ERRORS / FAILED。
+    """
+
+    __tablename__ = "asset_import_batches"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_no = Column(String(24), nullable=False, unique=True)
+    template_code = Column(String(8), nullable=False)
+    template_version = Column(String(8), nullable=False, default="v1.0")
+    file_name = Column(String(255), nullable=False)
+    file_size = Column(Integer, nullable=False, default=0)
+    file_hash = Column(String(64), nullable=False, index=True)
+    total_rows = Column(Integer, nullable=False, default=0)
+    valid_rows = Column(Integer, nullable=False, default=0)
+    error_rows = Column(Integer, nullable=False, default=0)
+    imported_rows = Column(Integer, nullable=False, default=0)
+    skipped_rows = Column(Integer, nullable=False, default=0)
+    # PARSING/VALIDATED/IMPORTING/COMPLETED/COMPLETED_WITH_ERRORS/FAILED/CANCELLED
+    status = Column(String(24), nullable=False, default="PARSING", index=True)
+    # ERROR / SKIP
+    duplicate_strategy = Column(String(16), nullable=False, default="ERROR")
+    corrects_batch_no = Column(String(24), nullable=True)
+    error_summary = Column(JSONB, nullable=True)
+    operator_id = Column(Integer, nullable=False, index=True)
+    started_at = Column(DateTime, nullable=True)
+    finished_at = Column(DateTime, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=beijing_now)
+
+    __table_args__ = (
+        Index("ix_batch_status", "status"),
+    )
+
+
+class AssetImportRow(Base):
+    """导入行（TB-16）。保留原始值、归一值、校验结果与写入目标。"""
+
+    __tablename__ = "asset_import_rows"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    batch_id = Column(
+        Integer,
+        ForeignKey("asset_import_batches.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    sheet_name = Column(String(64), nullable=False, default="Sheet1")
+    row_no = Column(Integer, nullable=False)
+    row_key = Column(String(128), nullable=True)
+    raw_data = Column(JSONB, nullable=False, default=dict)
+    normalized_data = Column(JSONB, nullable=True)
+    # VALID / ERROR / DUPLICATE / SKIPPED
+    validation_status = Column(String(16), nullable=False, index=True)
+    error_code = Column(String(24), nullable=True)
+    error_message = Column(String(500), nullable=True)
+    target_table = Column(String(64), nullable=True)
+    target_id = Column(Integer, nullable=True)
+    created_at = Column(DateTime, nullable=False, default=beijing_now)
+
+    __table_args__ = (
+        Index("ux_import_row", "batch_id", "sheet_name", "row_no", unique=True),
+        Index("ix_import_rows_batch_status", "batch_id", "validation_status"),
+    )

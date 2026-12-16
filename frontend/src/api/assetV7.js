@@ -15,6 +15,30 @@ function buildQuery(params = {}) {
   return query ? `?${query}` : ''
 }
 
+async function downloadBlob(path, fallbackName) {
+  const token = localStorage.getItem('soar_token')
+  const resp = await fetch(`/api/v1${path}`, {
+    headers: token ? { Authorization: `Bearer ${token}` } : {},
+  })
+  if (!resp.ok) {
+    let detail = `HTTP ${resp.status}`
+    try {
+      const data = await resp.json()
+      detail = data.detail || detail
+    } catch { /* 非 JSON 错误 */ }
+    throw new Error(detail)
+  }
+  const blob = await resp.blob()
+  const url = URL.createObjectURL(blob)
+  const a = document.createElement('a')
+  a.href = url
+  a.download = fallbackName
+  document.body.appendChild(a)
+  a.click()
+  a.remove()
+  URL.revokeObjectURL(url)
+}
+
 export const assetV7Api = {
   // 真资产台账
   ledger: (params) => request(`/asset/v7/ledger${buildQuery(params)}`),
@@ -91,6 +115,19 @@ export const assetV7Api = {
   updateSegment: (id, body) => request(`/asset/v7/segments/${id}`, { method: 'PUT', body }),
   deleteSegment: (id) => request(`/asset/v7/segments/${id}`, { method: 'DELETE' }),
   linkage: (ip) => request(`/asset/v7/linkage/ledger${buildQuery({ ip })}`),
+
+  // 批量导入中心
+  importTemplates: () => request('/asset/v7/imports/templates'),
+  downloadTemplate: (code) => downloadBlob(`/asset/v7/imports/templates/${code}/download`, `${code}.xlsx`),
+  uploadImport: (formData, params = {}) =>
+    request(`/asset/v7/imports${buildQuery(params)}`, { method: 'POST', body: formData }),
+  imports: (params) => request(`/asset/v7/imports${buildQuery(params)}`),
+  importDetail: (batchNo, params) =>
+    request(`/asset/v7/imports/${encodeURIComponent(batchNo)}${buildQuery(params)}`),
+  confirmImport: (batchNo) =>
+    request(`/asset/v7/imports/${encodeURIComponent(batchNo)}/confirm`, { method: 'POST' }),
+  downloadImportErrors: (batchNo) =>
+    downloadBlob(`/asset/v7/imports/${encodeURIComponent(batchNo)}/errors`, `import_errors_${batchNo}.csv`),
 }
 
 export default assetV7Api
