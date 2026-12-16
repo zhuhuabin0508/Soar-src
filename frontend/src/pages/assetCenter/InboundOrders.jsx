@@ -30,6 +30,8 @@ export default function InboundOrders() {
   const [page, setPage] = useState(1)
   const [pageSize, setPageSize] = useState(20)
   const [keyword, setKeyword] = useState('')
+  const [selected, setSelected] = useState([])
+  const [batchBusy, setBatchBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
 
@@ -40,6 +42,7 @@ export default function InboundOrders() {
       const res = await assetV7Api.inboundOrders({ tab, keyword, page, page_size: pageSize })
       setRows(res.items || [])
       setTotal(res.total || 0)
+      setSelected((prev) => prev.filter((no) => (res.items || []).some((row) => row.order_no === no)))
     } catch (e) {
       setError(e.message || '加载失败')
     } finally {
@@ -48,6 +51,34 @@ export default function InboundOrders() {
   }, [tab, keyword, page, pageSize])
 
   useEffect(() => { load() }, [load])
+
+  const batchApprove = useCallback(async () => {
+    if (!selected.length) return
+    const ok = await confirm({
+      title: '批量确认入库',
+      message: `确认将选中的 ${selected.length} 条待入库单入库？逐条独立处理，失败项会单独列出。`,
+      confirmText: '批量确认',
+    })
+    if (!ok) return
+    setBatchBusy(true)
+    try {
+      const orders = selected
+        .map((no) => rows.find((row) => row.order_no === no))
+        .filter(Boolean)
+        .map((row) => ({ order_no: row.order_no, version: row.version }))
+      const res = await assetV7Api.batchApproveInbound(orders)
+      const success = res.success?.length || 0
+      const failed = res.failed || []
+      if (success) toast.success(`已入库 ${success} 条`)
+      if (failed.length) toast.error(`${failed.length} 条失败：${failed[0].reason}`)
+      setSelected([])
+      load()
+    } catch (e) {
+      toast.error(e.message || '批量确认失败')
+    } finally {
+      setBatchBusy(false)
+    }
+  }, [selected, rows, load])
 
   const approve = useCallback(async (row) => {
     const ok = await confirm({
@@ -139,9 +170,16 @@ export default function InboundOrders() {
         title="入库确认"
         extra={<span className="text-xs text-muted-foreground">待入库 → 运维确认 → 已入库；提交人不能确认本人提交</span>}
         actions={
-          <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
-            <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
-          </button>
+          <>
+            {canConfirm && tab === 'pending' && selected.length > 0 && (
+              <button type="button" className="btn-primary btn-sm" onClick={batchApprove} disabled={batchBusy}>
+                <CheckCircle2 className="mr-1 h-4 w-4" /> 批量确认（{selected.length}）
+              </button>
+            )}
+            <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
+              <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
+            </button>
+          </>
         }
         tabs={<SegmentedTabs items={TABS} value={tab} onChange={(next) => { setTab(next); setPage(1) }} />}
       />
@@ -165,6 +203,9 @@ export default function InboundOrders() {
           data={rows}
           loading={loading}
           rowKey="order_no"
+          selectable={tab === 'pending' && canConfirm}
+          selectedKeys={selected}
+          onSelectChange={setSelected}
           emptyText={tab === 'pending' ? '暂无待入库资产' : '暂无记录'}
         />
       </div>

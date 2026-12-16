@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { useNavigate } from 'react-router-dom'
+import { useNavigate, useSearchParams } from 'react-router-dom'
 import { FilePlus2, RefreshCw } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { hasPermission } from '../../utils/permissions'
@@ -35,6 +35,7 @@ const PROTECTION_LABEL = { installed: '已安装', uninstalled: '未安装', off
 
 export default function AssetLedger() {
   const navigate = useNavigate()
+  const [searchParams] = useSearchParams()
   const canCreate = hasPermission('asset_list', 'edit')
   const [rows, setRows] = useState([])
   const [total, setTotal] = useState(0)
@@ -50,7 +51,7 @@ export default function AssetLedger() {
   const [layerDatabase, setLayerDatabase] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [detailCode, setDetailCode] = useState('')
+  const [detailCode, setDetailCode] = useState(searchParams.get('asset') || '')
 
   const queryParams = useMemo(() => ({
     keyword, lifecycle_status: status, risk, deploy_env: deployEnv,

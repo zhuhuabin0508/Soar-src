@@ -31,6 +31,7 @@ from app.core.timezone import to_beijing_iso
 from app.database import SessionLocal, get_db
 from app.dependencies import get_current_user, require_permission
 from app.models.asset import Asset, AssetTypeTemplate
+from app.models.department_asset import DepartmentAsset
 from app.models.foeye3_host import Foeye3HostAsset
 from app.models.foeye3_service import Foeye3ServiceAsset
 from app.models.govcloud_asset import (
@@ -1639,8 +1640,33 @@ def export_protection(
 
 
 # ============================================================================
-# M10 资产关联分析（5 个 Tab）
+# M10 资产关联分析（6 个 Tab）
 # ============================================================================
+
+def _asset_code_by_ip(db: Session, ips) -> dict[str, str]:
+    """IP → 真资产编号（V7 §4.16 弱关联：已入库台账按 IP 命中）。
+
+    台账 ip 允许逗号多值，拆分后精确匹配；仅取 IN_USE 记录。
+    """
+    wanted = {str(ip).strip() for ip in ips if ip and str(ip).strip()}
+    if not wanted:
+        return {}
+    rows = (
+        db.query(DepartmentAsset.asset_code, DepartmentAsset.ip)
+        .filter(
+            DepartmentAsset.lifecycle_status == "IN_USE",
+            DepartmentAsset.asset_code.is_not(None),
+        )
+        .all()
+    )
+    mapping: dict[str, str] = {}
+    for code, ip_value in rows:
+        for part in str(ip_value or "").replace(";", ",").split(","):
+            part = part.strip()
+            if part in wanted and part not in mapping:
+                mapping[part] = code
+    return mapping
+
 
 @router.get("/relations/{tab}", dependencies=[Depends(require_permission("asset_list", "view"))])
 def asset_relations(
@@ -1664,12 +1690,14 @@ def asset_relations(
             stmt.order_by(QingtengComponentAsset.updated_at.desc())
             .offset((page - 1) * page_size).limit(page_size)
         ).scalars().all()
+        code_map = _asset_code_by_ip(db, [r.display_ip for r in rows])
         return {
             "total": total, "page": page, "page_size": page_size,
             "items": [{
                 "name": r.name or "", "version": r.version or "",
                 "type": r.component_type or r.source_type or "", "vendor": r.publisher or "",
                 "port": r.port or "", "ip": r.display_ip or "", "hostname": r.hostname or "",
+                "asset_code": code_map.get(str(r.display_ip or "").strip(), ""),
                 "api_source_platform": "青藤万相",
                 "api_fetch_mode": "只读API",
                 "sync_batch": str(getattr(r, "batch_id", "") or ""),
@@ -1708,6 +1736,7 @@ def asset_relations(
             .offset((page - 1) * page_size)
             .limit(page_size)
         ).mappings().all()
+        code_map = _asset_code_by_ip(db, [row["ip"] for row in rows])
         return {
             "total": total,
             "page": page,
@@ -1716,6 +1745,7 @@ def asset_relations(
                 "name": row["name"] or "", "version": row["version"] or "",
                 "vendor": row["vendor"] or "", "port": row["port"] or "",
                 "ip": row["ip"] or "", "source": row["source"] or "",
+                "asset_code": code_map.get(str(row["ip"] or "").strip(), ""),
                 "api_source_platform": row["source"] or "",
                 "api_fetch_mode": "只读API",
                 "sync_batch": row["batch_id"] or "",
@@ -1777,12 +1807,14 @@ def asset_relations(
             stmt.order_by(Foeye3ServiceAsset.updated_at.desc())
             .offset((page - 1) * page_size).limit(page_size)
         ).scalars().all()
+        code_map = _asset_code_by_ip(db, [r.ip for r in rows])
         return {
             "total": total, "page": page, "page_size": page_size,
             "items": [{
                 "ip": r.ip or "", "port": r.port or "", "protocol": r.protocol or "",
                 "domain": r.domain or "", "subdomain": r.subdomain or "",
                 "title": r.title or "", "server": r.server or "", "product": r.product or "",
+                "asset_code": code_map.get(str(r.ip or "").strip(), ""),
                 "api_source_platform": "内网资产测绘",
                 "api_fetch_mode": "只读API",
                 "sync_batch": str(getattr(r, "batch_id", "") or ""),

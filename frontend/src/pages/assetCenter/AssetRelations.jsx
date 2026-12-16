@@ -1,4 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useNavigate } from 'react-router-dom'
 import { RefreshCw } from 'lucide-react'
 import { assetCenterApi } from '../../api/assetCenter'
 import {
@@ -24,6 +25,7 @@ const EMPTY_TEXT = {
 }
 
 export default function AssetRelations() {
+  const navigate = useNavigate()
   const [tab, setTab] = useState('components')
   const [rows, setRows] = useState([])
   const [total, setTotal] = useState(0)
@@ -52,6 +54,22 @@ export default function AssetRelations() {
 
   useEffect(() => { load() }, [load])
 
+  // V7 §4.16：点击「真资产编号」跳真资产台账并打开详情抽屉
+  const assetCodeCol = useMemo(() => ({
+    key: 'asset_code',
+    header: '真资产编号',
+    width: '140px',
+    render: (r) => (r.asset_code ? (
+      <button
+        type="button"
+        className="font-mono text-xs text-brand hover:underline"
+        onClick={() => navigate(`/assets/center/ledger?asset=${encodeURIComponent(r.asset_code)}`)}
+      >
+        {r.asset_code}
+      </button>
+    ) : '—'),
+  }), [navigate])
+
   const columns = useMemo(() => {
     if (tab === 'components') {
       return [
@@ -62,6 +80,7 @@ export default function AssetRelations() {
         { key: 'port', header: '端口', width: '80px', render: (r) => r.port || '—' },
         { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
         { key: 'hostname', header: '主机名', width: '170px', render: (r) => r.hostname || '—' },
+        assetCodeCol,
         { key: 'api_source_platform', header: 'API 来源平台', width: '130px', render: (r) => r.api_source_platform || '—' },
         { key: 'api_fetch_mode', header: '获取方式', width: '100px', render: (r) => r.api_fetch_mode || '—' },
         { key: 'sync_batch', header: '同步批次', width: '100px', render: (r) => r.sync_batch || '—' },
@@ -75,6 +94,7 @@ export default function AssetRelations() {
         { key: 'vendor', header: '服务商', width: '150px', render: (r) => r.vendor || '—' },
         { key: 'port', header: '端口', width: '80px', render: (r) => r.port || '—' },
         { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
+        assetCodeCol,
         { key: 'api_source_platform', header: 'API 来源平台', width: '130px', render: (r) => r.api_source_platform || '—' },
         { key: 'api_fetch_mode', header: '获取方式', width: '100px', render: (r) => r.api_fetch_mode || '—' },
         { key: 'sync_batch', header: '同步批次', width: '100px', render: (r) => r.sync_batch || '—' },
@@ -98,6 +118,7 @@ export default function AssetRelations() {
     }
     return [
       { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
+      assetCodeCol,
       { key: 'port', header: '端口', width: '80px', render: (r) => r.port || '—' },
       { key: 'protocol', header: '协议', width: '80px', render: (r) => r.protocol || '—' },
       { key: 'domain', header: '域名', width: '180px', render: (r) => r.domain || '—' },
@@ -110,7 +131,7 @@ export default function AssetRelations() {
       { key: 'sync_batch', header: '同步批次', width: '100px', render: (r) => r.sync_batch || '—' },
       { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => r.updated_at || '—' },
     ]
-  }, [tab])
+  }, [tab, assetCodeCol])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
