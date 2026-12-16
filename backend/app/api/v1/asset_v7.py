@@ -23,13 +23,14 @@
 from __future__ import annotations
 
 import ipaddress
+import re
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, func, or_, select
-from sqlalchemy.orm import Session
+from sqlalchemy import and_, case, func, literal, or_, select, union_all
+from sqlalchemy.orm import Session, aliased
 
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context, resolve_write_org_node
@@ -888,6 +889,8 @@ def ledger_detail(
             "subsystem_name": sub.subsystem_name if sub else None,
             "port": rel.port,
             "deploy_env": rel.deploy_env,
+            "app_ops_org_id": rel.app_ops_org_id,
+            "ops_owner": rel.ops_owner,
             "is_primary": rel.is_primary,
             "relation_source": rel.relation_source,
         }
@@ -1166,8 +1169,19 @@ class OutboundApplyIn(BaseModel):
     reason: str = Field(..., min_length=5, max_length=200)
 
 
-def _validate_asset_payload(db: Session, body: AssetIn, current: User, *, exclude_id: int | None = None) -> dict:
-    """校验并归一单资产入参，返回落库字段。"""
+def _validate_asset_payload(
+    db: Session,
+    body: AssetIn,
+    current: User,
+    *,
+    exclude_id: int | None = None,
+    partial: bool = False,
+) -> dict:
+    """校验并归一单资产入参，返回落库字段。
+
+    ``partial=True`` 用于编辑：只返回请求体中显式提供的字段（必填四项除外），
+    未提供的可选字段不参与落库，避免把调用方未覆盖的字段置空。
+    """
     name = (body.asset_name or "").strip()
     if not (2 <= len(name) <= 64):
         raise _err(422, "资产名称需 2–64 个字符")
@@ -1196,7 +1210,7 @@ def _validate_asset_payload(db: Session, body: AssetIn, current: User, *, exclud
     if exists:
         raise _err(409, f"该 IP 已在台账中存在（{exists.asset_code or exists.id}）")
 
-    return {
+    fields = {
         "asset_name": name,
         "ip": ip,
         "org_node_id": org_id,
@@ -1239,6 +1253,12 @@ def _validate_asset_payload(db: Session, body: AssetIn, current: User, *, exclud
         "asset_level": _clean(body.asset_level),
         "remark": _clean(body.remark),
     }
+    if partial:
+        # 兼容 pydantic v2（model_fields_set）与 v1（__fields_set__）
+        provided = set(getattr(body, "model_fields_set", None) or getattr(body, "__fields_set__", set()))
+        always = {"asset_name", "ip", "org_node_id", "category_l1"}
+        fields = {key: value for key, value in fields.items() if key in always or key in provided}
+    return fields
 
 
 def _sync_relations(db: Session, asset: DepartmentAsset, rows: list[SystemRelationIn], current: User) -> None:
@@ -1286,7 +1306,17 @@ def _sync_relations(db: Session, asset: DepartmentAsset, rows: list[SystemRelati
                 primary_system = first
     asset.system_id = primary_system.id if primary_system else None
     asset.system_name = primary_system.system_name if primary_system else None
-    asset.subsystem_name = None
+    # 子系统以主关联的 subsystem_id 为准回写，避免编辑保存时把既有子系统清空
+    primary_sub_name = None
+    if primary_rel is not None and primary_rel.subsystem_id:
+        sub_row = (
+            db.query(BusinessSubsystem)
+            .filter(BusinessSubsystem.id == primary_rel.subsystem_id)
+            .first()
+        )
+        primary_sub_name = sub_row.subsystem_name if sub_row else None
+    asset.subsystem_id = primary_rel.subsystem_id if primary_rel is not None else None
+    asset.subsystem_name = primary_sub_name
     asset.layer_business = bool(rows)
 
 
@@ -1358,12 +1388,10 @@ def _apply_claim(db: Session, asset: DepartmentAsset, body: AssetIn, current: Us
     key = _clean(body.claim_key)
     if not key:
         return
-    mark = db.query(AssetDiscoveryMark).filter(AssetDiscoveryMark.discovery_key == key).first()
-    if mark is None:
-        raise _err(404, "认领记录不存在，请刷新待认领清单")
+    mark = _upsert_discovery_mark(db, key)
     if mark.ledger_asset_id:
         raise _err(409, "该发现记录已登记为真资产")
-    mark.claim_status = "CLAIMED" if not mark.claim_status else mark.claim_status
+    mark.claim_status = "CLAIMED"
     mark.claimed_by = mark.claimed_by or current.id
     mark.claimed_at = mark.claimed_at or beijing_now()
     mark.ledger_asset_id = asset.id
@@ -1581,7 +1609,8 @@ def update_asset(
     if body.version is not None and int(body.version) != int(asset.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
 
-    fields = _validate_asset_payload(db, body, current, exclude_id=asset.id)
+    fields = _validate_asset_payload(db, body, current, exclude_id=asset.id, partial=True)
+    provided = set(getattr(body, "model_fields_set", None) or getattr(body, "__fields_set__", set()))
     changed: list[tuple[str, Any, Any]] = []
     for key, value in fields.items():
         before = getattr(asset, key)
@@ -1592,9 +1621,13 @@ def update_asset(
             changed.append((key, before, value))
             setattr(asset, key, value)
     try:
-        _sync_relations(db, asset, body.systems, current)
-        _sync_tags(db, asset, body.tags, current, reason=body.change_reason)
-        _sync_endpoints(db, asset, body.api_endpoints)
+        # 仅当请求体显式提供关联列表时才重建，避免编辑接口调用方未传时误清空既有数据
+        if "systems" in provided:
+            _sync_relations(db, asset, body.systems, current)
+        if "tags" in provided:
+            _sync_tags(db, asset, body.tags, current, reason=body.change_reason)
+        if "api_endpoints" in provided:
+            _sync_endpoints(db, asset, body.api_endpoints)
         for key, before, value in changed:
             _write_change(
                 db,
@@ -2063,6 +2096,339 @@ def delete_system_relation(
     return {"ok": True, "asset_code": asset.asset_code, "system_id": asset.system_id}
 
 
+# ============ 发现池与认领标记 ============
+
+DISCOVERY_SOURCE_LABELS: dict[str, str] = {
+    "QT": "青藤万相",
+    "JT": "椒图云锁",
+    "TQ": "奇安信天擎",
+    "GC": "综合运管",
+    "FY": "内网测绘",
+}
+DISCOVERY_ASSET_TYPE_LABELS: dict[str, str] = {
+    "host": "主机",
+    "terminal": "终端",
+    "ip": "IP 资产",
+}
+DISCOVERY_CLAIM_LABELS: dict[str, str] = {
+    "UNCLAIMED": "待认领",
+    "CLAIMED": "已认领",
+    "REGISTERED": "已入库",
+    "OUT_OF_USE": "已退库",
+}
+DISCOVERY_CLAIM_FILTERS: dict[str, str] = {
+    "unclaimed": "UNCLAIMED",
+    "claimed": "CLAIMED",
+    "registered": "REGISTERED",
+    "out_of_use": "OUT_OF_USE",
+    "all": "",
+}
+# 兼容来源编码（QT 等）与 asset_center 的完整来源名（qingteng 等）
+DISCOVERY_SOURCE_ALIASES: dict[str, str] = {
+    "QT": "QT", "QINGTENG": "QT",
+    "JT": "JT", "JIAOTU": "JT",
+    "TQ": "TQ", "TIANQING": "TQ",
+    "GC": "GC", "CLOUD_HOST": "GC", "BARE_METAL": "GC",
+    "FY": "FY", "INTRANET_MAPPING": "FY",
+}
+_DISCOVERY_KEY_RE = re.compile(r"^([A-Za-z_]+):(.+)$")
+
+
+def _resolve_discovery_record(db: Session, discovery_key: str) -> dict | None:
+    """解析发现键 ``{来源编码}:{来源记录ID}`` 并核验来源记录存在。"""
+    text = (discovery_key or "").strip()
+    matched = _DISCOVERY_KEY_RE.match(text)
+    if not matched:
+        return None
+    prefix = matched.group(1).upper()
+    record_id = matched.group(2).strip()
+    code = DISCOVERY_SOURCE_ALIASES.get(prefix)
+    if code is None or not record_id:
+        return None
+    from app.models.foeye3_host import Foeye3HostAsset
+    from app.models.govcloud_asset import GovCloudBareMetal, GovCloudCloudHost
+    from app.models.jiaotu_host import JiaotuHostAsset
+    from app.models.qingteng_host import QingtengHostAsset
+    from app.models.tianqing_endpoint import TianqingEndpointAsset
+
+    record = None
+    table = ""
+    if code == "QT":
+        record = db.query(QingtengHostAsset).filter(QingtengHostAsset.source_id == record_id).first()
+        table = "qingteng_hosts"
+    elif code == "JT":
+        record = db.query(JiaotuHostAsset).filter(JiaotuHostAsset.source_id == record_id).first()
+        table = "jiaotu_hosts"
+    elif code == "TQ":
+        record = (
+            db.query(TianqingEndpointAsset)
+            .filter(TianqingEndpointAsset.source_id == record_id)
+            .first()
+        )
+        table = "tianqing_endpoints"
+    elif code == "FY":
+        record = db.query(Foeye3HostAsset).filter(Foeye3HostAsset.source_id == record_id).first()
+        table = "foeye3_hosts"
+    else:  # GC：云主机 / 裸金属（与 _auto_link_by_ip 的键空间保持一致）
+        if prefix == "BARE_METAL":
+            record = (
+                db.query(GovCloudBareMetal)
+                .filter(GovCloudBareMetal.source_id == record_id)
+                .first()
+            )
+            table = "govcloud_bare_metals"
+        if record is None:
+            record = (
+                db.query(GovCloudCloudHost)
+                .filter(GovCloudCloudHost.source_id == record_id)
+                .first()
+            )
+            table = "govcloud_cloud_hosts"
+        if record is None:
+            record = (
+                db.query(GovCloudBareMetal)
+                .filter(GovCloudBareMetal.source_id == record_id)
+                .first()
+            )
+            table = "govcloud_bare_metals"
+    if record is None:
+        return None
+    return {"source_code": code, "source_table": table, "source_record_id": record_id}
+
+
+def _upsert_discovery_mark(db: Session, discovery_key: str) -> AssetDiscoveryMark:
+    """按发现键取或建认领标记行（V7 §6.1 / API-A15：认领即 upsert）。"""
+    key = (discovery_key or "").strip()
+    mark = (
+        db.query(AssetDiscoveryMark)
+        .filter(AssetDiscoveryMark.discovery_key == key)
+        .first()
+    )
+    if mark is not None:
+        return mark
+    resolved = _resolve_discovery_record(db, key)
+    if resolved is None:
+        raise _err(404, "发现记录不存在，请刷新待认领清单")
+    mark = AssetDiscoveryMark(
+        discovery_key=key,
+        source_code=resolved["source_code"],
+        source_table=resolved["source_table"],
+        source_record_id=resolved["source_record_id"],
+        version=1,
+    )
+    db.add(mark)
+    db.flush()
+    return mark
+
+
+def _discovery_pool_subquery():
+    """发现池统一视图：5 张主机表 + foeye3_hosts（不合并 IP，V7 §4.5）。"""
+    from app.models.foeye3_host import Foeye3HostAsset
+    from app.models.govcloud_asset import GovCloudBareMetal, GovCloudCloudHost
+    from app.models.jiaotu_host import JiaotuHostAsset
+    from app.models.qingteng_host import QingtengHostAsset
+    from app.models.tianqing_endpoint import TianqingEndpointAsset
+
+    def _bool_online(column):
+        return case((column.is_(True), "online"), (column.is_(False), "offline"), else_="unknown")
+
+    parts = [
+        select(
+            literal("QT").label("source_code"),
+            literal("qingteng_hosts").label("source_table"),
+            QingtengHostAsset.source_id.label("source_id"),
+            QingtengHostAsset.hostname.label("host_name"),
+            QingtengHostAsset.display_ip.label("ip"),
+            QingtengHostAsset.platform.label("os_name"),
+            case(
+                (QingtengHostAsset.agent_status == 0, "online"),
+                (QingtengHostAsset.agent_status.in_([1, 2]), "offline"),
+                else_="unknown",
+            ).label("online_status"),
+            literal("host").label("asset_type"),
+            QingtengHostAsset.updated_at.label("last_seen_at"),
+        ).select_from(QingtengHostAsset),
+        select(
+            literal("JT").label("source_code"),
+            literal("jiaotu_hosts").label("source_table"),
+            JiaotuHostAsset.source_id.label("source_id"),
+            JiaotuHostAsset.machine_name.label("host_name"),
+            JiaotuHostAsset.intranet_ip.label("ip"),
+            JiaotuHostAsset.os_name.label("os_name"),
+            _bool_online(JiaotuHostAsset.online_status).label("online_status"),
+            literal("host").label("asset_type"),
+            JiaotuHostAsset.updated_at.label("last_seen_at"),
+        ).select_from(JiaotuHostAsset),
+        select(
+            literal("TQ").label("source_code"),
+            literal("tianqing_endpoints").label("source_table"),
+            TianqingEndpointAsset.source_id.label("source_id"),
+            TianqingEndpointAsset.computer_name.label("host_name"),
+            TianqingEndpointAsset.ip.label("ip"),
+            TianqingEndpointAsset.os_name.label("os_name"),
+            _bool_online(TianqingEndpointAsset.online_status).label("online_status"),
+            literal("terminal").label("asset_type"),
+            TianqingEndpointAsset.updated_at.label("last_seen_at"),
+        ).select_from(TianqingEndpointAsset),
+        select(
+            literal("GC").label("source_code"),
+            literal("govcloud_cloud_hosts").label("source_table"),
+            GovCloudCloudHost.source_id.label("source_id"),
+            GovCloudCloudHost.instance_name.label("host_name"),
+            GovCloudCloudHost.ip_address.label("ip"),
+            GovCloudCloudHost.operating_system.label("os_name"),
+            literal("unknown").label("online_status"),
+            literal("host").label("asset_type"),
+            GovCloudCloudHost.updated_at.label("last_seen_at"),
+        ).select_from(GovCloudCloudHost),
+        select(
+            literal("GC").label("source_code"),
+            literal("govcloud_bare_metals").label("source_table"),
+            GovCloudBareMetal.source_id.label("source_id"),
+            GovCloudBareMetal.instance_name.label("host_name"),
+            GovCloudBareMetal.ip_address.label("ip"),
+            GovCloudBareMetal.operating_system.label("os_name"),
+            literal("unknown").label("online_status"),
+            literal("host").label("asset_type"),
+            GovCloudBareMetal.updated_at.label("last_seen_at"),
+        ).select_from(GovCloudBareMetal),
+        select(
+            literal("FY").label("source_code"),
+            literal("foeye3_hosts").label("source_table"),
+            Foeye3HostAsset.source_id.label("source_id"),
+            Foeye3HostAsset.hostname.label("host_name"),
+            Foeye3HostAsset.ip.label("ip"),
+            literal("").label("os_name"),
+            case(
+                (Foeye3HostAsset.state == 1, "online"),
+                (Foeye3HostAsset.state == 0, "offline"),
+                else_="unknown",
+            ).label("online_status"),
+            literal("ip").label("asset_type"),
+            Foeye3HostAsset.updated_at.label("last_seen_at"),
+        ).select_from(Foeye3HostAsset),
+    ]
+    return union_all(*parts).subquery("discovery_pool")
+
+
+@router.get("/discovery/pool", dependencies=[Depends(require_permission("asset_list", "view"))])
+def list_discovery_pool(
+    keyword: str = Query("", max_length=64),
+    source: str | None = Query(None),
+    claim_status: str = Query("unclaimed"),
+    risk: str | None = Query(None),
+    asset_type: str | None = Query(None),
+    online_status: str | None = Query(None),
+    page: int = Query(1, ge=1),
+    page_size: int = Query(20, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """待认领清单（V7 API-A13）：发现池记录 + 认领/入库状态派生。"""
+    pool = _discovery_pool_subquery()
+    key_expr = func.concat(pool.c.source_code, ":", pool.c.source_id)
+    mark_alias = aliased(AssetDiscoveryMark)
+    asset_alias = aliased(DepartmentAsset)
+    ledger_lifecycle = asset_alias.lifecycle_status
+    status_expr = case(
+        (
+            and_(
+                mark_alias.ledger_asset_id.is_not(None),
+                or_(ledger_lifecycle.is_(None), ledger_lifecycle != "OUT_OF_USE"),
+            ),
+            "REGISTERED",
+        ),
+        (
+            and_(mark_alias.ledger_asset_id.is_not(None), ledger_lifecycle == "OUT_OF_USE"),
+            "OUT_OF_USE",
+        ),
+        (mark_alias.claim_status == "CLAIMED", "CLAIMED"),
+        else_="UNCLAIMED",
+    )
+    joined = pool.outerjoin(
+        mark_alias, mark_alias.discovery_key == key_expr
+    ).outerjoin(asset_alias, asset_alias.id == mark_alias.ledger_asset_id)
+    stmt = select(
+        pool.c.source_code,
+        pool.c.source_table,
+        pool.c.source_id,
+        pool.c.host_name,
+        pool.c.ip,
+        pool.c.os_name,
+        pool.c.online_status,
+        pool.c.asset_type,
+        pool.c.last_seen_at,
+        mark_alias.risk_level.label("risk_level"),
+        mark_alias.owner_org_id.label("owner_org_id"),
+        mark_alias.ledger_asset_id.label("ledger_asset_id"),
+        asset_alias.asset_code.label("ledger_asset_code"),
+        ledger_lifecycle.label("ledger_lifecycle_status"),
+        status_expr.label("pool_status"),
+    ).select_from(joined)
+
+    status_filter = DISCOVERY_CLAIM_FILTERS.get((claim_status or "unclaimed").lower())
+    if status_filter:
+        stmt = stmt.where(status_expr == status_filter)
+    if source:
+        code = DISCOVERY_SOURCE_ALIASES.get(str(source).upper())
+        if code:
+            stmt = stmt.where(pool.c.source_code == code)
+    if asset_type:
+        stmt = stmt.where(pool.c.asset_type == str(asset_type).lower())
+    if online_status:
+        stmt = stmt.where(pool.c.online_status == str(online_status).lower())
+    if risk:
+        risk_code = str(risk).upper()
+        if risk_code == "NONE":
+            stmt = stmt.where(mark_alias.risk_level.is_(None))
+        elif risk_code in ("HIGH", "MEDIUM", "LOW"):
+            stmt = stmt.where(mark_alias.risk_level == risk_code)
+    if keyword and keyword.strip():
+        like = f"%{keyword.strip()}%"
+        stmt = stmt.where(
+            or_(pool.c.ip.ilike(like), pool.c.host_name.ilike(like), key_expr.ilike(like))
+        )
+
+    total = int(db.execute(select(func.count()).select_from(stmt.subquery())).scalar() or 0)
+    rows = db.execute(
+        stmt.order_by(pool.c.last_seen_at.desc(), pool.c.source_code, pool.c.source_id)
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+    ).mappings().all()
+    org_names = org_name_map(db, [r["owner_org_id"] for r in rows if r["owner_org_id"]])
+    items = []
+    for r in rows:
+        pool_status = r["pool_status"] or "UNCLAIMED"
+        items.append({
+            "discovery_key": f"{r['source_code']}:{r['source_id']}",
+            "source_code": r["source_code"],
+            "source_label": DISCOVERY_SOURCE_LABELS.get(r["source_code"], r["source_code"]),
+            "source_table": r["source_table"],
+            "source_id": r["source_id"],
+            "host_name": r["host_name"] or "",
+            "ip": r["ip"] or "",
+            "os_name": r["os_name"] or "",
+            "asset_type": r["asset_type"],
+            "asset_type_label": DISCOVERY_ASSET_TYPE_LABELS.get(r["asset_type"], "未知"),
+            "online_status": r["online_status"] or "unknown",
+            "online_status_label": {
+                "online": "在线", "offline": "离线", "unknown": "未知",
+            }.get(r["online_status"] or "unknown", "未知"),
+            "risk_level": r["risk_level"],
+            "owner_org_id": r["owner_org_id"],
+            "owner_org_name": (
+                org_names.get(int(r["owner_org_id"])) if r["owner_org_id"] else None
+            ),
+            "pool_status": pool_status,
+            "claim_status_label": DISCOVERY_CLAIM_LABELS.get(pool_status, pool_status),
+            "ledger_asset_id": r["ledger_asset_id"],
+            "ledger_asset_code": r["ledger_asset_code"],
+            "ledger_lifecycle_status": r["ledger_lifecycle_status"],
+            "last_seen_at": to_beijing_iso(r["last_seen_at"]) if r["last_seen_at"] else None,
+        })
+    return {"items": items, "total": total, "page": page, "size": page_size}
+
+
 # ============ 发现认领 ============
 
 @router.post("/discovery/claim", dependencies=[Depends(require_permission("asset_list", "edit"))])
@@ -2071,18 +2437,22 @@ def claim_discovery(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> dict:
-    """认领一条发现记录（V7 §6.1）。"""
+    """认领一条发现记录（V7 §6.1）。标记行不存在时按发现键 upsert 创建。"""
     mark = (
         db.query(AssetDiscoveryMark)
         .filter(AssetDiscoveryMark.discovery_key == body.discovery_key)
         .first()
     )
+    before_status = mark.claim_status if mark is not None else None
     if mark is None:
-        raise _err(404, "发现记录不存在")
+        mark = _upsert_discovery_mark(db, body.discovery_key)
+        before_status = mark.claim_status
     if mark.ledger_asset_id:
         raise _err(409, "该发现记录已登记为真资产")
     if mark.claim_status == "CLAIMED":
         raise _err(409, "该发现记录已被认领，请刷新")
+    if body.version is not None and int(body.version) != int(mark.version or 1):
+        raise _err(409, "数据已被其他操作修改，请刷新")
     mark.claim_status = "CLAIMED"
     mark.claimed_by = current.id
     mark.claimed_at = beijing_now()
@@ -2094,13 +2464,17 @@ def claim_discovery(
         asset_id=None,
         change_type="STATUS",
         field_name="claim_status",
-        before_value=None,
+        before_value=before_status,
         after_value="CLAIMED",
         current=current,
     )
     _audit(db, current, "update", "asset_discovery_mark", mark.discovery_key, {"claim": "CLAIMED"})
     db.commit()
-    return {"discovery_key": mark.discovery_key, "claim_status": mark.claim_status}
+    return {
+        "discovery_key": mark.discovery_key,
+        "claim_status": mark.claim_status,
+        "version": mark.version,
+    }
 
 
 @router.post("/discovery/unclaim", dependencies=[Depends(require_permission("asset_list", "edit"))])
@@ -2152,9 +2526,21 @@ def batch_mark_discovery(
                 .first()
             )
             if mark is None:
-                failed.append({"key": key, "reason": "发现记录不存在"})
-                db.rollback()
-                continue
+                # 发现池记录允许直接批量标记：按发现键 upsert 标记行（V7 API-A14）
+                resolved = _resolve_discovery_record(db, key)
+                if resolved is None:
+                    failed.append({"key": key, "reason": "发现记录不存在"})
+                    db.rollback()
+                    continue
+                mark = AssetDiscoveryMark(
+                    discovery_key=key,
+                    source_code=resolved["source_code"],
+                    source_table=resolved["source_table"],
+                    source_record_id=resolved["source_record_id"],
+                    version=1,
+                )
+                db.add(mark)
+                db.flush()
             changed = False
             if body.risk is not None:
                 new_risk = risk_map[body.risk]

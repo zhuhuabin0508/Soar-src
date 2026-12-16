@@ -708,6 +708,9 @@ def _ensure_asset_v7_migrations(engine) -> None:
     # ---- M-03 既有真资产回填 ----
     try:
         with engine.begin() as conn:
+            # 仅回填 V7 之前的遗留行（缺资产编号或缺生命周期状态）。
+            # 不得以 inbound_at IS NULL / review_status 为命中条件：运行中的待入库
+            # 资产 inbound_at 本就为空，若命中会被提前改写审核状态并写入入库时间。
             result = conn.execute(text(
                 """
                 UPDATE department_assets
@@ -717,14 +720,19 @@ def _ensure_asset_v7_migrations(engine) -> None:
                            || lpad(id::text, 6, '0')
                        ),
                        lifecycle_status = COALESCE(lifecycle_status, 'IN_USE'),
-                       review_status = 'APPROVED',
+                       review_status = CASE
+                           WHEN lifecycle_status IS NULL THEN 'APPROVED'
+                           ELSE review_status
+                       END,
                        inbound_mode = COALESCE(inbound_mode, 'MANUAL'),
-                       inbound_at = COALESCE(inbound_at, created_at, now()),
+                       inbound_at = CASE
+                           WHEN lifecycle_status IS NULL
+                               THEN COALESCE(inbound_at, created_at, now())
+                           ELSE inbound_at
+                       END,
                        layer_business = COALESCE(layer_business, false)
                  WHERE asset_code IS NULL
                     OR lifecycle_status IS NULL
-                    OR inbound_at IS NULL
-                    OR layer_business IS NULL
                 """
             ))
             if result.rowcount:

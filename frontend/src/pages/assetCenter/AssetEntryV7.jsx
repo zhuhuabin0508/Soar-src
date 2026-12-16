@@ -80,7 +80,9 @@ export default function AssetEntryV7() {
           mac: asset.mac || '',
           deploy_env: asset.deploy_env || 'PROD',
           app_ops_owner: asset.owner || '',
+          app_ops_owner_phone: asset.app_ops_owner_phone || '',
           security_owner: asset.security_owner || '',
+          security_owner_phone: asset.security_owner_phone || '',
           biz_owner: asset.biz_owner || '',
           ops_owner: asset.ops_owner || '',
           os_name: asset.os_name || '',
@@ -95,7 +97,13 @@ export default function AssetEntryV7() {
           version: asset.version ?? null,
         })
         setRelations((detail.systems || []).map((item) => ({
-          system_id: item.system_id, port: item.port || '', is_primary: item.is_primary,
+          system_id: item.system_id,
+          subsystem_id: item.subsystem_id || '',
+          deploy_env: item.deploy_env || '',
+          port: item.port || '',
+          app_ops_org_id: item.app_ops_org_id || '',
+          ops_owner: item.ops_owner || '',
+          is_primary: item.is_primary,
         })))
         setSelectedTags((detail.tags || []).map((item) => item.tag_code))
       }
@@ -114,7 +122,10 @@ export default function AssetEntryV7() {
   const setField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }))
 
   const addRelation = () => {
-    setRelations((prev) => [...prev, { system_id: '', port: '', is_primary: prev.length === 0 }])
+    setRelations((prev) => [...prev, {
+      system_id: '', subsystem_id: '', deploy_env: '', port: '',
+      app_ops_org_id: '', ops_owner: '', is_primary: prev.length === 0,
+    }])
   }
   const updateRelation = (index, key, value) => {
     setRelations((prev) => prev.map((row, i) => {
@@ -142,7 +153,11 @@ export default function AssetEntryV7() {
           .filter((row) => row.system_id)
           .map((row) => ({
             system_id: Number(row.system_id),
+            subsystem_id: row.subsystem_id ? Number(row.subsystem_id) : null,
+            deploy_env: row.deploy_env || null,
             port: row.port ? Number(row.port) : null,
+            app_ops_org_id: row.app_ops_org_id ? Number(row.app_ops_org_id) : null,
+            ops_owner: row.ops_owner || null,
             is_primary: Boolean(row.is_primary),
           })),
         tags: selectedTags,

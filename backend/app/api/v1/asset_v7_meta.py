@@ -584,11 +584,18 @@ def metrics_trend(
         for mode, count in mode_rows
     ]
 
-    # 数据完整率（缺单位/类别/系统）
+    # 数据完整率（V7 M-T08）：扣除缺所属单位/缺类别/缺关联系统的 IN_USE 资产去重数
     missing_org = in_use_query.filter(DepartmentAsset.org_node_id.is_(None)).count()
     missing_category = in_use_query.filter(DepartmentAsset.category_l1.is_(None)).count()
     missing_system = in_use_query.filter(DepartmentAsset.system_id.is_(None)).count()
-    complete = total_in_use - max(missing_org, 0)
+    missing_any = in_use_query.filter(
+        or_(
+            DepartmentAsset.org_node_id.is_(None),
+            DepartmentAsset.category_l1.is_(None),
+            DepartmentAsset.system_id.is_(None),
+        )
+    ).count()
+    complete = total_in_use - max(int(missing_any), 0)
     completeness = round((complete / total_in_use) * 100, 2) if total_in_use else None
 
     # 来源同步状态

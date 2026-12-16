@@ -60,6 +60,7 @@ export const assetV7Api = {
   removeRelation: (relId) => request(`/asset/v7/relations/${relId}`, { method: 'DELETE' }),
 
   // 发现认领
+  discoveryPool: (params) => request(`/asset/v7/discovery/pool${buildQuery(params)}`),
   claim: (discoveryKey) =>
     request('/asset/v7/discovery/claim', {
       method: 'POST',
