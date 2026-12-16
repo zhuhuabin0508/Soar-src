@@ -16,6 +16,8 @@ from app.api.v1 import (
     approvals,
     asset_center,
     asset_templates,
+    asset_v7,
+    asset_v7_meta,
     assets,
     auth,
     ban_workflow,
@@ -136,6 +138,10 @@ api_router.include_router(banned_ips.router)
 api_router.include_router(assets.router)
 # 资产中心（跨来源统一资产视图：总览/待认领/发现/防护/关联）
 api_router.include_router(asset_center.router)
+# 资产模块 V7：真资产台账 / 信息系统 / 认领 / 入库退库
+api_router.include_router(asset_v7.router)
+# 资产模块 V7：标签 / 趋势 / 机房 / API 资产 / 网段
+api_router.include_router(asset_v7_meta.router)
 # 部门资产（部门自维护台账，演示版字段）
 api_router.include_router(department_assets.router)
 # 资产类型模板

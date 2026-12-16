@@ -43,6 +43,25 @@ from app.models.chat_message import ChatMessage
 from app.models.chat_session import ChatSession
 from app.models.deliverable import ServiceCategory, Deliverable
 from app.models.department_asset import DepartmentAsset
+from app.models.asset_v7 import (
+    ApiAsset,
+    AssetApiEndpoint,
+    AssetDiscoveryLink,
+    AssetDiscoveryMark,
+    AssetEntryDraft,
+    AssetFieldChange,
+    AssetLifecycleOrder,
+    AssetSourceSyncState,
+    AssetSystemRel,
+    AssetTagDict,
+    AssetTagRel,
+    BusinessSubsystem,
+    BusinessSystem,
+    BusinessSystemAlias,
+    NetworkSegment,
+    NetworkSegmentSystem,
+    ServerRoom,
+)
 from app.models.device import Device, DeviceAction
 from app.models.device_template import DeviceTemplate, DeviceTemplateAction
 from app.models.duty import (

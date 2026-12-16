@@ -572,6 +572,297 @@ def _backfill_agent_output_mode(engine) -> None:
         ))
 
 
+def _ensure_asset_v7_migrations(engine) -> None:
+    """资产模块 V7 轻量迁移（幂等，启动时调用）。
+
+    对应《资产模块开发需求说明书 V7.0》§8.11 初始化与迁移步骤：
+
+    - M-02 ``department_assets`` 扩展列（只 ADD COLUMN，既有数据保留）
+    - M-07 索引与部分唯一索引
+    - M-06 标签字典与来源同步状态种子
+    - M-03 既有真资产回填（asset_code / lifecycle_status / inbound_mode）
+    - M-04 信息系统种子（VDC 业务系统名称去重）
+    - M-05 VDC 网段迁移到 ``network_segments``
+
+    每一步独立 try/except：单步失败只告警，不阻断启动（与既有轻量迁移一致）。
+    """
+    # ---- M-02 department_assets 扩展列 ----
+    ensure_columns(
+        engine,
+        "department_assets",
+        {
+            "asset_code": "VARCHAR(24)",
+            "ip_external": "VARCHAR(256)",
+            "ip_internal": "VARCHAR(256)",
+            "mac": "VARCHAR(32)",
+            "lifecycle_status": "VARCHAR(24) NOT NULL DEFAULT 'PENDING_INBOUND'",
+            "review_status": "VARCHAR(16) NOT NULL DEFAULT 'PENDING'",
+            "inbound_mode": "VARCHAR(16) NOT NULL DEFAULT 'MANUAL'",
+            "inbound_at": "TIMESTAMP WITHOUT TIME ZONE",
+            "outbound_at": "TIMESTAMP WITHOUT TIME ZONE",
+            "system_id": "INTEGER",
+            "subsystem_id": "INTEGER",
+            "app_ops_org_id": "INTEGER",
+            "app_ops_owner_phone": "VARCHAR(24)",
+            "biz_owner": "VARCHAR(32)",
+            "biz_owner_phone": "VARCHAR(24)",
+            "net_sec_org_id": "INTEGER",
+            "security_owner_phone": "VARCHAR(24)",
+            "network_segment_id": "INTEGER",
+            "ops_group": "VARCHAR(64)",
+            "ops_org_id": "INTEGER",
+            "ops_org_ext": "VARCHAR(128)",
+            "ops_owner": "VARCHAR(32)",
+            "ops_owner_phone": "VARCHAR(24)",
+            "maintain_org_id": "INTEGER",
+            "maintain_owner": "VARCHAR(32)",
+            "middleware_ops_dept": "VARCHAR(128)",
+            "db_ops_dept": "VARCHAR(128)",
+            "system_ops_dept": "VARCHAR(128)",
+            "developer_name": "VARCHAR(128)",
+            "developer_contact": "VARCHAR(32)",
+            "developer_phone": "VARCHAR(24)",
+            "device_vendor": "VARCHAR(64)",
+            "device_model": "VARCHAR(64)",
+            "serial_no": "VARCHAR(64)",
+            "room_id": "INTEGER",
+            "cabinet": "VARCHAR(32)",
+            "u_position": "VARCHAR(32)",
+            "asset_level": "VARCHAR(32)",
+            "enable_date": "DATE",
+            "database_name": "VARCHAR(128)",
+            "os_name": "VARCHAR(128)",
+            "app_name": "VARCHAR(64)",
+            "web_app": "VARCHAR(64)",
+            "domains": "TEXT[]",
+            "frontend_url": "VARCHAR(256)",
+            "backend_url": "VARCHAR(256)",
+            "layer_business": "BOOLEAN",
+            "layer_database": "BOOLEAN",
+            "layer_system": "BOOLEAN",
+            "layer_host": "BOOLEAN",
+            "layer_network": "BOOLEAN",
+            "layer_physical": "BOOLEAN",
+            "layer_support": "BOOLEAN",
+            "claim_id": "INTEGER",
+            "batch_no": "VARCHAR(24)",
+            "extra_fields": "JSONB DEFAULT '{}'::jsonb",
+            "version": "INTEGER NOT NULL DEFAULT 1",
+        },
+    )
+
+    # ---- M-07 索引（含部分唯一索引）----
+    index_statements = (
+        "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_code ON department_assets (asset_code)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_org_status "
+        "ON department_assets (org_node_id, lifecycle_status, updated_at)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_lifecycle "
+        "ON department_assets (lifecycle_status, review_status)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_system ON department_assets (system_id)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_inbound ON department_assets (inbound_at)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_outbound ON department_assets (outbound_at)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_batch ON department_assets (batch_no)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_layer_biz ON department_assets (layer_business)",
+        "CREATE INDEX IF NOT EXISTS ix_asset_layer_db ON department_assets (layer_database)",
+    )
+    with engine.begin() as conn:
+        for stmt in index_statements:
+            try:
+                conn.execute(text(stmt))
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("资产 V7 索引创建失败（忽略）: %s", exc)
+
+    # 部分唯一索引单独处理：历史脏数据（重复 IP/序列号）会导致失败，
+    # 按 V7 §8.3 约定输出冲突清单，不自动改值。
+    partial_unique = (
+        (
+            "ux_asset_ip_active",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_ip_active "
+            "ON department_assets (ip) WHERE lifecycle_status <> 'OUT_OF_USE'",
+            "SELECT ip, COUNT(*) FROM department_assets "
+            "WHERE lifecycle_status <> 'OUT_OF_USE' AND ip IS NOT NULL "
+            "GROUP BY ip HAVING COUNT(*) > 1 LIMIT 20",
+        ),
+        (
+            "ux_asset_serial",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_serial "
+            "ON department_assets (serial_no) WHERE serial_no IS NOT NULL",
+            "SELECT serial_no FROM department_assets WHERE serial_no IS NOT NULL "
+            "GROUP BY serial_no HAVING COUNT(*) > 1 LIMIT 20",
+        ),
+    )
+    for name, ddl, conflict_sql in partial_unique:
+        try:
+            with engine.begin() as conn:
+                conn.execute(text(ddl))
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("资产 V7 唯一索引 %s 创建失败（历史数据冲突）: %s", name, exc)
+            try:
+                with engine.connect() as conn:
+                    rows = conn.execute(text(conflict_sql)).fetchall()
+                if rows:
+                    logger.warning("资产 V7 迁移冲突清单 %s（前 20 条）: %s", name, rows)
+            except Exception:  # noqa: BLE001
+                pass
+
+    # ---- M-03 既有真资产回填 ----
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(text(
+                """
+                UPDATE department_assets
+                   SET asset_code = COALESCE(
+                           asset_code,
+                           'ZA-' || to_char(COALESCE(created_at, now()), 'YYYY') || '-'
+                           || lpad(id::text, 6, '0')
+                       ),
+                       lifecycle_status = COALESCE(lifecycle_status, 'IN_USE'),
+                       review_status = 'APPROVED',
+                       inbound_mode = COALESCE(inbound_mode, 'MANUAL'),
+                       inbound_at = COALESCE(inbound_at, created_at, now()),
+                       layer_business = COALESCE(layer_business, false)
+                 WHERE asset_code IS NULL
+                    OR lifecycle_status IS NULL
+                    OR inbound_at IS NULL
+                    OR layer_business IS NULL
+                """
+            ))
+            if result.rowcount:
+                logger.info("轻量迁移: 真资产回填 %d 条", result.rowcount)
+            # 历史 15 条按 V7 §8.11 M-03 默认视为在用：迁移生成、无入库单、
+            # 仍为待入库的数据修正为已入库（幂等，不影响用户真实提交的待入库单）
+            fixed = conn.execute(text(
+                """
+                UPDATE department_assets a
+                   SET lifecycle_status = 'IN_USE',
+                       review_status = 'APPROVED',
+                       inbound_at = COALESCE(a.inbound_at, a.created_at, now())
+                 WHERE a.asset_code IS NOT NULL
+                   AND a.lifecycle_status = 'PENDING_INBOUND'
+                   AND a.review_status IN ('PENDING', 'APPROVED')
+                   AND NOT EXISTS (
+                       SELECT 1 FROM asset_lifecycle_orders o WHERE o.asset_id = a.id
+                   )
+                """
+            ))
+            if fixed.rowcount:
+                logger.info("轻量迁移: 历史真资产置为已入库 %d 条", fixed.rowcount)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("真资产回填失败（忽略）: %s", exc)
+
+    # ---- M-06 标签字典种子（风险 3 + 子类 8）----
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                """
+                INSERT INTO asset_tag_dict
+                    (dimension_code, tag_code, tag_name, applicable_category,
+                     sort_no, is_system, status, created_at, updated_at)
+                VALUES
+                    ('RISK', 'RISK_HIGH',   '高', NULL, 1, true, 'ACTIVE', now(), now()),
+                    ('RISK', 'RISK_MEDIUM', '中', NULL, 2, true, 'ACTIVE', now(), now()),
+                    ('RISK', 'RISK_LOW',    '低', NULL, 3, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'TERM_DESKTOP', '台式机', 'TERMINAL', 11, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'TERM_LAPTOP',  '笔记本', 'TERMINAL', 12, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'TERM_AIO',     '一体机', 'TERMINAL', 13, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'TERM_BOX',     '终端盒子', 'TERMINAL', 14, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'IOT_CAMERA',   '摄像头', 'IOT', 21, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'IOT_ACCESS',   '门禁', 'IOT', 22, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'IOT_SENSOR',   '传感器', 'IOT', 23, true, 'ACTIVE', now(), now()),
+                    ('ASSET_SUBTYPE', 'IOT_ICS',      '工控终端', 'IOT', 24, true, 'ACTIVE', now(), now())
+                ON CONFLICT DO NOTHING
+                """
+            ))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("标签字典种子失败（忽略）: %s", exc)
+
+    # ---- M-06 来源同步状态种子（按 2026-12-15 实测初始化）----
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                """
+                INSERT INTO asset_source_sync_state
+                    (source_code, source_name, last_status, affected_entity, message, updated_at)
+                VALUES
+                    ('QT', '青藤万相',   'PARTIAL', 'qingteng_components', '组件同步部分成功', now()),
+                    ('JT', '椒图云锁',   'FAILED',  'jiaotu_asset_items',  '资产明细最近一次同步失败', now()),
+                    ('TQ', '奇安信天擎', 'PARTIAL', 'tianqing_software',   '软件同步部分成功', now()),
+                    ('GC', '综合运管平台', 'SUCCESS', NULL, NULL, now()),
+                    ('FY', '内网资产测绘', 'SUCCESS', NULL, NULL, now()),
+                    ('TY', '天眼',       'UNKNOWN', NULL, '本期未启用', now())
+                ON CONFLICT (source_code) DO NOTHING
+                """
+            ))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("来源同步状态种子失败（忽略）: %s", exc)
+
+    # ---- M-04 信息系统种子（VDC 业务系统名称去重）----
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(text(
+                """
+                INSERT INTO business_systems
+                    (system_name, source_type, status, is_critical_infra,
+                     version, created_at, updated_at)
+                SELECT DISTINCT ON (btrim(extra_fields->>'business_system'))
+                       btrim(extra_fields->>'business_system'),
+                       'VDC_SEED', 'ACTIVE', false, 1, now(), now()
+                  FROM assets
+                 WHERE type_code = 'vdc'
+                   AND extra_fields->>'business_system' IS NOT NULL
+                   AND btrim(extra_fields->>'business_system') <> ''
+                ON CONFLICT DO NOTHING
+                """
+            ))
+            if result.rowcount:
+                logger.info("轻量迁移: 信息系统种子导入 %d 条（VDC 名称）", result.rowcount)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("信息系统种子导入失败（忽略）: %s", exc)
+
+    # ---- M-05 VDC 网段迁移到 network_segments ----
+    try:
+        with engine.begin() as conn:
+            result = conn.execute(text(
+                """
+                INSERT INTO network_segments
+                    (segment_name, segment_type, cidr, source, legacy_asset_id,
+                     status, cross_conflict, created_at, updated_at, version)
+                SELECT DISTINCT ON (identifier)
+                       'VDC-' || identifier,
+                       'VDC_SAFETY',
+                       identifier,
+                       'VDC_MIGRATION',
+                       id,
+                       'ACTIVE',
+                       false,
+                       now(), now(), 1
+                  FROM assets
+                 WHERE type_code = 'vdc'
+                   AND identifier ~ '^[0-9]{1,3}(\\.[0-9]{1,3}){3}/[0-9]{1,2}$'
+                ON CONFLICT DO NOTHING
+                """
+            ))
+            migrated = result.rowcount
+            if migrated:
+                logger.info("轻量迁移: VDC 网段迁移 %d 条", migrated)
+            # 网段 ↔ 信息系统关联（按资产 extra_fields.business_system 匹配）
+            conn.execute(text(
+                """
+                INSERT INTO network_segment_systems (segment_id, system_id, created_at)
+                SELECT ns.id, bs.id, now()
+                  FROM network_segments ns
+                  JOIN assets a ON a.id = ns.legacy_asset_id
+                  JOIN business_systems bs
+                    ON btrim(bs.system_name) = btrim(a.extra_fields->>'business_system')
+                 WHERE ns.segment_type = 'VDC_SAFETY'
+                   AND a.extra_fields->>'business_system' IS NOT NULL
+                ON CONFLICT DO NOTHING
+                """
+            ))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("VDC 网段迁移失败（忽略）: %s", exc)
+
+
 def run_lightweight_migrations(engine) -> None:
     """运行所有轻量迁移（启动时调用）。
 
@@ -1884,6 +2175,12 @@ def run_lightweight_migrations(engine) -> None:
                 logger.info("轻量迁移: 资产IP区间索引回填 %d 条资产", backfilled)
         except Exception as backfill_exc:  # noqa: BLE001
             logger.warning("资产IP区间索引迁移/回填失败（忽略）: %s", backfill_exc)
+
+        # 资产模块 V7：department_assets 扩列、索引、种子与历史回填（幂等）
+        try:
+            _ensure_asset_v7_migrations(engine)
+        except Exception as v7_exc:  # noqa: BLE001
+            logger.warning("资产 V7 迁移失败（忽略继续）: %s", v7_exc)
     except Exception as exc:  # noqa: BLE001
         logger.warning("轻量迁移失败（忽略继续）: %s", exc)
     finally:
