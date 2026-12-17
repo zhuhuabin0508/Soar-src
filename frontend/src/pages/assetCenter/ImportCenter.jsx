@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { Download, FileSpreadsheet, RefreshCw, Upload } from 'lucide-react'
+import { Download, FileSpreadsheet, Link2, RefreshCw, Upload } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
@@ -34,6 +34,13 @@ const ROW_STATUS_VARIANT = {
   DUPLICATE: 'warning',
   SKIPPED: 'neutral',
 }
+// 部门名称对应不到组织节点的错误码
+const ORG_ERROR_CODES = ['E-ORG-404', 'E-ORG-AMB', 'E-ORG-403']
+const ORG_ERROR_LABELS = {
+  NOT_FOUND: '组织架构里没有这个名称',
+  AMBIGUOUS: '组织架构里有多个同名节点',
+  DISABLED: '对应的组织节点已停用',
+}
 
 export default function ImportCenter() {
   const canImport = hasPermission('asset_list', 'edit')
@@ -52,11 +59,30 @@ export default function ImportCenter() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [confirming, setConfirming] = useState(false)
+  const [revalidating, setRevalidating] = useState(false)
+  // 部门名称 → 组织节点 的对应关系
+  const [orgOptions, setOrgOptions] = useState([])
+  const [bindings, setBindings] = useState([])
+  const [unmatched, setUnmatched] = useState([])
+  const [drafts, setDrafts] = useState({})
 
   const currentTemplate = useMemo(
     () => templates.find((item) => item.template_code === templateCode),
     [templates, templateCode],
   )
+
+  // 组织节点选项：显示「上级 / 上级 / 名称」，同名节点也能区分
+  const orgLabels = useMemo(() => {
+    const byId = new Map(orgOptions.map((item) => [item.id, item]))
+    const labels = {}
+    const pathOf = (node, depth = 0) => {
+      if (!node || depth > 20) return []
+      const parent = byId.get(node.parent_id)
+      return [...pathOf(parent, depth + 1), node.name]
+    }
+    orgOptions.forEach((item) => { labels[item.id] = pathOf(item).join(' / ') })
+    return labels
+  }, [orgOptions])
 
   const loadTemplates = useCallback(async () => {
     try {
@@ -91,16 +117,32 @@ export default function ImportCenter() {
     }
   }, [rowStatus, rowPage])
 
+  const loadDeptBindings = useCallback(async (batchNo) => {
+    try {
+      const res = await assetV7Api.importDeptBindings(batchNo ? { batch_no: batchNo } : {})
+      setBindings(res.bindings || [])
+      setUnmatched(res.unmatched || [])
+    } catch (e) {
+      // 对应关系只是辅助信息，加载失败不影响导入主流程
+    }
+  }, [])
+
   useEffect(() => {
     setLoading(true)
-    Promise.all([loadTemplates(), loadHistory()]).finally(() => setLoading(false))
-  }, [loadTemplates, loadHistory])
+    Promise.all([
+      loadTemplates(),
+      loadHistory(),
+      loadDeptBindings(''),
+      assetV7Api.orgOptions().then((res) => setOrgOptions(res.items || [])).catch(() => {}),
+    ]).finally(() => setLoading(false))
+  }, [loadTemplates, loadHistory, loadDeptBindings])
 
   const openBatch = useCallback(async (batchNo) => {
     setRowPage(1)
     setRowStatus('')
-    await loadBatchRows(batchNo, '', 1)
-  }, [loadBatchRows])
+    setDrafts({})
+    await Promise.all([loadBatchRows(batchNo, '', 1), loadDeptBindings(batchNo)])
+  }, [loadBatchRows, loadDeptBindings])
 
   const handleUpload = useCallback(async (event) => {
     const file = event.target.files?.[0]
@@ -145,6 +187,30 @@ export default function ImportCenter() {
     }
   }, [batch, rowStatus, rowPage, loadBatchRows, loadHistory])
 
+  const handleRevalidate = useCallback(async () => {
+    if (!batch?.batch_no) return
+    setRevalidating(true)
+    try {
+      const res = await assetV7Api.revalidateImport(batch.batch_no)
+      toast.success(`重新校验完成：共 ${res.total_rows} 行，有效 ${res.valid_rows}，错误 ${res.error_rows}`)
+      await openBatch(batch.batch_no)
+    } catch (e) {
+      toast.error(e.message || '重新校验失败')
+    } finally {
+      setRevalidating(false)
+    }
+  }, [batch, openBatch])
+
+  const handleSaveBinding = useCallback(async (deptName, orgNodeId) => {
+    try {
+      await assetV7Api.saveImportDeptBinding(deptName, orgNodeId)
+      toast.success(orgNodeId ? `已把「${deptName}」对应到组织节点，重新校验后生效` : `已取消「${deptName}」的对应关系`)
+      await loadDeptBindings(batch?.batch_no)
+    } catch (e) {
+      toast.error(e.message || '保存失败')
+    }
+  }, [batch, loadDeptBindings])
+
   const handleDownloadErrors = useCallback(async () => {
     if (!batch?.batch_no) return
     try {
@@ -162,9 +228,15 @@ export default function ImportCenter() {
     }
   }, [])
 
+  // 当前批次里因为部门对应不上而出错的行数
+  const orgErrorRows = useMemo(() => {
+    if (!batch?.error_summary) return 0
+    return ORG_ERROR_CODES.reduce((sum, code) => sum + (batch.error_summary[code] || 0), 0)
+  }, [batch])
+
   const historyColumns = useMemo(() => ([
     { key: 'batch_no', header: '批次号', width: '150px', className: 'font-mono text-xs', render: (r) => r.batch_no },
-    { key: 'template_name', header: '模板', width: '170px', render: (r) => r.template_name || r.template_code },
+    { key: 'template_name', header: '导入类型', width: '190px', render: (r) => r.template_name || r.template_code },
     { key: 'file_name', header: '文件名', width: '200px', render: (r) => r.file_name },
     { key: 'total_rows', header: '总行数', width: '80px', className: 'tabular-nums', render: (r) => r.total_rows },
     { key: 'valid_rows', header: '有效', width: '70px', className: 'tabular-nums', render: (r) => r.valid_rows },
@@ -204,11 +276,25 @@ export default function ImportCenter() {
       ),
     },
     { key: 'error_code', header: '错误码', width: '110px', className: 'font-mono text-xs', render: (r) => r.error_code || '—' },
-    { key: 'error_message', header: '错误原因', width: '260px', render: (r) => r.error_message || '—' },
+    {
+      key: 'error_message',
+      header: '错误原因 / 提示',
+      width: '300px',
+      render: (r) => {
+        if (!r.error_message) return '—'
+        // 有效行带有 W- 开头的说明：个别内容被忽略或按原样保存，不影响导入
+        const isHint = r.validation_status === 'VALID'
+        return (
+          <span className={isHint ? 'text-xs text-amber-600' : ''} title={r.error_message}>
+            {isHint ? '提示：' : ''}{r.error_message}
+          </span>
+        )
+      },
+    },
     {
       key: 'summary',
       header: '数据摘要',
-      width: '300px',
+      width: '280px',
       render: (r) => {
         const values = Object.values(r.raw_data || {}).filter((v) => v).slice(0, 4)
         return <span className="text-xs text-muted-foreground">{values.join(' / ') || '—'}</span>
@@ -217,10 +303,12 @@ export default function ImportCenter() {
     {
       key: 'target',
       header: '写入结果',
-      width: '140px',
+      width: '150px',
       render: (r) => (r.target_table ? `${r.target_table}#${r.target_id ?? '—'}` : '—'),
     },
   ]), [])
+
+  const detectionEntries = useMemo(() => Object.entries(batch?.detection || {}), [batch])
 
   if (error && !templates.length) {
     return <PageContainer><ErrorState description={error} onRetry={() => { setError(''); loadTemplates(); loadHistory() }} /></PageContainer>
@@ -230,7 +318,7 @@ export default function ImportCenter() {
     <PageContainer>
       <PageHeader
         title="批量导入中心"
-        extra={<span className="text-xs text-muted-foreground">7 个导入模板 · 上传校验 → 确认写入 · 支持 CSV / Excel</span>}
+        extra={<span className="text-xs text-muted-foreground">业务方维护的 Excel 可直接上传：自动识别工作表与列名 · 上传校验 → 确认写入</span>}
         actions={
           <button
             type="button"
@@ -246,11 +334,11 @@ export default function ImportCenter() {
       <Card className="mt-4">
         <div className="flex flex-wrap items-end gap-3">
           <label className="block">
-            <span className="mb-1 block text-xs text-muted-foreground">导入模板</span>
+            <span className="mb-1 block text-xs text-muted-foreground">要导入的数据</span>
             <CompactSelect value={templateCode} onChange={(e) => setTemplateCode(e.target.value)}>
               {templates.map((item) => (
                 <option key={item.template_code} value={item.template_code}>
-                  {item.template_code} · {item.template_name}
+                  {item.template_name}
                 </option>
               ))}
             </CompactSelect>
@@ -268,21 +356,23 @@ export default function ImportCenter() {
               className="btn-secondary btn-sm"
               onClick={() => handleDownloadTemplate(templateCode)}
             >
-              <Download className="mr-1 h-4 w-4" /> 下载模板
+              <Download className="mr-1 h-4 w-4" /> 下载空白模板
             </button>
           )}
           {canImport && (
             <label className={`btn-primary btn-sm cursor-pointer ${uploading || !templateCode ? 'pointer-events-none opacity-60' : ''}`}>
-              <Upload className="mr-1 h-4 w-4" /> {uploading ? '校验中…' : '上传并校验'}
+              <Upload className="mr-1 h-4 w-4" /> {uploading ? '校验中…' : '上传 Excel 并校验'}
               <input type="file" accept=".csv,.xlsx,.xls" className="hidden" onChange={handleUpload} disabled={uploading || !templateCode} />
             </label>
           )}
         </div>
         {currentTemplate && (
           <div className="mt-3 text-xs text-muted-foreground">
-            模板 {currentTemplate.template_version} · 目标：{currentTemplate.target} · 单次上限 {currentTemplate.max_rows} 行
-            {currentTemplate.sheets.length > 1 ? ` · ${currentTemplate.sheets.length} 个工作表：${currentTemplate.sheets.join(' / ')}` : ''}
+            {currentTemplate.hint ? `${currentTemplate.hint} · ` : ''}
+            单次上限 {currentTemplate.max_rows} 行
+            {currentTemplate.sheets.length > 1 ? ` · 可包含 ${currentTemplate.sheets.length} 个工作表：${currentTemplate.sheets.join(' / ')}` : ''}
             {' '}· 必填：{currentTemplate.required.join('、')}
+            {(currentTemplate.required_any || []).map((group) => `；${group.join(' 或 ')}`)}
           </div>
         )}
       </Card>
@@ -299,6 +389,11 @@ export default function ImportCenter() {
               {batch.error_rows > 0 && (
                 <button type="button" className="btn-secondary btn-sm" onClick={handleDownloadErrors}>
                   <Download className="mr-1 h-4 w-4" /> 下载错误行
+                </button>
+              )}
+              {canImport && batch.can_revalidate && (
+                <button type="button" className="btn-secondary btn-sm" onClick={handleRevalidate} disabled={revalidating}>
+                  <RefreshCw className={`mr-1 h-4 w-4 ${revalidating ? 'animate-spin' : ''}`} /> {revalidating ? '校验中…' : '重新校验'}
                 </button>
               )}
               {canImport && batch.status === 'VALIDATED' && batch.valid_rows > 0 && (
@@ -321,6 +416,107 @@ export default function ImportCenter() {
             </div>
           )}
 
+          {/* 识别结果：文件里的哪张表、哪些列被当成了什么 */}
+          {detectionEntries.length > 0 && (
+            <div className="mt-3 rounded-lg border border-border bg-muted/30 p-3">
+              <div className="mb-2 text-xs font-medium">识别结果</div>
+              <ul className="space-y-1.5">
+                {detectionEntries.map(([sheet, info]) => (
+                  <li key={sheet} className="text-xs">
+                    <span className="font-medium">{sheet}</span>
+                    {!info.source_sheet ? (
+                      <span className="ml-2 text-muted-foreground">文件里没有找到这张表（已跳过）</span>
+                    ) : (
+                      <>
+                        <span className="ml-2 text-muted-foreground">
+                          取自「{info.source_sheet}」第 {info.header_row} 行的列名 · {info.rows} 行数据
+                        </span>
+                        <div className="mt-1 flex flex-wrap gap-1">
+                          {Object.entries(info.mapped || {}).map(([source, target]) => (
+                            <span key={source} className="rounded border border-border bg-background px-1.5 py-0.5 text-muted-foreground">
+                              {source === target ? source : `${source} → ${target}`}
+                            </span>
+                          ))}
+                        </div>
+                        {(info.unrecognized || []).length > 0 && (
+                          <div className="mt-1 text-muted-foreground">未识别、已忽略的列：{info.unrecognized.join('、')}</div>
+                        )}
+                      </>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            </div>
+          )}
+
+          {/* 部门对应关系 */}
+          <div className="mt-3 rounded-lg border border-border p-3">
+            <div className="mb-2 flex items-center gap-1.5 text-xs font-medium">
+              <Link2 className="h-4 w-4" /> 部门对应关系
+              <span className="font-normal text-muted-foreground">
+                （Excel 里的部门名称按名称对应到组织架构；对应不到的在下面指定一次组织节点，之后的导入都会沿用）
+              </span>
+            </div>
+            {orgErrorRows > 0 && (
+              <div className="mb-2 text-xs text-amber-600">
+                这个批次有 {orgErrorRows} 行因为部门名称对应不到组织节点而无法导入。
+              </div>
+            )}
+            {unmatched.length === 0 ? (
+              <div className="text-xs text-muted-foreground">
+                {batch.status === 'VALIDATED' ? '这个批次里的部门名称都能对应上组织节点。' : '没有对应不到的部门名称。'}
+              </div>
+            ) : (
+              <ul className="space-y-1.5">
+                {unmatched.map((item) => (
+                  <li key={item.dept_name} className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-medium">{item.dept_name}</span>
+                    <span className="text-muted-foreground">
+                      {item.row_count} 行 · {ORG_ERROR_LABELS[item.reason] || '对应不到组织节点'}
+                    </span>
+                    <CompactSelect
+                      value={drafts[item.dept_name] ?? ''}
+                      onChange={(e) => setDrafts((prev) => ({ ...prev, [item.dept_name]: e.target.value }))}
+                    >
+                      <option value="">选择组织节点…</option>
+                      {orgOptions.map((node) => (
+                        <option key={node.id} value={node.id}>{orgLabels[node.id] || node.name}</option>
+                      ))}
+                    </CompactSelect>
+                    <button
+                      type="button"
+                      className="btn-secondary btn-sm"
+                      disabled={!drafts[item.dept_name]}
+                      onClick={() => handleSaveBinding(item.dept_name, Number(drafts[item.dept_name]))}
+                    >
+                      保存
+                    </button>
+                  </li>
+                ))}
+              </ul>
+            )}
+            {bindings.length > 0 && (
+              <ul className="mt-2 space-y-1 border-t border-border pt-2">
+                {bindings.map((item) => (
+                  <li key={item.dept_name} className="flex flex-wrap items-center gap-2 text-xs">
+                    <span className="font-medium">{item.dept_name}</span>
+                    <span className="text-muted-foreground">→ {item.org_path || item.org_name || `组织节点 #${item.org_node_id}`}</span>
+                    {!item.org_active && <Badge variant="danger">组织节点已停用</Badge>}
+                    {canImport && (
+                      <button
+                        type="button"
+                        className="text-xs text-muted-foreground hover:text-danger hover:underline"
+                        onClick={() => handleSaveBinding(item.dept_name, null)}
+                      >
+                        取消对应
+                      </button>
+                    )}
+                  </li>
+                ))}
+              </ul>
+            )}
+          </div>
+
           <div className="mt-3 flex flex-wrap items-center gap-2">
             <CompactSelect value={rowStatus} onChange={(e) => {
               const next = e.target.value
@@ -331,6 +527,7 @@ export default function ImportCenter() {
               <option value="">全部行</option>
               <option value="VALID">有效</option>
               <option value="ERROR">错误</option>
+              <option value="DUPLICATE">重复</option>
               <option value="SKIPPED">跳过</option>
             </CompactSelect>
             <span className="text-xs text-muted-foreground">共 {rowTotal} 行</span>
@@ -354,7 +551,7 @@ export default function ImportCenter() {
       <Card className="mt-4">
         <div className="mb-3 text-sm font-medium">导入记录</div>
         {history.length === 0 ? (
-          <EmptyState title="暂无导入记录" description="选择模板并上传文件后，记录会显示在这里" bordered />
+          <EmptyState title="暂无导入记录" description="选择要导入的数据并上传文件后，记录会显示在这里" bordered />
         ) : (
           <div className="overflow-hidden rounded-lg border border-border">
             <DataTable columns={historyColumns} data={history} loading={loading} rowKey="batch_no" />

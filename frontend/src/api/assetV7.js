@@ -129,6 +129,19 @@ export const assetV7Api = {
     request(`/asset/v7/imports/${encodeURIComponent(batchNo)}/confirm`, { method: 'POST' }),
   downloadImportErrors: (batchNo) =>
     downloadBlob(`/asset/v7/imports/${encodeURIComponent(batchNo)}/errors`, `import_errors_${batchNo}.csv`),
+  // 用原文件重新校验（部门对应关系补齐后使用）
+  revalidateImport: (batchNo) =>
+    request(`/asset/v7/imports/${encodeURIComponent(batchNo)}/revalidate`, { method: 'POST' }),
+  // 部门名称与组织节点的对应关系；带 batch_no 时同时返回该批次里对应不到的部门
+  importDeptBindings: (params = {}) =>
+    request(`/asset/v7/imports/dept-bindings${buildQuery(params)}`),
+  saveImportDeptBinding: (deptName, orgNodeId) =>
+    request('/asset/v7/imports/dept-bindings', {
+      method: 'PUT',
+      body: { dept_name: deptName, org_node_id: orgNodeId },
+    }),
+  // 数据范围内的组织节点（选择组织节点用）
+  orgOptions: () => request('/asset/v7/org-options'),
 }
 
 export default assetV7Api

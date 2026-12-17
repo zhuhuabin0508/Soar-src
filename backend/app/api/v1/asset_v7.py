@@ -1128,6 +1128,12 @@ class SystemIn(BaseModel):
     developer_phone: str | None = Field(None, max_length=24)
     remark: str | None = Field(None, max_length=500)
     version: int | None = None
+    # 业务方维护口径补充的字段（批量导入会写入；编辑时只有请求里带了才更新）
+    system_status: str | None = Field(None, max_length=16)
+    deploy_location: str | None = Field(None, max_length=64)
+    mlps_name: str | None = Field(None, max_length=128)
+    mlps_evaluated: str | None = Field(None, max_length=16)
+    maintain_groups: list[dict] | None = None
 
 
 class RelationIn(BaseModel):
@@ -1682,6 +1688,11 @@ def _serialize_system(system: BusinessSystem, org_names: dict[int, str], asset_c
         "status": system.status,
         "asset_count": asset_count,
         "remark": system.remark,
+        "system_status": system.system_status,
+        "deploy_location": system.deploy_location,
+        "mlps_name": system.mlps_name,
+        "mlps_evaluated": system.mlps_evaluated,
+        "maintain_groups": system.maintain_groups or [],
         "updated_at": to_beijing_iso(system.updated_at),
         "version": system.version,
     }
@@ -1856,6 +1867,11 @@ def create_system(
         developer_name=_clean(body.developer_name),
         developer_contact=_clean(body.developer_contact),
         developer_phone=_clean(body.developer_phone),
+        system_status=_clean(body.system_status),
+        deploy_location=_clean(body.deploy_location),
+        mlps_name=_clean(body.mlps_name),
+        mlps_evaluated=_clean(body.mlps_evaluated),
+        maintain_groups=body.maintain_groups or None,
         source_type="MANUAL",
         status="ACTIVE",
         remark=_clean(body.remark),
@@ -1941,6 +1957,12 @@ def update_system(
         "developer_phone": _clean(body.developer_phone),
         "remark": _clean(body.remark),
     }
+    # 这些字段前端表单暂未提供：请求里带了才更新，避免把导入的值清空
+    for key in ("system_status", "deploy_location", "mlps_name", "mlps_evaluated"):
+        if getattr(body, key) is not None:
+            updates[key] = _clean(getattr(body, key))
+    if body.maintain_groups:
+        updates["maintain_groups"] = body.maintain_groups
     try:
         for key, value in updates.items():
             before = getattr(system, key)

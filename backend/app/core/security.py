@@ -619,6 +619,12 @@ def _ensure_asset_v7_migrations(engine) -> None:
             "middleware_ops_dept": "VARCHAR(128)",
             "db_ops_dept": "VARCHAR(128)",
             "system_ops_dept": "VARCHAR(128)",
+            "middleware_ops_owner": "VARCHAR(64)",
+            "db_ops_owner": "VARCHAR(64)",
+            "system_ops_owner": "VARCHAR(64)",
+            "terminal_group": "VARCHAR(128)",
+            "terminal_user_phone": "VARCHAR(24)",
+            "location": "VARCHAR(255)",
             "developer_name": "VARCHAR(128)",
             "developer_contact": "VARCHAR(32)",
             "developer_phone": "VARCHAR(24)",
@@ -648,6 +654,27 @@ def _ensure_asset_v7_migrations(engine) -> None:
             "batch_no": "VARCHAR(24)",
             "extra_fields": "JSONB DEFAULT '{}'::jsonb",
             "version": "INTEGER NOT NULL DEFAULT 1",
+        },
+    )
+
+    # ---- 导入优化补充列：信息系统扩展字段、导入批次保存原文件与识别结果 ----
+    ensure_columns(
+        engine,
+        "business_systems",
+        {
+            "system_status": "VARCHAR(16)",
+            "deploy_location": "VARCHAR(64)",
+            "mlps_name": "VARCHAR(128)",
+            "mlps_evaluated": "VARCHAR(16)",
+            "maintain_groups": "JSONB",
+        },
+    )
+    ensure_columns(
+        engine,
+        "asset_import_batches",
+        {
+            "file_content": "BYTEA",
+            "detection": "JSONB",
         },
     )
 

@@ -51,6 +51,7 @@ from app.models.asset_v7 import (
     AssetEntryDraft,
     AssetFieldChange,
     AssetImportBatch,
+    AssetImportDeptBinding,
     AssetImportRow,
     AssetLifecycleOrder,
     AssetSourceSyncState,

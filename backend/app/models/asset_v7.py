@@ -35,6 +35,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    LargeBinary,
     Numeric,
     SmallInteger,
     String,
@@ -86,6 +87,16 @@ class BusinessSystem(Base):
     developer_name = Column(String(128), nullable=True)
     developer_contact = Column(String(32), nullable=True)
     developer_phone = Column(String(24), nullable=True)
+    # 业务方维护口径补充的字段
+    system_status = Column(String(16), nullable=True)
+    # 部署位置：政务网 / 互联网 / 公有云 / 自建机房等
+    deploy_location = Column(String(64), nullable=True)
+    # 等保名称
+    mlps_name = Column(String(128), nullable=True)
+    # 等保测评情况：已测评 / 未测评
+    mlps_evaluated = Column(String(16), nullable=True)
+    # 资产信息维护单位与维护人（最多 3 组）
+    maintain_groups = Column(JSONB, nullable=True)
     # 来源：VDC_SEED / MANUAL / IMPORT
     source_type = Column(String(16), nullable=False, default="MANUAL", index=True)
     # 状态：ACTIVE / DISABLED / MERGED
@@ -619,6 +630,10 @@ class AssetImportBatch(Base):
     started_at = Column(DateTime, nullable=True)
     finished_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, nullable=False, default=beijing_now)
+    # 原文件内容：部门对应关系补齐后可不重新上传直接重新校验
+    file_content = Column(LargeBinary, nullable=True)
+    # 列名识别结果（取自哪张表、列名在第几行、列对应了什么字段）
+    detection = Column(JSONB, nullable=True)
 
     __table_args__ = (
         Index("ix_batch_status", "status"),
@@ -653,3 +668,21 @@ class AssetImportRow(Base):
         Index("ux_import_row", "batch_id", "sheet_name", "row_no", unique=True),
         Index("ix_import_rows_batch_status", "batch_id", "validation_status"),
     )
+
+
+class AssetImportDeptBinding(Base):
+    """导入时部门名称与组织节点的对应关系。
+
+    业务方 Excel 中的「所属单位 / 部门」按名称填写。名称能直接对上组织节点的自动匹配；
+    对不上的由管理员在这里指定一次组织节点，之后的导入自动沿用。不改动组织架构本身。
+    """
+
+    __tablename__ = "asset_import_dept_bindings"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    # 业务方填写的部门名称（去首尾空白后唯一）
+    dept_name = Column(String(255), nullable=False, unique=True)
+    org_node_id = Column(Integer, nullable=False, index=True)
+    created_by = Column(Integer, nullable=True)
+    created_at = Column(DateTime, default=beijing_now)
+    updated_at = Column(DateTime, default=beijing_now, onupdate=beijing_now)

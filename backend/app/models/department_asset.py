@@ -96,6 +96,14 @@ class DepartmentAsset(Base):
     middleware_ops_dept = Column(String(128), nullable=True)
     db_ops_dept = Column(String(128), nullable=True)
     system_ops_dept = Column(String(128), nullable=True)
+    # 中间件 / 数据库 / 系统运维负责人（业务方维护口径为「单位 + 负责人」两列）
+    middleware_ops_owner = Column(String(64), nullable=True)
+    db_ops_owner = Column(String(64), nullable=True)
+    system_ops_owner = Column(String(64), nullable=True)
+    # 终端属性
+    terminal_group = Column(String(128), nullable=True)
+    terminal_user_phone = Column(String(24), nullable=True)
+    location = Column(String(255), nullable=True)
     # 开发商信息（选填，默认隐藏）
     developer_name = Column(String(128), nullable=True)
     developer_contact = Column(String(32), nullable=True)
