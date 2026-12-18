@@ -117,6 +117,10 @@ export const nodeCatalog = [
       count: 3,
       loop_condition: '',
       max_iterations: 100,
+      // 对齐 Dify 循环容器字段
+      start_node_id: null,
+      output_selector: null,
+      error_handle_mode: 'terminated',
     },
   },
   {
@@ -129,9 +133,20 @@ export const nodeCatalog = [
     defaultData: {
       label: '',
       description: '',
+      // 旧字段（兼容）
       data_source: 'input',
       ctx_var: '',
       custom_data: '',
+      // 对齐 Dify 迭代节点字段
+      iterator_input_type: 'array[string]',
+      iterator_selector: null,
+      output_selector: null,
+      output_type: 'array[string]',
+      parallel_nums: 1,
+      flatten_output: true,
+      start_node_id: null,
+      is_parallel: false,
+      error_handle_mode: 'terminated',
     },
   },
   {

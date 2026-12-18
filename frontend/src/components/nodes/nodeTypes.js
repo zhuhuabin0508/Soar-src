@@ -8,3 +8,6 @@ export const nodeTypes = nodeCatalog.reduce((acc, def) => {
   acc[def.type] = CustomNode
   return acc
 }, {})
+
+// 迭代容器的起始入口节点：内部自动生成，不在 nodeCatalog 中，单独登记
+nodeTypes['iteration-start'] = CustomNode

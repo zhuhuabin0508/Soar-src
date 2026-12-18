@@ -92,19 +92,23 @@ const TOOL_COLOR = '#14b8a6'
 const FAV_COLOR = '#fbbf24'
 
 // 节点卡片：图标徽章 + 名称 + 右上角收藏星标
-function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart }) {
+function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart, onClick }) {
   const backendReady = isNodeBackendReady(node.type)
+  const pickMode = typeof onClick === 'function'
   return (
     <div
-      draggable={backendReady}
-      onDragStart={backendReady ? onDragStart : undefined}
+      draggable={!pickMode && backendReady}
+      onDragStart={!pickMode && backendReady ? onDragStart : undefined}
+      onClick={pickMode ? onClick : undefined}
       title={
         backendReady
           ? node.description || node.label
           : `${node.label}（后端执行器尚未实现，暂不可拖入画布）`
       }
       className={`group relative flex w-full items-center gap-1.5 rounded-md border border-transparent px-1.5 py-1.5 transition ${
-        backendReady
+        pickMode
+          ? 'cursor-pointer bg-secondary hover:border-border hover:bg-secondary'
+          : backendReady
           ? 'cursor-grab bg-secondary hover:border-border hover:bg-secondary active:cursor-grabbing'
           : 'cursor-not-allowed bg-secondary opacity-50'
       }`}
@@ -213,7 +217,7 @@ function EmptyTip({ text }) {
 }
 
 // 节点库面板：搜索 + 顶部 Tab + 分类分组网格 + 收藏 + 工具 + 注册入口
-function NodeLibrary() {
+function NodeLibrary({ onPick }) {
   const favoriteNodes = useWorkflowStore((s) => s.favoriteNodes)
   const toggleFavoriteNode = useWorkflowStore((s) => s.toggleFavoriteNode)
 
@@ -320,6 +324,7 @@ function NodeLibrary() {
           isFavorite={favoriteNodes.includes(n.type)}
           onToggleFavorite={() => toggleFavoriteNode(n.type)}
           onDragStart={(e) => onDragStart(e, n.type)}
+          onClick={onPick ? () => onPick(n.type) : undefined}
         />
       ))}
     </div>
@@ -386,6 +391,7 @@ function NodeLibrary() {
                   isFavorite={favoriteNodes.includes(n.type)}
                   onToggleFavorite={() => toggleFavoriteNode(n.type)}
                   onDragStart={(e) => onDragStart(e, n.type)}
+                  onClick={onPick ? () => onPick(n.type) : undefined}
                 />
               ))}
               {filteredTools.map((t) => (
