@@ -47,11 +47,12 @@ NODE_OUTPUT_TYPES: dict[str, dict[str, str]] = {
     "device_action": {"output": ANY, "status_code": NUMBER, "success": BOOLEAN},
     "human_review": {"status": STRING},
     "code_execute": {"output": ANY},
-    "loop": {"loop_mode": STRING},
+    "loop": {"loop_mode": STRING, "output": ANY, "iterations": NUMBER},
     "iteration": {
         "iteration_count": NUMBER,
         "items": ARRAY_OBJECT,
         "data_source_type": STRING,
+        "output": ANY,
     },
     "webhook_trigger": {"payload": OBJECT},
 }

@@ -1121,10 +1121,19 @@ async def execute_iteration(
     数据源可以是：上游节点输出、ctx 中的变量、或直接配置的 JSON 数组。
     """
     nid = _node_id(node_data)
-    # 解析数据源
+    # 解析数据源：优先新字段 iterator_selector（结构化引用），未配置再走旧的 data_source 三种模式
+    iterator_selector = node_data.get("iterator_selector")
     data_source = node_data.get("data_source") or "input"
-    if data_source == "input":
-        raw = input_data
+    if iterator_selector:
+        raw = vt.resolve_typed_selector(iterator_selector, ctx)["value"]
+        source_desc = f"iterator_selector={iterator_selector}"
+    elif data_source == "input":
+        # 上游输入：runner 会把直接上游节点的输出放进 input 键，优先取它
+        raw = (
+            input_data.get("input")
+            if isinstance(input_data, dict) and "input" in input_data
+            else input_data
+        )
         source_desc = "节点输入"
     elif data_source == "ctx":
         var_name = node_data.get("ctx_var") or ""

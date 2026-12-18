@@ -31,10 +31,15 @@ export const NODE_OUTPUT_FIELDS = {
   ],
   human_review: [{ field: 'status', label: 'status (审批状态)', type: 'string' }],
   code_execute: [{ field: 'output', label: 'output (代码执行结果)', type: 'any' }],
-  loop: [{ field: 'loop_mode', label: 'loop_mode (循环模式)', type: 'string' }],
+  loop: [
+    { field: 'loop_mode', label: 'loop_mode (循环模式)', type: 'string' },
+    { field: 'output', label: 'output (每轮子图的循环结果)', type: 'any' },
+    { field: 'iterations', label: 'iterations (实际循环轮数)', type: 'number' },
+  ],
   iteration: [
     { field: 'iteration_count', label: 'iteration_count (迭代次数)', type: 'number' },
     { field: 'items', label: 'items (迭代数据)', type: 'array[object]' },
+    { field: 'output', label: 'output (迭代结果数组)', type: 'any' },
   ],
   webhook_trigger: [{ field: 'payload', label: 'payload (触发数据)', type: 'object' }],
 }

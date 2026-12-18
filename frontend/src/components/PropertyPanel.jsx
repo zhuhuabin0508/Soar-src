@@ -1494,13 +1494,27 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 />
               </>
             )}
+            <SelectInput
+              label="出错处理"
+              value={node.data.error_handle_mode || 'terminated'}
+              onChange={setField('error_handle_mode')}
+              options={[
+                { value: 'terminated', label: 'terminated — 某轮失败即停止' },
+                { value: 'continue', label: 'continue — 该轮失败继续下一轮' },
+              ]}
+            />
           </Section>
 
           <Section title="输出变量">
-            <OutputVarList vars={[
-              'loop_mode : string (count/while)',
-              'count : number (count 模式的次数)',
-            ]} />
+            <OutputVarList
+              vars={[
+                'loop_mode : string (count/while)',
+                'count : number (count 模式的次数)',
+                'output : array (每轮子图的循环结果)',
+                'iterations : number (实际循环轮数)',
+              ]}
+              hint="循环体内可用 ${循环节点ID.index} 引用当前轮次下标"
+            />
           </Section>
         </>
       )
@@ -1540,6 +1554,15 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 placeholder='["item1", "item2", "item3"]'
               />
             )}
+            <SelectInput
+              label="出错处理"
+              value={node.data.error_handle_mode || 'terminated'}
+              onChange={setField('error_handle_mode')}
+              options={[
+                { value: 'terminated', label: 'terminated — 某轮失败即停止' },
+                { value: 'continue', label: 'continue — 该轮失败继续下一轮' },
+              ]}
+            />
           </Section>
 
           <Section title="输出变量">
@@ -1547,8 +1570,9 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               vars={[
                 'iteration_count : number (元素总数)',
                 'items : array (待迭代数据)',
+                'output : array (每项子图的迭代结果)',
               ]}
-              hint="子流程中可用 ${item} 引用当前元素"
+              hint="子流程中可用 ${迭代节点ID.item} / ${迭代节点ID.index} 引用当前元素和下标"
             />
           </Section>
         </>

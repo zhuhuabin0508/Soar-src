@@ -21,6 +21,7 @@ from typing import Any, Callable, Optional
 from app.core.dag import find_next_nodes, topological_sort
 from app.core.node_executors import execute_node
 from app.core import variable_types
+from app.core.expr_eval import evaluate_condition
 
 logger = logging.getLogger(__name__)
 
@@ -152,6 +153,321 @@ def _build_node_input(node_type: str, node_data: dict, ctx: dict, payload: dict)
     return {"ctx_keys": list(ctx.keys())}
 
 
+def _build_children_map(nodes: list[dict]) -> dict[str, list[dict]]:
+    """按 parentId 归组容器子节点：``{容器节点 id: [子节点, ...]}``。"""
+    children_map: dict[str, list[dict]] = {}
+    for n in nodes:
+        pid = n.get("parentId") or n.get("parent_id")
+        if pid:
+            children_map.setdefault(str(pid), []).append(n)
+    return children_map
+
+
+def _collect_subgraph(
+    container_id: str, children_map: dict[str, list[dict]], edges: list[dict]
+) -> tuple[list[dict], list[dict], list[str]]:
+    """切出某个容器的子图。
+
+    返回 ``(children, sub_edges, entry_ids)``：
+    - children：parentId == 容器 id 的节点
+    - sub_edges：两端都在子节点集合内的边
+    - entry_ids：优先取 type == iteration-start 的起始点，没有则取子图入度为 0 的节点
+    """
+    children = children_map.get(str(container_id), [])
+    child_ids = {c["id"] for c in children}
+    sub_edges = [
+        e
+        for e in edges
+        if e.get("source") in child_ids and e.get("target") in child_ids
+    ]
+    entry_ids = [c["id"] for c in children if c.get("type") == "iteration-start"]
+    if not entry_ids:
+        in_deg: dict[str, int] = {cid: 0 for cid in child_ids}
+        for e in sub_edges:
+            target = e.get("target")
+            if target in in_deg:
+                in_deg[target] += 1
+        entry_ids = [cid for cid, deg in in_deg.items() if deg == 0]
+    return children, sub_edges, entry_ids
+
+
+async def _run_subgraph(
+    container_id: str,
+    children_map: dict[str, list[dict]],
+    edges: list[dict],
+    ctx: dict,
+    payload: dict,
+    log: Callable[[str, str, str], None],
+    traces: list[dict],
+    round_index: Optional[int] = None,
+) -> dict[str, Any]:
+    """执行某个容器（迭代/循环）的子图，返回 ``{node_id: output}``。
+
+    与主循环同一套执行流程；``iteration-start`` 是标记节点，不执行、不写 trace，
+    只把它的下游入队。子节点失败时按 on_failure 决定继续还是抛异常。
+    ``round_index`` 不为 None 时，子图内所有日志前面会加「[第N轮]」前缀。
+    """
+    if round_index is not None:
+        _inner_log = log
+
+        def log(  # noqa: F811  遮蔽参数，仅本函数内生效
+            node_id: str,
+            level: str,
+            message: str,
+            _orig: Callable[[str, str, str], None] = _inner_log,
+            _idx: int = round_index,
+        ) -> None:
+            _orig(node_id, level, f"[第{_idx + 1}轮] {message}")
+
+    children, sub_edges, entry_ids = _collect_subgraph(container_id, children_map, edges)
+    if not children:
+        log(str(container_id), "warning", "容器内没有子节点，跳过子图执行")
+        return {}
+
+    sub_node_map = {c["id"]: c for c in children}
+    outputs: dict[str, Any] = {}
+    queue: deque[str] = deque(entry_ids)
+    visited: set[str] = set()
+
+    log(str(container_id), "info", f"开始执行子图，子节点 {len(children)} 个，入口 {entry_ids}")
+    while queue:
+        node_id = queue.popleft()
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+
+        node = sub_node_map.get(node_id)
+        if node is None:
+            log(node_id, "warning", f"子节点不在子图中，跳过: {node_id}")
+            continue
+
+        node_type: str = node.get("type", "unknown")
+        # 起始点是标记节点：不执行、不写 trace，只沿它的出边继续
+        if node_type == "iteration-start":
+            for nid in find_next_nodes(sub_edges, node_id):
+                if nid not in visited:
+                    queue.append(nid)
+            continue
+
+        node_data: dict = {**(node.get("data", {}) or {}), "id": node_id}
+        node_data = resolve_variables(node_data, ctx)
+        node_input = _build_node_input(node_type, node_data, ctx, payload)
+
+        started_at = beijing_now()
+        log(node_id, "info", f"开始执行子节点 type={node_type}")
+        try:
+            output = await execute_node(node_type, node_data, node_input, ctx, log)
+            node_status = "success"
+            log(node_id, "info", f"子节点执行完成 type={node_type}")
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("子节点执行异常: %s", node_id)
+            output = {"error": str(exc)}
+            node_status = "failed"
+            log(node_id, "error", f"子节点执行异常: {exc}")
+
+        # 内层迭代：递归逐项跑它自己的子图
+        if node_type == "iteration" and node_status == "success" and node_id in children_map:
+            try:
+                output = await _drive_iteration(
+                    node_id, node_data, output, children_map, edges, ctx, payload, log, traces
+                )
+            except Exception as exc:  # noqa: BLE001
+                output = {"error": str(exc)}
+                node_status = "failed"
+                log(node_id, "error", f"内层迭代子图执行异常: {exc}")
+
+        # 内层循环：递归按轮次/条件跑它自己的子图
+        if node_type == "loop" and node_status == "success" and node_id in children_map:
+            try:
+                output = await _drive_loop(
+                    node_id, node_data, output, children_map, edges, ctx, payload, log, traces
+                )
+            except Exception as exc:  # noqa: BLE001
+                output = {"error": str(exc)}
+                node_status = "failed"
+                log(node_id, "error", f"内层循环子图执行异常: {exc}")
+
+        finished_at = beijing_now()
+
+        traces.append({
+            "node_id": node_id,
+            "node_type": node_type,
+            "status": node_status,
+            "input": _safe_jsonable(node_input),
+            "output": _safe_jsonable(output),
+            "output_types": variable_types.describe_output_types(node_type, output),
+            "started_at": started_at.isoformat(),
+            "finished_at": finished_at.isoformat(),
+            "container_id": container_id,
+            "round_index": round_index,
+        })
+        ctx[node_id] = output
+        outputs[node_id] = output
+
+        if node_status == "failed":
+            if node_data.get("on_failure", "stop") == "continue":
+                log(node_id, "warning", "子节点失败，但 on_failure=continue，继续执行下游")
+            else:
+                raise RuntimeError(f"子图节点执行失败: {node_id}")
+
+        if node_type == "human_review" and isinstance(output, dict):
+            if output.get("status") == "waiting_for_approval":
+                log(node_id, "info", "子图在人工审批节点暂停")
+                return outputs
+
+        route: Optional[str] = None
+        if node_type == "condition_branch":
+            route = ctx.get("_route")
+        elif node_type == "intent_recognition" and isinstance(output, dict):
+            route = output.get("_route")
+        next_ids = find_next_nodes(sub_edges, node_id, route)
+        for nid in next_ids:
+            if nid not in visited:
+                queue.append(nid)
+
+    return outputs
+
+
+async def _drive_iteration(
+    node_id: str,
+    node_data: dict,
+    output: Any,
+    children_map: dict[str, list[dict]],
+    edges: list[dict],
+    ctx: dict,
+    payload: dict,
+    log: Callable[[str, str, str], None],
+    traces: list[dict],
+) -> dict:
+    """迭代节点逐项跑子图并收集结果，返回新的 output。
+
+    主循环和 ``_run_subgraph`` 共用这一份逻辑，因此迭代里套迭代时会递归驱动内层子图。
+    出错直接抛异常，由调用方 try/except 处理。
+    """
+    items = (
+        output.get("items")
+        if isinstance(output, dict) and isinstance(output.get("items"), list)
+        else []
+    )
+    collected: list[Any] = []
+    err_mode = node_data.get("error_handle_mode") or "terminated"
+    for idx, item in enumerate(items):
+        # 子节点用 ${容器id.item} / ${容器id.index} 引用当前元素和下标
+        ctx[node_id] = {"item": item, "index": idx}
+        try:
+            round_out = await _run_subgraph(
+                node_id, children_map, edges, ctx, payload, log, traces, round_index=idx
+            )
+        except Exception as exc:  # noqa: BLE001
+            if err_mode == "continue":
+                log(
+                    node_id,
+                    "warning",
+                    f"第 {idx + 1} 轮执行失败（error_handle_mode=continue，继续下一轮）: {exc}",
+                )
+                collected.append({"error": str(exc)})
+                continue
+            raise
+        sel = node_data.get("output_selector")
+        val = resolve_value_selector(sel, ctx) if sel else round_out
+        if node_data.get("flatten_output") and isinstance(val, list):
+            collected.extend(val)
+        else:
+            collected.append(val)
+    new_output = {**(output or {}), "output": collected}
+    log(
+        node_id,
+        "info",
+        f"迭代执行完成：共 {len(items)} 项，收集结果 {len(collected)} 条",
+    )
+    return new_output
+
+
+async def _drive_loop(
+    node_id: str,
+    node_data: dict,
+    output: Any,
+    children_map: dict[str, list[dict]],
+    edges: list[dict],
+    ctx: dict,
+    payload: dict,
+    log: Callable[[str, str, str], None],
+    traces: list[dict],
+) -> dict:
+    """循环节点：count 按次数跑同一张子图，while 按条件跑。
+
+    主循环和 ``_run_subgraph`` 共用这一份逻辑，循环里套循环会递归驱动内层子图。
+    """
+    mode = node_data.get("loop_mode") or "count"
+    collected: list[Any] = []
+    err_mode = node_data.get("error_handle_mode") or "terminated"
+
+    async def run_round(idx: int) -> None:
+        # 循环体内可用 ${循环节点ID.index} 引用当前轮次下标
+        ctx[node_id] = {"index": idx}
+        try:
+            round_out = await _run_subgraph(
+                node_id, children_map, edges, ctx, payload, log, traces, round_index=idx
+            )
+        except Exception as exc:  # noqa: BLE001
+            if err_mode == "continue":
+                log(
+                    node_id,
+                    "warning",
+                    f"第 {idx + 1} 轮执行失败（error_handle_mode=continue，继续下一轮）: {exc}",
+                )
+                collected.append({"error": str(exc)})
+                return
+            raise
+        sel = node_data.get("output_selector")
+        val = resolve_value_selector(sel, ctx) if sel else round_out
+        if node_data.get("flatten_output") and isinstance(val, list):
+            collected.extend(val)
+        else:
+            collected.append(val)
+
+    executed = 0
+    if mode == "while":
+        condition = (node_data.get("loop_condition") or "").strip()
+        try:
+            max_iter = int(node_data.get("max_iterations") or 100)
+        except (TypeError, ValueError):
+            max_iter = 100
+        if not condition:
+            log(node_id, "warning", "循环条件为空，while 循环不执行")
+        else:
+            while executed < max_iter:
+                ctx[node_id] = {"index": executed}
+                # 条件为假则结束；异常不抓，交给调用方处理
+                if not evaluate_condition(condition, ctx):
+                    break
+                await run_round(executed)
+                executed += 1
+                if executed >= max_iter:
+                    log(
+                        node_id,
+                        "warning",
+                        f"循环达到最大次数上限 max_iterations={max_iter}，已停止",
+                    )
+    else:
+        try:
+            total = int((output or {}).get("count")) if isinstance(output, dict) else 0
+        except (TypeError, ValueError):
+            total = 0
+        total = max(total, 0)
+        for idx in range(total):
+            await run_round(idx)
+            executed += 1
+
+    new_output = {**(output or {}), "output": collected, "iterations": executed}
+    log(
+        node_id,
+        "info",
+        f"循环执行完成：共 {executed} 轮，收集结果 {len(collected)} 条",
+    )
+    return new_output
+
+
 async def run_workflow(
     graph_config: dict,
     payload: dict,
@@ -247,13 +563,25 @@ async def run_workflow(
         log("workflow", "error", f"工作流图校验失败: {exc}")
         return {"status": "failed", "traces": traces, "ctx": _safe_jsonable(ctx), "logs": logs}
 
-    # 2. 计算入口节点（入度为 0）
-    in_degree: dict[str, int] = {n["id"]: 0 for n in nodes}
+    # 2. 顶层节点（parentId 为空）与入口节点
+    # 容器内子节点只属于子图，不参与顶层执行；入度只统计两端都在顶层的边
+    children_map = _build_children_map(nodes)
+    top_nodes = [n for n in nodes if not (n.get("parentId") or n.get("parent_id"))]
+    top_ids = {n["id"] for n in top_nodes}
+    in_degree: dict[str, int] = {nid: 0 for nid in top_ids}
     for edge in edges:
+        src = edge.get("source")
         target = edge.get("target")
-        if target in in_degree:
+        if src in top_ids and target in top_ids:
             in_degree[target] += 1
     entry_nodes: list[str] = [nid for nid, deg in in_degree.items() if deg == 0]
+    if children_map:
+        log(
+            "workflow",
+            "info",
+            f"容器子图: {len(children_map)} 个容器，涉及子节点 "
+            f"{sum(len(v) for v in children_map.values())} 个（不进顶层 BFS）",
+        )
     log("workflow", "info", f"入口节点: {entry_nodes}")
 
     if not entry_nodes:
@@ -281,6 +609,17 @@ async def run_workflow(
         # 执行前解析节点 data 中的 ${var} 变量引用（深拷贝后替换，不污染原图）
         node_data = resolve_variables(node_data, ctx)
         node_input = _build_node_input(node_type, node_data, ctx, payload)
+        # 迭代节点 data_source=input：把直接上游节点的输出塞进 input 键，供节点当作数据源
+        if node_type == "iteration" and node_data.get("data_source") == "input":
+            preds = [
+                e.get("source")
+                for e in edges
+                if e.get("target") == node_id and e.get("source") in ctx
+            ]
+            node_input = {
+                **node_input,
+                "input": ctx.get(preds[0]) if len(preds) == 1 else [ctx.get(p) for p in preds],
+            }
 
         started_at = beijing_now()
         log(node_id, "info", f"开始执行节点 type={node_type}")
@@ -293,6 +632,31 @@ async def run_workflow(
             output = {"error": str(exc)}
             node_status = "failed"
             log(node_id, "error", f"节点执行异常: {exc}")
+
+        # 迭代节点：逐项跑子图并收集结果
+        if node_type == "iteration" and node_status == "success" and node_id in children_map:
+            try:
+                output = await _drive_iteration(
+                    node_id, node_data, output, children_map, edges, ctx, payload, log, traces
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("迭代子图执行异常: %s", node_id)
+                output = {**(output or {}), "error": str(exc)}
+                node_status = "failed"
+                log(node_id, "error", f"迭代子图执行异常: {exc}")
+
+        # 循环节点：按次数或条件反复跑子图并收集结果
+        if node_type == "loop" and node_status == "success" and node_id in children_map:
+            try:
+                output = await _drive_loop(
+                    node_id, node_data, output, children_map, edges, ctx, payload, log, traces
+                )
+            except Exception as exc:  # noqa: BLE001
+                logger.exception("循环子图执行异常: %s", node_id)
+                output = {**(output or {}), "error": str(exc)}
+                node_status = "failed"
+                log(node_id, "error", f"循环子图执行异常: {exc}")
+
         finished_at = beijing_now()
 
         traces.append({
@@ -329,6 +693,8 @@ async def run_workflow(
         elif node_type == "intent_recognition" and isinstance(output, dict):
             route = output.get("_route")
         next_ids = find_next_nodes(edges, node_id, route)
+        # 只沿顶层边继续；容器内子节点由子图执行负责，不在顶层 BFS 里跑
+        next_ids = [nid for nid in next_ids if nid in top_ids]
         log(node_id, "info", f"下游节点: {next_ids}")
         for nid in next_ids:
             if nid not in visited:

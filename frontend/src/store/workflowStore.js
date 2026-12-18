@@ -583,6 +583,8 @@ export const useWorkflowStore = create((set, get) => ({
       type: n.type,
       position: n.position,
       data: n.data,
+      // 容器子节点的父子关系必须落库，否则嵌套结构保存后丢失
+      ...(n.parentId ? { parentId: n.parentId } : {}),
     }))
     const cleanEdges = get().edges.map((e) => {
       const edge = { id: e.id, source: e.source, target: e.target }
