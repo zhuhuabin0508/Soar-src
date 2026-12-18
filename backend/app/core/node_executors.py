@@ -945,6 +945,24 @@ async def execute_code_execute(
 
     log(nid, _INFO, f"代码执行节点启动, 代码长度={len(code)}")
 
+    # 组装具名参数：代码里可直接写 def main(参数名, ...)
+    raw_vars = node_data.get("variables") or []
+    params: dict[str, Any] = {}
+    for v in raw_vars:
+        if not isinstance(v, dict):
+            continue
+        name = str(v.get("name") or "").strip()
+        if not name:
+            continue
+        sel = v.get("value_selector")
+        if isinstance(sel, (list, tuple)):
+            val = vt.resolve_typed_selector(sel, ctx)["value"]
+        elif isinstance(sel, str) and sel.strip().startswith("{{") and sel.strip().endswith("}}"):
+            val = vt.resolve_typed_selector(sel.strip()[2:-2].strip(), ctx)["value"]
+        else:
+            val = sel
+        params[name] = val
+
     # ===== 第二层：AST 预检（拒绝危险代码，不执行） =====
     reason = _check_code_forbidden(code)
     if reason:
@@ -959,11 +977,11 @@ async def execute_code_execute(
     import tempfile
 
     # 序列化输入；ctx 含不可序列化对象时降级为只传 input_data
-    payload = {"code": code, "input_data": input_data, "ctx": ctx}
+    payload = {"code": code, "input_data": input_data, "ctx": ctx, "params": params}
     try:
         json.dumps(payload)
     except (TypeError, ValueError):
-        payload = {"code": code, "input_data": input_data, "ctx": {}}
+        payload = {"code": code, "input_data": input_data, "ctx": {}, "params": params}
         log(nid, _WARN, "ctx 含不可序列化对象，子进程内仅传入 input_data（ctx 不可用）")
 
     runner = os.path.join(os.path.dirname(__file__), "safe_code_runner.py")
@@ -982,7 +1000,8 @@ async def execute_code_execute(
         _setrlimit(resource.RLIMIT_CPU, (timeout, timeout))
         _setrlimit(resource.RLIMIT_AS, (512 * 1024 * 1024, 512 * 1024 * 1024))  # 512MB
         _setrlimit(resource.RLIMIT_NPROC, (64, 64))
-        _setrlimit(resource.RLIMIT_FSIZE, (0, 0))
+        # 放宽到 10MB：设为 0 会连子进程写结果文件一起拦死，导致「子进程输出无法解析」
+        _setrlimit(resource.RLIMIT_FSIZE, (10 * 1024 * 1024, 10 * 1024 * 1024))
         try:
             os.setgid(65534)
             os.setuid(65534)

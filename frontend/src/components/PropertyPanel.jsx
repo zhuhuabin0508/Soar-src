@@ -701,6 +701,17 @@ function ConditionBranchForm({ node, update }) {
 // 语言单选 + 行号 + 语法高亮 + 输出变量列表
 function CodeExecuteForm({ node, update }) {
   const setField = (field) => (value) => update(node.id, { [field]: value })
+  // 输入参数绑定列表操作
+  const listVars = () => node.data.variables || []
+  const updateVariable = (idx, patch) => {
+    setField('variables')(listVars().map((v, i) => (i === idx ? { ...v, ...patch } : v)))
+  }
+  const addVariable = () => {
+    setField('variables')([...listVars(), { name: '', type: 'String', value_selector: '' }])
+  }
+  const removeVariable = (idx) => {
+    setField('variables')(listVars().filter((_, i) => i !== idx))
+  }
   const codeRef = useRef(null)
   const [codeScroll, setCodeScroll] = useState({ top: 0, left: 0 })
 
@@ -760,7 +771,7 @@ function CodeExecuteForm({ node, update }) {
 
   return (
     <>
-      <Section title="语言与代码" hint="在受限环境中执行 Python3 / JavaScript 代码。可用变量：input_data（上游输入）、ctx（工作流上下文）。">
+      <Section title="语言与代码" hint="在受限环境中执行 Python3 / JavaScript 代码。可用变量：input_data（上游输入）、ctx（工作流上下文）。代码可写 def main(参数名, ...): 返回值作为节点输出（旧写法 result = ... 仍可用）。">
         {/* 语言单选 */}
         <div className="flex gap-2">
           {['python', 'javascript'].map((lang) => (
@@ -823,6 +834,59 @@ function CodeExecuteForm({ node, update }) {
             </div>
           </div>
         </div>
+      </Section>
+
+      <Section title="输入参数" hint="给代码节点命名参数，代码里 def main(参数名, ...) 可直接接收。">
+        {listVars().length === 0 && (
+          <p className="text-xs text-muted-foreground">暂无输入参数</p>
+        )}
+        {listVars().map((v, idx) => (
+          <div
+            key={idx}
+            className="mb-2 flex flex-col gap-1.5 rounded-md border border-border bg-secondary/40 p-2"
+          >
+            <div className="flex gap-2">
+              <input
+                className="w-1/2 rounded-md border border-border bg-secondary px-2 py-1 text-xs text-foreground outline-none focus:border-primary"
+                placeholder="参数名，如 query_result"
+                value={v.name || ''}
+                onChange={(e) => updateVariable(idx, { name: e.target.value })}
+              />
+              <select
+                className="w-1/2 rounded-md border border-border bg-secondary px-2 py-1 text-xs text-foreground outline-none focus:border-primary"
+                value={v.type || 'String'}
+                onChange={(e) => updateVariable(idx, { type: e.target.value })}
+              >
+                {['String', 'Number', 'Boolean', 'Object', 'Array'].map((t) => (
+                  <option key={t} value={t}>
+                    {t}
+                  </option>
+                ))}
+              </select>
+            </div>
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <VariableField
+                  value={v.value_selector || ''}
+                  onChange={(val) => updateVariable(idx, { value_selector: val })}
+                  currentNodeId={node.id}
+                  placeholder="点右侧 {} 选上游字段，或写 {{节点ID.output.字段}}"
+                />
+              </div>
+              <button
+                type="button"
+                title="删除参数"
+                onClick={() => removeVariable(idx)}
+                className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        ))}
+        <button type="button" onClick={addVariable} className="btn-secondary btn-sm w-full">
+          + 添加参数
+        </button>
       </Section>
 
       <Section title="可用模块" hint="已内置以下模块，可直接 import 使用。">

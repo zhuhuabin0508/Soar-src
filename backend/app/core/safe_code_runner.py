@@ -10,8 +10,11 @@
 用法：
     python -I safe_code_runner.py <input.json> <output.json>
 
-input.json: {"code": str, "input_data": dict, "ctx": dict}
+input.json: {"code": str, "input_data": dict, "ctx": dict, "params": dict}
 output.json: {"result": <any>} 或 {"error": str, "traceback": str}
+
+注意：用户代码可写 ``def main(参数名...):`` 并 return，返回值作为 result；
+没定义 main 时仍兼容旧写法 ``result = ...``。
 """
 import json
 import sys
@@ -43,6 +46,7 @@ def main() -> int:
     code = payload.get("code", "")
     input_data = payload.get("input_data", {})
     ctx = payload.get("ctx", {})
+    params = payload.get("params") or {}
 
     safe_globals = {"__builtins__": _safe_builtins(), "__name__": "__safe_runner__"}
     safe_globals.update({
@@ -57,7 +61,12 @@ def main() -> int:
 
     try:
         exec(compile(code, "<user_code>", "exec"), safe_globals, local_vars)
-        result = local_vars.get("result")
+        # 优先走具名参数入口 def main(...)，兼容旧的 result = ...
+        entry = local_vars.get("main")
+        if callable(entry):
+            result = entry(**params)
+        else:
+            result = local_vars.get("result")
     except BaseException as exc:  # noqa: BLE001
         import traceback
         with open(output_path, "w", encoding="utf-8") as f:

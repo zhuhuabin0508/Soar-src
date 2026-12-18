@@ -420,6 +420,7 @@ export const nodeCatalog = [
       language: 'python', // python | javascript
       code: '# 可用变量：input_data（上游输入）、ctx（工作流上下文）\n# 将结果赋值给 result 变量作为节点输出\nresult = {"echo": input_data}\n',
       output_variables: [], // [{ name, description }] 输出变量声明
+      variables: [], // 输入参数绑定 [{ name, type, value_selector }]，代码里 def main(参数名, ...) 直接接收
       // 错误处理配置
       timeout: 60,
       retry: 0,
