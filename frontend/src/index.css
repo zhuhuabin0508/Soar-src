@@ -786,3 +786,12 @@ button:not(:disabled),
   flex: 1;
   min-height: 0;
 }
+
+/* 连线层浮到节点层之上：容器内子节点间距小、连线短时，可点击区域不会被节点矩形盖住，
+   确保连线可被选中/删除。edges 本身 pointer-events:none，只有线体附近才响应，不影响节点点击 */
+.react-flow__edges {
+  z-index: 2;
+}
+
+.react-flow__edge.selected .react-flow__edge-path { stroke: #f59e0b !important; stroke-width: 3 !important; }
+.react-flow__edge:hover .react-flow__edge-path { stroke: #f59e0b !important; stroke-width: 3 !important; }

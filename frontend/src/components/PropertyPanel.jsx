@@ -5,11 +5,13 @@ import {
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
   User, Code2, Repeat, RefreshCw, CircleStop,
   AlertTriangle,
-  Play, Copy, Check, Plus, Trash2, ChevronDown, Variable, Braces, Settings,
+  Play, Copy, Check, Plus, Trash2, ChevronDown, Variable, Braces, Settings, Search,
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
 import { getNodeDefinition } from '../constants/nodeCatalog'
 import { getNodeSchema } from '../constants/nodeSchemas'
+import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
+import { TypeBadge } from './TypeBadge'
 import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi } from '../api/client'
 import {
   Section,
@@ -46,59 +48,7 @@ function renderNodeIcon(iconName, className = 'h-5 w-5') {
   return <Icon className={className} />
 }
 
-// ===== 节点输出引用选择器 =====
-// 不同节点类型的常用输出字段映射
-const NODE_OUTPUT_FIELDS = {
-  tool: [{ field: 'output', label: 'output (工具返回值)' }],
-  ai_agent: [
-    { field: 'response', label: 'response (LLM 响应)' },
-    { field: 'decision', label: 'decision (决策)' },
-  ],
-  llm: [{ field: 'text', label: 'text (生成的文本)' }],
-  http_request: [
-    { field: 'response.body', label: 'response.body (响应体)' },
-    { field: 'response.status_code', label: 'response.status_code (状态码)' },
-    { field: 'response.headers', label: 'response.headers (响应头)' },
-  ],
-  condition_branch: [
-    { field: '_route', label: '_route (分支路由)' },
-    { field: '_satisfied', label: '_satisfied (条件是否满足)' },
-  ],
-  send_notification: [{ field: 'sent', label: 'sent (发送状态)' }],
-  block_ip: [{ field: 'output', label: 'output (封禁结果)' }],
-  device_action: [
-    { field: 'output', label: 'output (设备响应)' },
-    { field: 'status_code', label: 'status_code (HTTP 状态码)' },
-    { field: 'success', label: 'success (是否成功)' },
-  ],
-  human_review: [{ field: 'status', label: 'status (审批状态)' }],
-  code_execute: [{ field: 'output', label: 'output (代码执行结果)' }],
-  loop: [{ field: 'loop_mode', label: 'loop_mode (循环模式)' }],
-  iteration: [
-    { field: 'iteration_count', label: 'iteration_count (迭代次数)' },
-    { field: 'items', label: 'items (迭代数据)' },
-  ],
-  webhook_trigger: [{ field: 'payload', label: 'payload (触发数据)' }],
-}
 
-// 节点类型中文标签
-const NODE_TYPE_LABELS = {
-  webhook_trigger: 'Webhook触发',
-  tool: '工具',
-  ai_agent: 'AI智能体',
-  llm: 'LLM',
-  http_request: 'HTTP请求',
-  condition_branch: '条件分支',
-  block_ip: 'IP封禁',
-  device_action: '设备动作',
-  send_notification: '发送通知',
-  human_review: '人工介入',
-  code_execute: '代码执行',
-  loop: '循环',
-  iteration: '迭代',
-  start: '开始',
-  end: '结束',
-}
 
 // 输出变量列表：每个变量独立卡片展示，便于区分
 // vars: [{ name, desc }] 或字符串数组（自动按首个冒号拆分为 name/desc）
@@ -234,6 +184,7 @@ function NodeOutputPicker({ currentNodeId, onPick }) {
   const nodes = useWorkflowStore((s) => s.nodes)
   const edges = useWorkflowStore((s) => s.edges)
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
   const ref = useRef(null)
 
   const upstreamNodes = useMemo(
@@ -263,17 +214,28 @@ function NodeOutputPicker({ currentNodeId, onPick }) {
         <Paperclip className="h-4 w-4" />
       </button>
       {open && (
-        <div className="absolute right-0 top-full z-dropdown mt-1 max-h-[300px] w-64 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
-          <div className="border-b border-border px-3 py-1.5 text-[10px] font-semibold uppercase tracking-wider text-muted-foreground">
-            选择上游节点输出
+        <div className="absolute right-0 top-full z-dropdown mt-1 max-h-[320px] w-64 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
+          <div className="sticky top-0 border-b border-border bg-secondary p-2">
+            <div className="flex items-center gap-1.5 rounded-md border border-input bg-background px-2 py-1.5">
+              <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <input
+                className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                placeholder="搜索变量"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
           </div>
           {upstreamNodes.map((n) => {
-            const fields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
+            const allFields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
+            const q = query.trim().toLowerCase()
+            const fields = q ? allFields.filter((f) => `${f.field} ${f.label}`.toLowerCase().includes(q)) : allFields
             const label = n.data.label || n.data.name || NODE_TYPE_LABELS[n.type] || n.type
+            if (q && fields.length === 0 && !label.toLowerCase().includes(q)) return null
             return (
-              <div key={n.id} className="border-b border-border last:border-0">
-                <div className="truncate px-3 py-1.5 text-[11px] font-medium text-muted-foreground">
-                  {label} <span className="text-muted-foreground">({n.id})</span>
+              <div key={n.id} className="px-1 py-1.5">
+                <div className="px-2 py-0.5 text-[11px] text-muted-foreground/80">
+                  {label}
                 </div>
                 {fields.map((f) => (
                   <button
@@ -283,9 +245,13 @@ function NodeOutputPicker({ currentNodeId, onPick }) {
                       onPick(`\${${n.id}.${f.field}}`)
                       setOpen(false)
                     }}
-                    className="block w-full truncate px-4 py-1.5 text-left text-[11px] text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1 text-left text-[11px] text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
                   >
-                    {f.label}
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Variable className="h-3 w-3 shrink-0 text-blue-500" />
+                      <span className="truncate">{f.label}</span>
+                    </span>
+                    {f.type && <TypeBadge type={f.type} />}
                   </button>
                 ))}
               </div>

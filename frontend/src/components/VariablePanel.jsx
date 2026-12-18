@@ -8,6 +8,7 @@ import {
 } from 'lucide-react'
 import { inputCls } from './property/FormControls'
 import { PillTabs } from './ui'
+import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 
 // 内置上下文变量列表（执行时自动注入，不可编辑）
 const BUILTIN_VARS = [
@@ -17,42 +18,7 @@ const BUILTIN_VARS = [
   { name: 'timestamp', desc: '执行时间戳（ISO 格式）', path: 'timestamp' },
 ]
 
-// 节点类型 → 输出字段映射（用于数据流视图推断输入来源）
-const NODE_OUTPUT_FIELDS = {
-  tool: [{ field: 'output', label: 'output' }],
-  ai_agent: [
-    { field: 'response', label: 'response' },
-    { field: 'decision', label: 'decision' },
-  ],
-  http_request: [
-    { field: 'response.body', label: 'response.body' },
-    { field: 'response.status_code', label: 'response.status_code' },
-  ],
-  condition_branch: [{ field: '_route', label: '_route' }],
-  send_notification: [{ field: 'sent', label: 'sent' }],
-  block_ip: [{ field: 'output', label: 'output' }],
-  device_action: [
-    { field: 'output', label: 'output' },
-    { field: 'status_code', label: 'status_code' },
-    { field: 'success', label: 'success' },
-  ],
-  human_review: [{ field: 'status', label: 'status' }],
-  code_execute: [{ field: 'output', label: 'output' }],
-  loop: [{ field: 'loop_mode', label: 'loop_mode' }],
-  iteration: [
-    { field: 'iteration_count', label: 'iteration_count' },
-    { field: 'items', label: 'items' },
-  ],
-  webhook_trigger: [{ field: 'payload', label: 'payload' }],
-}
-const NODE_TYPE_LABELS = {
-  webhook_trigger: 'Webhook触发', tool: '工具', ai_agent: 'AI智能体',
-  http_request: 'HTTP请求', condition_branch: '条件分支', block_ip: 'IP封禁',
-  send_notification: '发送通知', human_review: '人工介入', device_action: '设备动作', code_execute: '代码执行',
-  loop: '循环', iteration: '迭代', start: '开始', end: '结束',
-  schedule_trigger: '定时触发', event_trigger: '事件触发', manual_trigger: '手动触发',
-  variable_assign: '变量赋值', wait: '等待', extract_data: '数据提取', llm_extract: 'AI抽取',
-}
+
 
 // 提取节点局部变量（运行时由节点产生）
 // variable_assign: data.assignments = [{ name, value }]

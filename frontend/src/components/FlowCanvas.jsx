@@ -202,10 +202,13 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
       const status = nodeRunStatus[n.id]
       const extraClass = status === 'running' ? 'node-running' : ''
       const className = [n.className, extraClass].filter(Boolean).join(' ') || undefined
-      // group 节点作为背景容器置底，其它节点抬升一档以便覆盖在分组之上
-      const zIndex = n.type === 'group' ? 0 : n.zIndex ?? 10
-      if (className || zIndex !== n.zIndex) {
-        return { ...n, className, zIndex }
+      // group / 迭代 / 循环节点作为背景容器置底，其它节点抬升一档以便覆盖在容器之上
+      const isContainer = n.type === 'group' || n.type === 'iteration' || n.type === 'loop'
+      const zIndex = isContainer ? 0 : n.zIndex ?? 10
+      // 容器 wrapper 不拦截点击，让内部连线可被选中（标题栏在 CustomNode 内已设 pointerEvents:auto）
+      const style = isContainer ? { ...(n.style || {}), pointerEvents: 'none' } : n.style
+      if (className || zIndex !== n.zIndex || style) {
+        return { ...n, className, zIndex, style }
       }
       return n
     })
@@ -217,6 +220,10 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
   const displayEdges = useMemo(() => {
     return edges.map((e) => {
       const src = nodeMap.get(e.source)
+      const tgt = nodeMap.get(e.target)
+      // 容器内边：两端节点同属一个父容器，抬升层级并增大可点击区域，避免被容器/子节点遮挡而无法选中
+      const inContainer = Boolean(src?.parentId || tgt?.parentId)
+      const containerProps = inContainer ? { zIndex: 20, interactionWidth: 40 } : {}
       if (src?.type === 'condition_branch' && e.sourceHandle) {
         // 从 sourceHandle ID 解析实际显示标签
         let branchLabel = e.label
@@ -237,6 +244,7 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
         }
         return {
           ...e,
+          ...containerProps,
           label: branchLabel,
           labelStyle: { fontSize: 11, fill: '#fff', fontWeight: 600 },
           labelBgStyle: { fill: '#6366f1' },
@@ -244,7 +252,7 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
           labelBgBorderRadius: 4,
         }
       }
-      return e
+      return inContainer ? { ...e, ...containerProps } : e
     })
   }, [edges, nodeMap])
 
@@ -254,7 +262,8 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
   // ============ 选中变化：同步多选集合到 store ============
   const onSelectionChange = useCallback(
     ({ nodes: selNodes, edges: selEdges }) => {
-      setSelectedNodes(selNodes.map((n) => n.id))
+      // iteration-start 起始点不参与选中，避免打开属性面板（但保留鼠标交互）
+      setSelectedNodes(selNodes.filter((n) => n.type !== 'iteration-start').map((n) => n.id))
       selectedEdgeIdsRef.current = (selEdges || []).map((e) => e.id)
     },
     [setSelectedNodes]
@@ -273,15 +282,38 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
       e.preventDefault()
       const type = e.dataTransfer.getData('application/reactflow')
       if (!type) return
-      const position = screenToFlowPosition({ x: e.clientX, y: e.clientY })
+      let position = screenToFlowPosition({ x: e.clientX, y: e.clientY })
+      // 手动判断落点是否在容器节点（迭代/循环）内，命中则把坐标转为相对容器的坐标
+      let parentId = null
+      for (const n of nodes) {
+        if (n.type !== 'iteration' && n.type !== 'loop') continue
+        const w = n.width || n.measured?.width || 480
+        const h = n.height || n.measured?.height || 280
+        if (
+          position.x >= n.position.x &&
+          position.x <= n.position.x + w &&
+          position.y >= n.position.y &&
+          position.y <= n.position.y + h
+        ) {
+          parentId = n.id
+          const relX = position.x - n.position.x
+          const relY = position.y - n.position.y
+          const hasChildren = nodes.some((c) => c.parentId === n.id)
+          // 空容器：子节点落在内边距处；非空：自由放置但避免负坐标
+          position = hasChildren
+            ? { x: Math.max(0, relX), y: Math.max(0, relY) }
+            : { x: 40, y: 40 }
+          break
+        }
+      }
       if (type === 'tool') {
         const toolName = e.dataTransfer.getData('application/reactflow-tool-name')
-        addNode(type, position, toolName ? { tool_name: toolName } : null)
+        addNode(type, position, toolName ? { tool_name: toolName } : null, parentId)
       } else {
-        addNode(type, position)
+        addNode(type, position, null, parentId)
       }
     },
-    [screenToFlowPosition, addNode]
+    [screenToFlowPosition, addNode, nodes]
   )
 
   // 双击节点：打开快捷改名弹窗
@@ -410,6 +442,9 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
         // 框选多选：左键拖拽框选，Shift/Ctrl/Cmd+点击追加多选
         selectionOnDrag
         panOnDrag={[1]}
+        // 普通滚轮平移画布，Ctrl+滚轮缩放（对齐 Dify）
+        panOnScroll
+        zoomOnScroll
         multiSelectionKeyCode={['Shift', 'Control', 'Meta']}
         deleteKeyCode={null}
         proOptions={{ hideAttribution: true }}

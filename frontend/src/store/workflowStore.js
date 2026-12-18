@@ -9,6 +9,57 @@ const defaultEdgeOptions = {
   style: { stroke: '#6366f1', strokeWidth: 2 },
 }
 
+// 容器节点类型（迭代/循环）：内部可承载子节点
+const CONTAINER_TYPES = ['iteration', 'loop']
+const CONTAINER_PADDING = 40
+
+// 容器内子节点排版参数（3 列并排）
+// 起始点 x=24、宽 56（右缘 80），第一个子节点必须从 104 起，留出 24px 空白，
+// 否则起始点 → 第一个子节点的连线长度为 0，鼠标永远点不中，无法选中/删除。
+const CHILD_START_X = 104
+const CHILD_START_Y = 70
+const CHILD_COL_GAP = 250 // 列间距 250 - 节点宽 220 = 30px 空隙，连线可点
+const CHILD_ROW_GAP = 110
+
+// 旧版本布局迁移：早期 addChildNode 把第一个子节点放在 x=64，紧贴起始点（间距 1px），
+// 该条连线无可点击区域。加载工作流时检测这种布局并重新排列，修复已保存的历史数据。
+function migrateContainerChildLayout(nodes) {
+  const byParent = {}
+  nodes.forEach((n) => {
+    if (n.parentId) (byParent[n.parentId] = byParent[n.parentId] || []).push(n)
+  })
+  const moved = new Map()
+  Object.keys(byParent).forEach((parentId) => {
+    const children = byParent[parentId]
+    const start = children.find((c) => c.type === 'iteration-start')
+    if (!start) return
+    const others = children.filter((c) => c.type !== 'iteration-start')
+    if (!others.length) return
+    // 只有子节点仍然紧贴起始点的旧布局才迁移，用户手动排布过的不动
+    const broken = others.some((c) => (c.position?.x ?? 0) < start.position.x + 76)
+    if (!broken) return
+    others.forEach((c, i) => {
+      moved.set(c.id, {
+        x: CHILD_START_X + (i % 3) * CHILD_COL_GAP,
+        y: CHILD_START_Y + Math.floor(i / 3) * CHILD_ROW_GAP,
+      })
+    })
+  })
+  if (!moved.size) return nodes
+  return nodes.map((n) =>
+    moved.has(n.id) ? { ...n, position: { ...(n.position || {}), ...moved.get(n.id) } } : n
+  )
+}
+
+// 容器固定尺寸（对齐 Dify：容器较大，子节点正常尺寸、阶梯状排列在容器内）
+function recalcContainers(nodes) {
+  return nodes.map((n) => {
+    if (!CONTAINER_TYPES.includes(n.type)) return n
+    if (n.width === 860 && n.height === 336) return n
+    return { ...n, width: 860, height: 336 }
+  })
+}
+
 // 收藏节点本地存储 key（工作流编辑器节点库收藏夹）
 const FAVORITE_NODES_KEY = 'soar_favorite_nodes_v1'
 
@@ -244,7 +295,7 @@ export const useWorkflowStore = create((set, get) => ({
     // 删除操作记录历史（其他变更如拖动不记录，避免历史栈爆炸）
     const hasRemove = changes.some((c) => c.type === 'remove')
     if (hasRemove) get().pushHistory()
-    set({ nodes: applyNodeChanges(changes, get().nodes), isDirty: true })
+    set({ nodes: recalcContainers(applyNodeChanges(changes, get().nodes)), isDirty: true })
   },
 
   onEdgesChange: (changes) => {
@@ -262,7 +313,7 @@ export const useWorkflowStore = create((set, get) => ({
   },
 
   // ============ 节点 CRUD ============
-  addNode: (type, position, presetData = null) => {
+  addNode: (type, position, presetData = null, parentId = null) => {
     const def = getNodeDefinition(type)
     if (!def) return
     const data = presetData
@@ -274,9 +325,70 @@ export const useWorkflowStore = create((set, get) => ({
       position,
       data,
     }
+    // 拖入容器内：子节点通过 parentId 挂在父容器下（相对定位由 ReactFlow 处理）
+    if (parentId) newNode.parentId = parentId
+    const newNodes = [...get().nodes, newNode]
+    // 迭代/循环容器：自动创建起始入口节点（iteration-start），作为子流程起点
+    if (CONTAINER_TYPES.includes(type)) {
+      newNodes.push({
+        id: `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}_start`,
+        type: 'iteration-start',
+        position: { x: 24, y: 70 },
+        parentId: newNode.id,
+        data: {},
+        draggable: false,
+      })
+    }
     get().pushHistory()
     set({
-      nodes: [...get().nodes, newNode],
+      nodes: recalcContainers(newNodes),
+      selectedNodeId: newNode.id,
+      isDirty: true,
+    })
+  },
+
+  // 在容器内添加子节点：从最后一个子节点（或起始点）连出，创建指定类型的子节点
+  addChildNode: (containerId, childType) => {
+    const def = getNodeDefinition(childType)
+    if (!def) return
+    const containerChildren = get().nodes.filter((n) => n.parentId === containerId)
+    const start = containerChildren.find((n) => n.type === 'iteration-start')
+    const others = containerChildren.filter((n) => n.type !== 'iteration-start')
+    const idx = others.length
+    const col = idx % 3
+    const row = Math.floor(idx / 3)
+    const baseX = CHILD_START_X + col * CHILD_COL_GAP
+    const baseY = (start ? start.position.y : CHILD_START_Y) + row * CHILD_ROW_GAP
+    const newNode = {
+      id: `node_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
+      type: childType,
+      position: { x: baseX, y: baseY },
+      parentId: containerId,
+      data: { ...def.defaultData },
+    }
+    // 加进来的是容器（迭代/循环）时，一并给它生成起始点，
+    // 否则内层容器没有蓝色起始点、「+」也就没有，嵌套进去只能是个空壳
+    const extraNodes = CONTAINER_TYPES.includes(childType)
+      ? [
+          {
+            id: `${newNode.id}_start`,
+            type: 'iteration-start',
+            position: { x: 24, y: 70 },
+            parentId: newNode.id,
+            data: {},
+            draggable: false,
+          },
+        ]
+      : []
+    const lastOther = others[others.length - 1]
+    const sourceId = lastOther ? lastOther.id : start ? start.id : null
+    const newEdge = sourceId
+      ? { id: `edge_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`, source: sourceId, target: newNode.id, ...defaultEdgeOptions }
+      : null
+    get().pushHistory()
+    set({
+      nodes: recalcContainers([...get().nodes, newNode, ...extraNodes]),
+      edges: newEdge ? [...get().edges, newEdge] : get().edges,
       selectedNodeId: newNode.id,
       isDirty: true,
     })
@@ -334,14 +446,26 @@ export const useWorkflowStore = create((set, get) => ({
 
   removeNode: (nodeId) => {
     const { selectedNodeId } = get()
+    // 级联收集：删除容器节点时，其所有后代子节点（parentId 指向它）一并删除
+    const removeIds = new Set([nodeId])
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const n of get().nodes) {
+        if (n.parentId && removeIds.has(n.parentId) && !removeIds.has(n.id)) {
+          removeIds.add(n.id)
+          changed = true
+        }
+      }
+    }
     get().pushHistory()
     set({
-      nodes: get().nodes.filter((n) => n.id !== nodeId),
+      nodes: recalcContainers(get().nodes.filter((n) => !removeIds.has(n.id))),
       edges: get().edges.filter(
-        (e) => e.source !== nodeId && e.target !== nodeId
+        (e) => !removeIds.has(e.source) && !removeIds.has(e.target)
       ),
-      selectedNodeId: selectedNodeId === nodeId ? null : selectedNodeId,
-      selectedNodeIds: get().selectedNodeIds.filter((id) => id !== nodeId),
+      selectedNodeId: removeIds.has(selectedNodeId) ? null : selectedNodeId,
+      selectedNodeIds: get().selectedNodeIds.filter((id) => !removeIds.has(id)),
       isDirty: true,
     })
   },
@@ -350,9 +474,20 @@ export const useWorkflowStore = create((set, get) => ({
   removeNodes: (nodeIds) => {
     if (!nodeIds?.length) return
     const idSet = new Set(nodeIds)
+    // 级联收集：删除容器节点时，其所有后代子节点一并删除
+    let changed = true
+    while (changed) {
+      changed = false
+      for (const n of get().nodes) {
+        if (n.parentId && idSet.has(n.parentId) && !idSet.has(n.id)) {
+          idSet.add(n.id)
+          changed = true
+        }
+      }
+    }
     get().pushHistory()
     set({
-      nodes: get().nodes.filter((n) => !idSet.has(n.id)),
+      nodes: recalcContainers(get().nodes.filter((n) => !idSet.has(n.id))),
       edges: get().edges.filter((e) => !idSet.has(e.source) && !idSet.has(e.target)),
       selectedNodeId: null,
       selectedNodeIds: [],
@@ -474,13 +609,15 @@ export const useWorkflowStore = create((set, get) => ({
     const rawEdges = Array.isArray(graph.edges) ? graph.edges : []
     const variables = Array.isArray(graph.variables) ? graph.variables : []
     // 防御性处理：确保每个 node 都有合法的 position 对象
-    const nodes = rawNodes.map((n) => ({
-      ...n,
-      position: {
-        x: n.position?.x ?? (n.x ?? 0),
-        y: n.position?.y ?? (n.y ?? 0),
-      },
-    }))
+    const nodes = migrateContainerChildLayout(
+      rawNodes.map((n) => ({
+        ...n,
+        position: {
+          x: n.position?.x ?? (n.x ?? 0),
+          y: n.position?.y ?? (n.y ?? 0),
+        },
+      }))
+    )
     // 构建 condition_branch 节点查找表，用于迁移旧版 sourceHandle
     const cbNodeMap = new Map()
     for (const n of nodes) {
@@ -537,7 +674,7 @@ export const useWorkflowStore = create((set, get) => ({
   addVariable: () => {
     const list = get().variables || []
     set({
-      variables: [...list, { name: '', description: '', default_value: '' }],
+      variables: [...list, { name: '', description: '', default_value: '', value_type: 'string' }],
       isDirty: true,
     })
   },

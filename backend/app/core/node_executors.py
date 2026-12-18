@@ -11,6 +11,8 @@
 import logging
 from typing import Any, Callable
 
+from app.core import variable_types as vt
+
 logger = logging.getLogger(__name__)
 
 # 日志级别常量
@@ -1086,7 +1088,18 @@ async def execute_loop(
     nid = _node_id(node_data)
     mode = node_data.get("loop_mode") or "count"
     if mode == "count":
-        count = int(node_data.get("count") or 1)
+        raw_count = node_data.get("count") or 1
+        # 类型校验：循环次数必须是数字（数字字符串按旧行为兼容）
+        try:
+            count = int(raw_count)
+        except (TypeError, ValueError):
+            log(
+                nid,
+                _WARN,
+                f"循环次数类型不匹配：期望 {vt.NUMBER}，实际 {vt.infer_value_type(raw_count)}"
+                f"（{raw_count!r}），已回退为 1",
+            )
+            count = 1
         log(nid, _INFO, f"循环节点: count 模式, 次数={count}")
         ctx["_loop_config"] = {"mode": "count", "count": count, "node_id": nid}
         return {"loop_mode": "count", "count": count}
@@ -1111,23 +1124,50 @@ async def execute_iteration(
     # 解析数据源
     data_source = node_data.get("data_source") or "input"
     if data_source == "input":
-        items = input_data if isinstance(input_data, list) else [input_data]
+        raw = input_data
+        source_desc = "节点输入"
     elif data_source == "ctx":
         var_name = node_data.get("ctx_var") or ""
-        items = _resolve_variable(ctx, var_name) or []
+        raw = vt.resolve_typed_selector(var_name, ctx)["value"]
+        source_desc = f"ctx.{var_name}"
     else:  # custom
         import json
         try:
-            items = json.loads(node_data.get("custom_data") or "[]")
+            raw = json.loads(node_data.get("custom_data") or "[]")
         except Exception:  # noqa: BLE001
-            items = []
+            raw = []
+        source_desc = "自定义数据"
 
-    if not isinstance(items, list):
-        items = [items]
+    # 类型纠正：JSON 数组字符串 → 数组（存量工作流常见）
+    raw, coerce_note = vt.coerce_data_source(raw)
+    if coerce_note:
+        log(nid, _INFO, f"迭代数据源类型纠正: {coerce_note}")
 
-    log(nid, _INFO, f"迭代节点: 数据源={data_source}, 元素数={len(items)}")
+    actual_type = vt.infer_value_type(raw)
+    if not isinstance(raw, list):
+        # 类型不匹配：期望数组，实际是标量/对象 → 明确报错，并按单元素容错执行
+        log(
+            nid,
+            _WARN,
+            f"迭代数据源类型不匹配：期望 array，实际 {actual_type}"
+            f"（来源：{source_desc}），已按单元素处理",
+        )
+        items = [raw]
+    else:
+        items = raw
+
+    log(
+        nid,
+        _INFO,
+        f"迭代节点: 数据源={data_source}（{source_desc}）, "
+        f"类型={actual_type}, 元素数={len(items)}",
+    )
     ctx["_iteration_config"] = {"items": items, "node_id": nid, "index": 0}
-    return {"iteration_count": len(items), "items": items}
+    return {
+        "iteration_count": len(items),
+        "items": items,
+        "data_source_type": actual_type,
+    }
 
 
 async def execute_llm(
@@ -1615,6 +1655,121 @@ HARD_REQUIRED_FIELDS: dict[str, list[str]] = {
     "llm": ["user_prompt"],
     "ai_agent": ["user_prompt"],
 }
+
+
+# ============ 节点输出类型 Schema（强类型变量底座） ============
+# 记录每种节点实际输出的字段及类型，供前端变量选择器显示类型提示、
+# 后端类型推断与后续静态校验使用。
+# 类型枚举与前端 constants/nodeOutputs.js 保持一致：
+#   string / number / boolean / object / array[string] / array[number] / array[object] / any
+NODE_OUTPUT_SCHEMA: dict[str, list[dict[str, str]]] = {
+    "webhook_trigger": [{"field": "payload", "type": "object"}],
+    "http_request": [
+        {"field": "status", "type": "number"},
+        {"field": "headers", "type": "object"},
+        {"field": "body", "type": "any"},
+        {"field": "error", "type": "string"},
+    ],
+    "ai_agent": [
+        {"field": "response", "type": "string"},
+        {"field": "decision", "type": "string"},
+        {"field": "messages", "type": "array[object]"},
+        {"field": "target_ip", "type": "string"},
+        {"field": "reason", "type": "string"},
+        {"field": "duration", "type": "string"},
+    ],
+    "condition_branch": [
+        {"field": "_route", "type": "string"},
+        {"field": "_satisfied", "type": "boolean"},
+        {"field": "_matched_label", "type": "string"},
+    ],
+    "block_ip": [
+        {"field": "status", "type": "string"},
+        {"field": "success", "type": "boolean"},
+        {"field": "action", "type": "string"},
+        {"field": "ip", "type": "string"},
+        {"field": "reason", "type": "string"},
+        {"field": "error", "type": "string"},
+    ],
+    "send_notification": [
+        {"field": "sent", "type": "boolean"},
+        {"field": "channel", "type": "string"},
+        {"field": "subject", "type": "string"},
+        {"field": "recipients", "type": "array[string]"},
+        {"field": "status", "type": "number"},
+        {"field": "error", "type": "string"},
+    ],
+    "tool": [
+        {"field": "result", "type": "any"},
+        {"field": "tool_name", "type": "string"},
+        {"field": "error", "type": "string"},
+    ],
+    "human_review": [
+        {"field": "status", "type": "string"},
+        {"field": "message", "type": "string"},
+        {"field": "title", "type": "string"},
+        {"field": "instructions", "type": "string"},
+        {"field": "execution_id", "type": "string"},
+    ],
+    "device_action": [
+        {"field": "output", "type": "any"},
+        {"field": "status_code", "type": "number"},
+        {"field": "success", "type": "boolean"},
+        {"field": "error", "type": "string"},
+    ],
+    "end": [
+        {"field": "status", "type": "string"},
+        {"field": "end_type", "type": "string"},
+    ],
+    "code_execute": [
+        {"field": "output", "type": "any"},
+        {"field": "error", "type": "string"},
+    ],
+    "loop": [
+        {"field": "loop_mode", "type": "string"},
+        {"field": "count", "type": "number"},
+        {"field": "condition", "type": "string"},
+        {"field": "max_iterations", "type": "number"},
+    ],
+    "iteration": [
+        {"field": "iteration_count", "type": "number"},
+        {"field": "items", "type": "array[any]"},
+    ],
+    "llm": [
+        {"field": "text", "type": "string"},
+        {"field": "error", "type": "string"},
+    ],
+}
+
+
+def infer_type(value: Any) -> str:
+    """根据 Python 值推断类型枚举，供运行时记录节点输出的实际类型。"""
+    if value is None:
+        return "any"
+    if isinstance(value, bool):
+        return "boolean"
+    if isinstance(value, (int, float)):
+        return "number"
+    if isinstance(value, str):
+        return "string"
+    if isinstance(value, list):
+        if not value:
+            return "array[any]"
+        elem = infer_type(value[0])
+        if elem in ("string", "number", "object"):
+            return f"array[{elem}]"
+        return "array[any]"
+    if isinstance(value, dict):
+        return "object"
+    return "any"
+
+
+def get_output_type(node_type: str, field: str) -> str:
+    """查询节点输出字段的声明类型；未声明返回 ``any``。"""
+    for f in NODE_OUTPUT_SCHEMA.get(node_type, []):
+        if f["field"] == field:
+            return f["type"]
+    return "any"
 
 
 def validate_node_fields(node_type: str, node_data: dict) -> list[str]:

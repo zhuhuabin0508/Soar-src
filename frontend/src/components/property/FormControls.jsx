@@ -2,9 +2,11 @@
 // 深色主题，与现有 PropertyPanel 风格一致
 
 import { useState, useMemo, useRef, useEffect } from 'react'
-import { Paperclip, X } from 'lucide-react'
+import { Paperclip, X, Variable, Search } from 'lucide-react'
 import { useWorkflowStore } from '../../store/workflowStore'
 import InfoTip from '../InfoTip'
+import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../../constants/nodeOutputs'
+import { TypeBadge } from '../TypeBadge'
 import {CompactSelect, AutoGrowTextarea } from '../ui'
 
 // 基础样式（不含宽度），用于 flex 行内需要自定义宽度的元素
@@ -34,40 +36,7 @@ function LabelWithTip({ label, hint, required }) {
   )
 }
 
-// 上游节点输出字段映射（用于变量引用选择器）
-const NODE_OUTPUT_FIELDS = {
-  tool: [{ field: 'output', label: 'output' }],
-  ai_agent: [
-    { field: 'response', label: 'response' },
-    { field: 'decision', label: 'decision' },
-  ],
-  http_request: [
-    { field: 'response.body', label: 'response.body' },
-    { field: 'response.status_code', label: 'response.status_code' },
-  ],
-  condition_branch: [{ field: '_route', label: '_route' }],
-  send_notification: [{ field: 'sent', label: 'sent' }],
-  block_ip: [{ field: 'output', label: 'output' }],
-  device_action: [
-    { field: 'output', label: 'output (设备响应)' },
-    { field: 'status_code', label: 'status_code' },
-    { field: 'success', label: 'success' },
-  ],
-  human_review: [{ field: 'status', label: 'status' }],
-  code_execute: [{ field: 'output', label: 'output' }],
-  loop: [{ field: 'loop_mode', label: 'loop_mode' }],
-  iteration: [
-    { field: 'iteration_count', label: 'iteration_count' },
-    { field: 'items', label: 'items' },
-  ],
-  webhook_trigger: [{ field: 'payload', label: 'payload' }],
-}
-const NODE_TYPE_LABELS = {
-  webhook_trigger: 'Webhook触发', tool: '工具', ai_agent: 'AI智能体',
-  http_request: 'HTTP请求', condition_branch: '条件分支', block_ip: 'IP封禁',
-  send_notification: '发送通知', human_review: '人工介入', device_action: '设备动作', code_execute: '代码执行',
-  loop: '循环', iteration: '迭代', start: '开始', end: '结束',
-}
+
 
 // 递归查找节点的所有上游节点（BFS）
 function getUpstreamNodes(nodeId, nodes, edges) {
@@ -94,6 +63,7 @@ export function VariableRefButton({ currentNodeId, onPick }) {
   const nodes = useWorkflowStore((s) => s.nodes)
   const edges = useWorkflowStore((s) => s.edges)
   const [open, setOpen] = useState(false)
+  const [query, setQuery] = useState('')
   const ref = useRef(null)
 
   const upstreamNodes = useMemo(
@@ -123,16 +93,27 @@ export function VariableRefButton({ currentNodeId, onPick }) {
         <Paperclip className="h-4 w-4" />
       </button>
       {open && (
-        <div className="absolute right-0 top-full z-50 mt-1 max-h-[300px] w-60 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
-          <div className="border-b border-border px-3 py-1.5 text-xs font-semibold uppercase tracking-wider text-muted-foreground">
-            选择上游节点输出
+        <div className="absolute right-0 top-full z-50 mt-1 max-h-[320px] w-60 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
+          <div className="sticky top-0 border-b border-border bg-secondary p-2">
+            <div className="flex items-center gap-1.5 rounded-md border border-input bg-background px-2 py-1.5">
+              <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+              <input
+                className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
+                placeholder="搜索变量"
+                value={query}
+                onChange={(e) => setQuery(e.target.value)}
+              />
+            </div>
           </div>
           {upstreamNodes.map((n) => {
-            const fields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
+            const allFields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
+            const q = query.trim().toLowerCase()
+            const fields = q ? allFields.filter((f) => `${f.field} ${f.label}`.toLowerCase().includes(q)) : allFields
             const label = n.data?.label || n.data?.name || NODE_TYPE_LABELS[n.type] || n.type
+            if (q && fields.length === 0 && !label.toLowerCase().includes(q)) return null
             return (
-              <div key={n.id} className="border-b border-border last:border-0">
-                <div className="truncate px-3 py-1.5 text-xs font-medium text-foreground">
+              <div key={n.id} className="px-1 py-1.5">
+                <div className="px-2 py-0.5 text-xs text-muted-foreground/80">
                   {label}
                 </div>
                 {fields.map((f) => (
@@ -143,9 +124,13 @@ export function VariableRefButton({ currentNodeId, onPick }) {
                       onPick(`\${${n.id}.${f.field}}`)
                       setOpen(false)
                     }}
-                    className="block w-full truncate px-4 py-1.5 text-left text-xs text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
+                    className="flex w-full items-center justify-between gap-2 px-3 py-1 text-left text-xs text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
                   >
-                    {f.label}
+                    <span className="flex min-w-0 items-center gap-1.5">
+                      <Variable className="h-3 w-3 shrink-0 text-blue-500" />
+                      <span className="truncate">{f.label}</span>
+                    </span>
+                    {f.type && <TypeBadge type={f.type} />}
                   </button>
                 ))}
               </div>

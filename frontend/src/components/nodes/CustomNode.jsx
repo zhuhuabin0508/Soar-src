@@ -1,13 +1,15 @@
 import { memo, useState } from 'react'
-import { Handle, Position, NodeToolbar } from 'reactflow'
+import { createPortal } from 'react-dom'
+import { Handle, Position, NodeToolbar, NodeResizer } from 'reactflow'
 import {
   Wrench, Pencil, Copy, Loader2, Play, X,
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
   User, Code2, Repeat, RefreshCw, CircleStop,
   Clock, Radio, Hand, Hourglass, GitMerge, Box, ScanSearch, Braces,
-  Variable, StickyNote, SquareStack, FileText, AlertTriangle,
+  Variable, StickyNote, SquareStack, FileText, AlertTriangle, Plus,
 } from 'lucide-react'
-import { getNodeDefinition } from '../../constants/nodeCatalog'
+import { getNodeDefinition, nodeCatalog } from '../../constants/nodeCatalog'
+import NodeLibrary from '../NodeLibrary'
 import { useWorkflowStore } from '../../store/workflowStore'
 import { workflows as workflowsApi } from '../../api/client'
 import { Modal } from '../Dialog'
@@ -24,6 +26,90 @@ const ICON_MAP = {
 function renderNodeIcon(iconName, className = 'h-4 w-4') {
   const Icon = ICON_MAP[iconName] || Wrench
   return <Icon className={className} />
+}
+
+// 迭代容器内不允许作为子节点的类型（触发器/便签等）
+// 迭代/循环允许嵌套：内层容器同样自带起始点和「+」，否则嵌套进去就是空壳
+const CHILD_EXCLUDED_TYPES = [
+  'parallel', 'group', 'annotation',
+  'webhook_trigger', 'manual_trigger', 'schedule_trigger', 'event_trigger',
+  'start', 'end',
+]
+
+// 迭代容器起始入口节点：蓝色圆点 + 悬停显示「+」按钮 + 节点选择菜单
+function IterationStartNode({ id, parentId }) {
+  const [showAdd, setShowAdd] = useState(false)
+  const [showMenu, setShowMenu] = useState(false)
+  const [menuPos, setMenuPos] = useState({ x: 0, y: 0 })
+  const addChildNode = useWorkflowStore((s) => s.addChildNode)
+  const nodes = useWorkflowStore((s) => s.nodes)
+  // 容器 id：优先用传入的 parentId，否则按起始点自身反查（ReactFlow 某些场景不传 parentId prop）
+  const containerId = parentId ?? nodes.find((n) => n.id === id)?.parentId
+  const selectableChildren = nodeCatalog.filter(
+    (def) => !CHILD_EXCLUDED_TYPES.includes(def.type)
+  )
+
+  const openMenu = (e) => {
+    e.stopPropagation()
+    const rect = e.currentTarget.getBoundingClientRect()
+    setMenuPos({ x: rect.right + 8, y: rect.top })
+    setShowMenu(true)
+  }
+
+  return (
+    <>
+      <div
+        className="relative"
+        style={{ width: 56, height: 56 }}
+        onMouseEnter={() => setShowAdd(true)}
+        onMouseLeave={() => setShowAdd(false)}
+      >
+        {/* 蓝色圆点起始点（左下） */}
+        <div
+          className="absolute bottom-3 left-3 flex h-9 w-9 items-center justify-center rounded-full"
+          style={{ background: '#2154ff' }}
+        >
+          <Play className="h-4 w-4 text-white" />
+          <Handle
+            type="source"
+            position={Position.Right}
+            style={{ background: '#2154ff', width: 8, height: 8 }}
+          />
+        </div>
+        {/* 「+」添加节点按钮 */}
+        {showAdd && (
+          <button
+            type="button"
+            title="添加节点"
+            onClick={openMenu}
+            className="absolute right-0 top-0 z-20 flex h-6 w-6 items-center justify-center rounded-full bg-blue-500 text-white shadow hover:bg-blue-600"
+          >
+            <Plus className="h-3.5 w-3.5" />
+          </button>
+        )}
+      </div>
+
+      {/* 子节点选择菜单：复用 NodeLibrary（与左侧节点库完全一致），portal 到 body 可独立滚动 */}
+      {showMenu &&
+        createPortal(
+          <div className="fixed inset-0 z-[1000]" onClick={() => setShowMenu(false)}>
+            <div
+              className="absolute max-h-[70vh] w-64 overflow-y-auto rounded-md border border-border bg-card shadow-xl"
+              style={{ left: menuPos.x, top: menuPos.y }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              <NodeLibrary
+                onPick={(type) => {
+                  addChildNode(containerId, type)
+                  setShowMenu(false)
+                }}
+              />
+            </div>
+          </div>,
+          document.body
+        )}
+    </>
+  )
 }
 
 // 根据节点类型与 data 生成简要摘要
@@ -202,7 +288,7 @@ function ConfigWarningBadge() {
   )
 }
 
-function CustomNode({ id, type, data, selected }) {
+function CustomNode({ id, type, data, selected, width, height, parentId }) {
   const def = getNodeDefinition(type)
   // 从 store 获取节点操作 actions（函数引用稳定，不会导致额外重渲染）
   const duplicateNode = useWorkflowStore((s) => s.duplicateNode)
@@ -210,13 +296,23 @@ function CustomNode({ id, type, data, selected }) {
   const setSelectedNode = useWorkflowStore((s) => s.setSelectedNode)
   // 节点级运行状态：idle / running / success / failed / skipped
   const runStatus = useWorkflowStore((s) => s.nodeRunStatus[id]) || 'idle'
+  // 容器节点是否有子节点（用于显示空态提示）
+  const hasChildren = useWorkflowStore((s) => s.nodes.some((n) => n.parentId === id))
+  // ReactFlow 的 parentId prop 有时不传，从 store 兜底查询当前节点的父容器
+  const actualParentId = parentId ?? useWorkflowStore((s) => s.nodes.find((n) => n.id === id)?.parentId)
 
   // 单节点运行状态
   const [running, setRunning] = useState(false)
   const [runResult, setRunResult] = useState(null)
   const [resultOpen, setResultOpen] = useState(false)
 
-  if (!def) return null
+  if (!def) {
+    // 迭代容器起始入口节点：不在 nodeCatalog 中，单独渲染为蓝色圆点（子流程起点）
+    if (type === 'iteration-start') {
+      return <IterationStartNode id={id} parentId={actualParentId} />
+    }
+    return null
+  }
 
   const accent = def.color
   const missingRequired = isRequiredMissing(type, data)
@@ -325,6 +421,53 @@ function CustomNode({ id, type, data, selected }) {
 
   const summary = getSummary(type, data)
 
+  // ============ 迭代/循环容器：大框，子节点通过 parentId 画在内部 ============
+  if (type === 'iteration' || type === 'loop') {
+    return (
+      <div
+        className="relative rounded-lg"
+        style={{
+          width: 860,
+          height: 336,
+          pointerEvents: 'none',
+          background: `${accent}10`,
+          border: `2px solid ${selected ? accent : `${accent}66`}`,
+          boxShadow: selected ? `0 0 0 2px ${accent}40` : 'none',
+        }}
+      >
+        {/* 入口（左）/ 出口（右）连接点 */}
+        <Handle type="target" position={Position.Left} style={{ background: accent, width: 10, height: 10 }} />
+        <Handle type="source" position={Position.Right} style={{ background: accent, width: 10, height: 10 }} />
+
+        {/* 标题栏 */}
+        <div
+          className="flex items-center gap-2 rounded-t-md px-3 py-2 text-xs font-semibold"
+          style={{ background: `${accent}33`, color: 'oklch(var(--foreground))', pointerEvents: 'auto' }}
+        >
+          {renderNodeIcon(def.icon, 'h-3.5 w-3.5')}
+          <span className="truncate">{data?.label || def.label}</span>
+          <span className="ml-auto rounded bg-card px-1.5 py-0.5 text-[10px] text-muted-foreground">
+            {type === 'iteration' ? '迭代' : '循环'}
+          </span>
+        </div>
+
+        {/* 配置摘要 */}
+        {summary && (
+          <div className="mx-3 mt-2 truncate rounded bg-card px-2 py-1 text-xs text-foreground">
+            {summary}
+          </div>
+        )}
+
+        {/* 空态提示（有子节点时被子节点覆盖） */}
+        {!hasChildren && (
+          <div className="pointer-events-none absolute inset-0 flex items-center justify-center text-xs text-muted-foreground/50">
+            拖入子节点
+          </div>
+        )}
+      </div>
+    )
+  }
+
   return (
     <>
       {/* hover 工具栏：鼠标移入节点时显示 */}
@@ -397,14 +540,14 @@ function CustomNode({ id, type, data, selected }) {
           <div className="flex items-center gap-2.5">
             {/* 图标徽章 */}
             <div
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-md"
+              className="flex shrink-0 items-center justify-center rounded-md h-8 w-8"
               style={{ background: `${accent}22`, color: accent }}
             >
               {renderNodeIcon(def.icon)}
             </div>
             {/* 节点名称：优先显示用户自定义 label，回退到类型默认 label */}
             <div className="min-w-0 flex-1">
-              <div className="truncate text-sm font-semibold leading-tight">
+              <div className="truncate font-semibold leading-tight text-sm">
                 {data?.label || def.label}
               </div>
               <div className="truncate text-xs text-muted-foreground leading-tight">

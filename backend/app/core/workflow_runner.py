@@ -20,6 +20,7 @@ from typing import Any, Callable, Optional
 
 from app.core.dag import find_next_nodes, topological_sort
 from app.core.node_executors import execute_node
+from app.core import variable_types
 
 logger = logging.getLogger(__name__)
 
@@ -42,6 +43,25 @@ def _get_nested(ctx: dict, path: str) -> Any:
     return cur
 
 
+def _stringify(value: Any) -> str:
+    """把任意类型转成可嵌入字符串的文本（类型感知）。
+
+    - None → 空串
+    - dict / list → JSON 文本（不再是 Python 的 {'a': 1} 写法）
+    - 数字 0 / 布尔 False → 保留为 "0" / "False"，不再被 ``or ""`` 吞掉
+    """
+    if value is None:
+        return ""
+    if isinstance(value, (dict, list, tuple)):
+        import json
+
+        try:
+            return json.dumps(value, ensure_ascii=False, default=str)
+        except Exception:  # noqa: BLE001
+            return str(value)
+    return str(value)
+
+
 def resolve_variables(value: Any, ctx: dict) -> Any:
     """递归解析 value 中的 ${var} 变量引用。
 
@@ -54,7 +74,7 @@ def resolve_variables(value: Any, ctx: dict) -> Any:
     - ${node_id.field}      → 上游节点输出中的字段（node_id 为节点 ID）
 
     若整个字符串为 ``${xxx}`` 形式，返回原始类型值（数字/对象/列表）；
-    否则做字符串替换。
+    否则按类型转成文本后做字符串替换。
     """
     if isinstance(value, str):
         stripped = value.strip()
@@ -62,13 +82,33 @@ def resolve_variables(value: Any, ctx: dict) -> Any:
         if full_match:
             return _get_nested(ctx, full_match.group(1))
         return _VAR_PATTERN.sub(
-            lambda m: str(_get_nested(ctx, m.group(1)) or ""), value
+            lambda m: _stringify(_get_nested(ctx, m.group(1))), value
         )
     if isinstance(value, dict):
         return {k: resolve_variables(v, ctx) for k, v in value.items()}
     if isinstance(value, list):
         return [resolve_variables(v, ctx) for v in value]
     return value
+
+
+def resolve_value_selector(selector: Any, ctx: dict) -> Any:
+    """解析结构化变量引用（对齐 Dify value_selector）。
+
+    支持两种形式：
+    - 列表/元组：``["node_id", "field", ...]``（Dify 的 value_selector 形式）
+    - 点号路径字符串：``"node_id.field"``（兼容旧 ${} 语义）
+
+    返回 ctx 中对应路径的值，任一段缺失返回 None。
+    """
+    if isinstance(selector, (list, tuple)):
+        parts = [str(p) for p in selector if p is not None]
+    elif isinstance(selector, str):
+        parts = selector.strip().split(".")
+    else:
+        return None
+    if not parts:
+        return None
+    return _get_nested(ctx, ".".join(parts))
 
 
 def _safe_jsonable(value: Any) -> Any:
@@ -261,6 +301,8 @@ async def run_workflow(
             "status": node_status,
             "input": _safe_jsonable(node_input),
             "output": _safe_jsonable(output),
+            # 输出字段的类型标注：有声明用声明，无声明按运行时推断
+            "output_types": variable_types.describe_output_types(node_type, output),
             "started_at": started_at.isoformat(),
             "finished_at": finished_at.isoformat(),
         })

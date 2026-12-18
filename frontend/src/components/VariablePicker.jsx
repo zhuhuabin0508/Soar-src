@@ -18,62 +18,10 @@ import { Braces, Search, ChevronRight, Variable as VariableIcon } from 'lucide-r
 import { useWorkflowStore } from '../store/workflowStore'
 import { inputBaseCls } from './property/FormControls'
 import { AutoGrowTextarea } from './ui'
+import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
+import { TypeBadge } from './TypeBadge'
 
-// 上游节点常用输出字段映射（与 PropertyPanel 中保持一致）
-const NODE_OUTPUT_FIELDS = {
-  tool: [{ field: 'output', label: 'output (工具返回值)' }],
-  ai_agent: [
-    { field: 'response', label: 'response (LLM 响应)' },
-    { field: 'decision', label: 'decision (决策)' },
-  ],
-  llm: [{ field: 'text', label: 'text (生成的文本)' }],
-  http_request: [
-    { field: 'response.body', label: 'response.body (响应体)' },
-    { field: 'response.status_code', label: 'response.status_code (状态码)' },
-    { field: 'response.headers', label: 'response.headers (响应头)' },
-  ],
-  condition_branch: [
-    { field: '_route', label: '_route (分支路由)' },
-    { field: '_satisfied', label: '_satisfied (条件是否满足)' },
-  ],
-  send_notification: [{ field: 'sent', label: 'sent (发送状态)' }],
-  block_ip: [{ field: 'output', label: 'output (封禁结果)' }],
-  device_action: [
-    { field: 'output', label: 'output (设备响应)' },
-    { field: 'status_code', label: 'status_code (HTTP 状态码)' },
-    { field: 'success', label: 'success (是否成功)' },
-  ],
-  human_review: [{ field: 'status', label: 'status (审批状态)' }],
-  code_execute: [{ field: 'output', label: 'output (代码执行结果)' }],
-  loop: [{ field: 'loop_mode', label: 'loop_mode (循环模式)' }],
-  iteration: [
-    { field: 'iteration_count', label: 'iteration_count (迭代次数)' },
-    { field: 'items', label: 'items (迭代数据)' },
-  ],
-  webhook_trigger: [{ field: 'payload', label: 'payload (触发数据)' }],
-}
 
-// 节点类型中文标签
-const NODE_TYPE_LABELS = {
-  webhook_trigger: 'Webhook触发',
-  tool: '工具',
-  ai_agent: 'AI智能体',
-  llm: 'LLM',
-  http_request: 'HTTP请求',
-  condition_branch: '条件分支',
-  block_ip: 'IP封禁',
-  device_action: '设备动作',
-  send_notification: '发送通知',
-  human_review: '人工介入',
-  code_execute: '代码执行',
-  loop: '循环',
-  iteration: '迭代',
-  manual_trigger: '手动触发',
-  schedule_trigger: '定时触发',
-  event_trigger: '事件触发',
-  start: '开始',
-  end: '结束',
-}
 
 // 递归查找节点的所有上游节点（BFS，去重）
 function getUpstreamNodes(nodeId, nodes, edges) {
@@ -205,6 +153,7 @@ function buildVariableTree(currentNodeId, nodes, edges, variables) {
         const fields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
         children = fields.map((f) => ({
           label: f.label,
+          type: f.type,
           insert: `{{${n.id}.${f.field}}}`,
         }))
       }
@@ -258,10 +207,14 @@ function TreeNode({ node, onPick, filter }) {
               key={idx}
               type="button"
               onClick={() => onPick(child.insert)}
-              className="block w-full truncate px-7 py-1 text-left text-xs text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
+              className="flex w-full items-center justify-between gap-2 px-7 py-1 text-left text-xs text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
               title={child.insert}
             >
-              {child.label}
+              <span className="flex min-w-0 items-center gap-1.5">
+                <VariableIcon className="h-3 w-3 shrink-0 text-blue-500" />
+                <span className="truncate">{child.label}</span>
+              </span>
+              {child.type && <TypeBadge type={child.type} />}
             </button>
           ))}
         </div>
