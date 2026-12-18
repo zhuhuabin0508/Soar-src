@@ -1627,6 +1627,14 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 { value: 'continue', label: 'continue — 该轮失败继续下一轮' },
               ]}
             />
+            <NumberInput
+              label="并行数"
+              value={node.data.parallel_nums ?? 1}
+              onChange={setField('parallel_nums')}
+              min={1}
+              max={50}
+              hint="1=串行；大于1=同一时间最多同时跑 N 个迭代项"
+            />
           </Section>
 
           <Section title="输出变量">

@@ -11,6 +11,7 @@
    通过 ``find_next_nodes`` 按 edge.sourceHandle 选择下游。
 4. 每个节点产生 trace（输入/输出/状态/时间戳）与 log。
 """
+import asyncio
 import logging
 import re
 from collections import deque
@@ -351,29 +352,70 @@ async def _drive_iteration(
     )
     collected: list[Any] = []
     err_mode = node_data.get("error_handle_mode") or "terminated"
-    for idx, item in enumerate(items):
-        # 子节点用 ${容器id.item} / ${容器id.index} 引用当前元素和下标
-        ctx[node_id] = {"item": item, "index": idx}
-        try:
-            round_out = await _run_subgraph(
-                node_id, children_map, edges, ctx, payload, log, traces, round_index=idx
-            )
-        except Exception as exc:  # noqa: BLE001
-            if err_mode == "continue":
-                log(
-                    node_id,
-                    "warning",
-                    f"第 {idx + 1} 轮执行失败（error_handle_mode=continue，继续下一轮）: {exc}",
-                )
-                collected.append({"error": str(exc)})
-                continue
-            raise
-        sel = node_data.get("output_selector")
-        val = resolve_value_selector(sel, ctx) if sel else round_out
+    try:
+        parallel = int(node_data.get("parallel_nums") or 1)
+    except (TypeError, ValueError):
+        parallel = 1
+    parallel = max(parallel, 1)
+
+    def collect(val: Any) -> None:
         if node_data.get("flatten_output") and isinstance(val, list):
             collected.extend(val)
         else:
             collected.append(val)
+
+    async def run_one(idx: int, item: Any, round_ctx: dict) -> Any:
+        # 子节点用 ${容器id.item} / ${容器id.index} 引用当前元素和下标
+        round_ctx[node_id] = {"item": item, "index": idx}
+        round_out = await _run_subgraph(
+            node_id, children_map, edges, round_ctx, payload, log, traces, round_index=idx
+        )
+        sel = node_data.get("output_selector")
+        return resolve_value_selector(sel, round_ctx) if sel else round_out
+
+    if parallel > 1 and len(items) > 1:
+        sem = asyncio.Semaphore(parallel)
+
+        async def one(idx: int, item: Any):
+            # 并行时每轮用独立 ctx 副本，避免各轮互相覆盖
+            round_ctx = dict(ctx)
+            if isinstance(ctx.get("variables"), dict):
+                round_ctx["variables"] = dict(ctx["variables"])
+            async with sem:
+                try:
+                    return ("ok", await run_one(idx, item, round_ctx))
+                except Exception as exc:  # noqa: BLE001
+                    if err_mode == "continue":
+                        log(
+                            node_id,
+                            "warning",
+                            f"第 {idx + 1} 轮执行失败（error_handle_mode=continue，继续下一轮）: {exc}",
+                        )
+                        return ("err", str(exc))
+                    raise
+
+        results = await asyncio.gather(*[one(i, it) for i, it in enumerate(items)])
+        # gather 返回顺序=提交顺序，按原顺序收集
+        for status, val in results:
+            if status == "err":
+                collected.append({"error": val})
+            else:
+                collect(val)
+    else:
+        for idx, item in enumerate(items):
+            try:
+                val = await run_one(idx, item, ctx)
+            except Exception as exc:  # noqa: BLE001
+                if err_mode == "continue":
+                    log(
+                        node_id,
+                        "warning",
+                        f"第 {idx + 1} 轮执行失败（error_handle_mode=continue，继续下一轮）: {exc}",
+                    )
+                    collected.append({"error": str(exc)})
+                    continue
+                raise
+            collect(val)
     new_output = {**(output or {}), "output": collected}
     log(
         node_id,
