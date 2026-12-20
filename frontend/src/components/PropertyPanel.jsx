@@ -1409,6 +1409,59 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             </CollapsibleSection>
           </Section>
 
+          <Section title="图片输入（多模态）" hint="开启后 user 消息按多模态数组发送（仅 OpenAI 兼容分支生效）">
+            <CheckRow
+              label="启用图片输入（多模态）"
+              checked={!!node.data.enable_vision}
+              onChange={setField('enable_vision')}
+            />
+            {node.data.enable_vision && (
+              <>
+                {(Array.isArray(node.data.image_urls) ? node.data.image_urls : []).map((u, idx) => (
+                  <div key={idx} className="flex items-start gap-1.5">
+                    <div className="min-w-0 flex-1">
+                      <TextInput
+                        value={u || ''}
+                        onChange={(v) =>
+                          setField('image_urls')(
+                            (Array.isArray(node.data.image_urls) ? node.data.image_urls : []).map(
+                              (x, i) => (i === idx ? v : x)
+                            )
+                          )
+                        }
+                        placeholder="http(s) 图片地址 / data:image/... / 本地路径，可写 ${node_id.output.xxx}"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() =>
+                        setField('image_urls')(
+                          (node.data.image_urls || []).filter((_, i) => i !== idx)
+                        )
+                      }
+                      className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+                      title="删除图片"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                ))}
+                <button
+                  type="button"
+                  onClick={() =>
+                    setField('image_urls')([
+                      ...(Array.isArray(node.data.image_urls) ? node.data.image_urls : []),
+                      '',
+                    ])
+                  }
+                  className="btn-secondary btn-sm w-full"
+                >
+                  + 添加图片
+                </button>
+              </>
+            )}
+          </Section>
+
           <Section title="输出变量">
             <OutputVarList vars={[
               'text : string（大模型生成的文本内容）',

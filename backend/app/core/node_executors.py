@@ -1347,6 +1347,24 @@ async def execute_iteration(
     }
 
 
+def _normalize_image_url(u: str) -> str:
+    """把图片地址规整成可直接发送的形式：http(s)/data: 原样，本地文件转 data URL。"""
+    if not u:
+        return u
+    if u.startswith("http://") or u.startswith("https://") or u.startswith("data:"):
+        return u
+    import base64
+    import mimetypes
+    import os
+
+    if os.path.exists(u):
+        mime = mimetypes.guess_type(u)[0] or "image/png"
+        with open(u, "rb") as f:
+            b64 = base64.b64encode(f.read()).decode()
+        return f"data:{mime};base64,{b64}"
+    return u
+
+
 async def execute_llm(
     node_data: dict, input_data: dict, ctx: dict, log: Callable[[str, str, str], None]
 ) -> dict:
@@ -1370,6 +1388,9 @@ async def execute_llm(
     user_prompt = node_data.get("user_prompt") or ""
     temperature = node_data.get("temperature")
     max_tokens = node_data.get("max_tokens") or 1024
+    # 多模态图片输入
+    enable_vision = bool(node_data.get("enable_vision"))
+    image_urls = node_data.get("image_urls") or []
 
     # 变量解析：把 ${node.field} 替换为 ctx 中的值
     var_pattern = re.compile(r"\$\{([\w.]+)\}")
@@ -1454,7 +1475,22 @@ async def execute_llm(
             messages = []
             if system_prompt:
                 messages.append({"role": "system", "content": system_prompt})
-            messages.append({"role": "user", "content": user_prompt})
+            # 多模态：启用后 user 消息改用 text + image_url 数组形式
+            urls = []
+            if enable_vision:
+                urls = [
+                    _normalize_image_url(u)
+                    for u in (_render(str(x)) for x in (image_urls or []))
+                    if u
+                ]
+            if urls:
+                content: Any = [{"type": "text", "text": user_prompt}] + [
+                    {"type": "image_url", "image_url": {"url": u}} for u in urls
+                ]
+                messages.append({"role": "user", "content": content})
+                log(nid, _INFO, f"LLM 节点：多模态输入 {len(urls)} 张图片")
+            else:
+                messages.append({"role": "user", "content": user_prompt})
 
             payload = {
                 "model": model_name,

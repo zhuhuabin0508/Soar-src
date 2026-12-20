@@ -229,6 +229,8 @@ export const nodeCatalog = [
       user_prompt: '',
       temperature: 0.7,
       max_tokens: 1024,
+      enable_vision: false, // 多模态图片输入开关
+      image_urls: [], // 图片地址列表（http(s)/data:URL/本地路径，支持 ${...}）
       // 错误处理配置
       timeout: 60,
       retry: 0,
