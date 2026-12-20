@@ -1163,6 +1163,33 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 { value: 'base64', label: 'Base64' },
               ]}
             />
+            <CheckRow
+              label="校验 SSL 证书"
+              checked={node.data.ssl_verify !== false}
+              onChange={setField('ssl_verify')}
+              hint="关闭后不校验证书（仅内网/测试环境）"
+            />
+            <div className="grid grid-cols-3 gap-2">
+              <NumberInput
+                label="连接超时(秒)"
+                value={node.data.timeout_connect ?? 0}
+                onChange={setField('timeout_connect')}
+                min={0}
+                hint="0=用「错误处理」里的总超时"
+              />
+              <NumberInput
+                label="读取超时(秒)"
+                value={node.data.timeout_read ?? 0}
+                onChange={setField('timeout_read')}
+                min={0}
+              />
+              <NumberInput
+                label="写入超时(秒)"
+                value={node.data.timeout_write ?? 0}
+                onChange={setField('timeout_write')}
+                min={0}
+              />
+            </div>
           </Section>
 
           <Section title="输出变量">
@@ -2020,6 +2047,106 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
           该工具未提供参数 schema。
         </div>
       )}
+
+      {/* 参数 Schema 声明（可选）：声明后执行前强制校验 */}
+      <Section
+        title="参数 Schema 声明（可选）"
+        hint="声明后执行前会校验：必填缺失/类型不符会报错；不声明则按工具自带 schema"
+      >
+        {(() => {
+          const schemas = Array.isArray(node.data.paramSchemas) ? node.data.paramSchemas : []
+          const updateSchemas = (next) => update(node.id, { paramSchemas: next })
+          return (
+            <>
+              {schemas.length === 0 && (
+                <p className="text-xs text-muted-foreground">暂无参数声明</p>
+              )}
+              {schemas.map((sch, idx) => (
+                <div
+                  key={idx}
+                  className="mb-2 flex flex-col gap-1.5 rounded-md border border-border bg-secondary/40 p-2"
+                >
+                  <div className="flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      <TextInput
+                        label="参数名"
+                        value={sch.name || ''}
+                        onChange={(v) =>
+                          updateSchemas(
+                            schemas.map((s, i) => (i === idx ? { ...s, name: v } : s))
+                          )
+                        }
+                        placeholder="如 target_ip"
+                      />
+                    </div>
+                    <div className="w-32">
+                      <SelectInput
+                        label="类型"
+                        value={sch.type || 'string'}
+                        onChange={(v) =>
+                          updateSchemas(
+                            schemas.map((s, i) => (i === idx ? { ...s, type: v } : s))
+                          )
+                        }
+                        options={[
+                          { value: 'string', label: 'string' },
+                          { value: 'number', label: 'number' },
+                          { value: 'boolean', label: 'boolean' },
+                          { value: 'object', label: 'object' },
+                          { value: 'array', label: 'array' },
+                        ]}
+                      />
+                    </div>
+                  </div>
+                  <CheckRow
+                    label="必填"
+                    checked={Boolean(sch.required)}
+                    onChange={(v) =>
+                      updateSchemas(
+                        schemas.map((s, i) => (i === idx ? { ...s, required: v } : s))
+                      )
+                    }
+                  />
+                  <div className="flex items-start gap-2">
+                    <div className="min-w-0 flex-1">
+                      <TextInput
+                        label="默认值"
+                        value={sch.default ?? ''}
+                        onChange={(v) =>
+                          updateSchemas(
+                            schemas.map((s, i) => (i === idx ? { ...s, default: v } : s))
+                          )
+                        }
+                        placeholder="留空表示无默认值"
+                      />
+                    </div>
+                    <button
+                      type="button"
+                      title="删除参数声明"
+                      onClick={() => updateSchemas(schemas.filter((_, i) => i !== idx))}
+                      className="mt-[22px] flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+                    >
+                      <Trash2 className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+              ))}
+              <button
+                type="button"
+                onClick={() =>
+                  updateSchemas([
+                    ...schemas,
+                    { name: '', type: 'string', required: false, default: '' },
+                  ])
+                }
+                className="btn-secondary btn-sm w-full"
+              >
+                + 添加参数 Schema
+              </button>
+            </>
+          )
+        })()}
+      </Section>
 
       {/* 错误处理折叠面板：超时 / 重试 / 失败策略 */}
       <ErrorHandlingSection data={node.data} update={(patch) => update(node.id, patch)} />

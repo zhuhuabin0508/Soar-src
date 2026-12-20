@@ -344,6 +344,8 @@ export const nodeCatalog = [
       description: '',
       tool_name: '',
       parameters: {},
+      // [{ name, type, required, default, options }] 工具参数 Schema 声明
+      paramSchemas: [],
       // 错误处理配置
       timeout: 60,
       retry: 0,
@@ -374,6 +376,11 @@ export const nodeCatalog = [
       timeout: 30,
       retry: 0,
       response_format: 'json',
+      // 超时拆分（0 = 用总超时 timeout）与 SSL 校验开关
+      timeout_connect: 0,
+      timeout_read: 0,
+      timeout_write: 0,
+      ssl_verify: true,
       // 错误处理配置
       retry_interval: 5,
       on_failure: 'stop',

@@ -8,6 +8,7 @@
 ``(node_id, level, message)``。执行器从 ``node_data`` 读取节点配置，
 从 ``input_data`` / ``ctx`` 读取输入，返回输出字典。
 """
+import asyncio
 import logging
 from typing import Any, Callable
 
@@ -137,6 +138,31 @@ async def execute_http_request(
     auth_cfg = node_data.get("auth")
     timeout = node_data.get("timeout") or 10
     retry = int(node_data.get("retry") or 0)
+    retry_interval = float(node_data.get("retry_interval") or 0)
+
+    def _num(key: str) -> float:
+        try:
+            return float(node_data.get(key) or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    # 超时拆分：连接/读取/写入任一 > 0 就走三段式，都没设则沿用总超时
+    tc, tr, tw = _num("timeout_connect"), _num("timeout_read"), _num("timeout_write")
+    timeout_arg: Any = timeout
+    if tc > 0 or tr > 0 or tw > 0:
+        timeout_arg = httpx.Timeout(
+            connect=tc or timeout,
+            read=tr or timeout,
+            write=tw or timeout,
+            pool=timeout,
+        )
+
+    # SSL 校验开关：兼容 false / "false" / "0"
+    ssl_verify = node_data.get("ssl_verify", True)
+    if isinstance(ssl_verify, str):
+        ssl_verify = ssl_verify.strip().lower() not in ("false", "0")
+    elif ssl_verify is None:
+        ssl_verify = True
 
     log(nid, _INFO, f"HTTP {method} -> {url}")
 
@@ -151,7 +177,7 @@ async def execute_http_request(
     last_error: str = ""
     for attempt in range(retry + 1):
         try:
-            async with httpx.AsyncClient(timeout=timeout) as client:
+            async with httpx.AsyncClient(timeout=timeout_arg, verify=ssl_verify) as client:
                 resp = await client.request(
                     method, url, headers=headers, params=query, json=body if body is not None else None, auth=auth
                 )
@@ -170,6 +196,8 @@ async def execute_http_request(
             log(nid, _WARN, f"HTTP 请求失败(第{attempt + 1}次): {exc}")
             if attempt >= retry:
                 break
+            if retry_interval > 0:
+                await asyncio.sleep(retry_interval)
     log(nid, _ERROR, f"HTTP 请求最终失败: {last_error}")
     return {"error": last_error, "status": None}
 
@@ -685,6 +713,54 @@ async def execute_tool_node(
             resolved[k] = _resolve_variable(ctx, path)
         else:
             resolved[k] = v
+
+    # 参数 Schema 校验：声明后执行前强制校验（必填缺失 / 类型不符 / 枚举外）
+    import json
+
+    for sch in node_data.get("paramSchemas") or []:
+        if not isinstance(sch, dict):
+            continue
+        nm = str(sch.get("name") or "").strip()
+        if not nm:
+            continue
+        v = resolved.get(nm)
+        if v is None or v == "":
+            if sch.get("default") not in (None, ""):
+                resolved[nm] = sch.get("default")
+                v = resolved[nm]
+            elif sch.get("required"):
+                log(nid, _ERROR, f"工具参数缺失必填项: {nm}")
+                return {"error": f"工具参数缺失必填项: {nm}", "tool_name": tool_name}
+            else:
+                continue
+        tp = (sch.get("type") or "string").lower()
+        if tp == "number":
+            if isinstance(v, str):
+                try:
+                    text = v.strip()
+                    resolved[nm] = int(text) if text.lstrip("-").isdigit() else float(text)
+                    v = resolved[nm]
+                except (TypeError, ValueError):
+                    log(nid, _ERROR, f"工具参数 {nm} 需要 number，实际 {v!r}")
+                    return {
+                        "error": f"工具参数 {nm} 需要 number，实际 {v!r}",
+                        "tool_name": tool_name,
+                    }
+        elif tp == "boolean":
+            if isinstance(v, str):
+                resolved[nm] = v.strip().lower() in ("true", "1", "yes", "on")
+                v = resolved[nm]
+        elif tp in ("array", "object"):
+            if isinstance(v, str):
+                try:
+                    resolved[nm] = json.loads(v)
+                    v = resolved[nm]
+                except (TypeError, ValueError):
+                    pass
+        opts = sch.get("options")
+        if isinstance(opts, list) and opts and v not in opts:
+            log(nid, _ERROR, f"工具参数 {nm} 不在可选值内: {opts}")
+            return {"error": f"工具参数 {nm} 不在可选值内: {opts}", "tool_name": tool_name}
 
     log(nid, _INFO, f"执行工具节点: tool={tool_name}, params={resolved}")
 
