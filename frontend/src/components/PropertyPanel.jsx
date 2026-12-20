@@ -1755,6 +1755,57 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             />
           </Section>
 
+          <Section title="审批与超时" hint="审批人 / 超时自动处理 / 多级审批（任一级拒绝即终止）">
+            <TextInput
+              label="审批人（逗号分隔）"
+              value={(node.data.approvers || []).join(',')}
+              onChange={(v) =>
+                setField('approvers')(v.split(',').map((s) => s.trim()).filter(Boolean))
+              }
+              placeholder="张三,李四"
+            />
+            <NumberInput
+              label="超时时间(小时)"
+              value={node.data.timeout_hours ?? 24}
+              onChange={setField('timeout_hours')}
+              min={1}
+              max={720}
+            />
+            <SelectInput
+              label="超时处理"
+              value={node.data.on_timeout || 'approve'}
+              onChange={setField('on_timeout')}
+              options={[
+                { value: 'approve', label: 'approve — 自动通过/继续' },
+                { value: 'reject', label: 'reject — 自动拒绝' },
+                { value: 'continue', label: 'continue — 继续等待' },
+                { value: 'escalate', label: 'escalate — 升级' },
+              ]}
+            />
+            <TextInput
+              label="超时升级转交给（上级）"
+              value={node.data.escalate_to}
+              onChange={setField('escalate_to')}
+              placeholder="上级审批人/角色"
+            />
+            <TextArea
+              label="多级审批（每级一行，逗号分隔审批人）"
+              rows={3}
+              value={(node.data.approval_levels || [])
+                .map((l) => (l || []).join(','))
+                .join('\n')}
+              onChange={(v) =>
+                setField('approval_levels')(
+                  v
+                    .split('\n')
+                    .map((line) => line.split(',').map((s) => s.trim()).filter(Boolean))
+                    .filter((l) => l.length > 0)
+                )
+              }
+              placeholder={'张三,李四\n王五'}
+            />
+          </Section>
+
           <Section title="行为说明">
             <div className="rounded-md border border-border bg-muted p-3 text-[11px] leading-relaxed text-muted-foreground">
               <div className="mb-1 text-muted-foreground">运行时行为：</div>

@@ -470,7 +470,9 @@ export const nodeCatalog = [
       instructions: '请基于以下信息判断是否继续执行工作流。',
       approvers: [], // 审批人列表
       timeout_hours: 24, // 超时时间
-      on_timeout: 'approve', // approve | reject | continue
+      on_timeout: 'approve', // approve | reject | continue | escalate
+      approval_levels: [], // 多级审批：[[第1级审批人...],[第2级审批人...]]，空=单级
+      escalate_to: '', // 超时升级转交人（上级）
     },
   },
   {

@@ -260,6 +260,42 @@ def approve_execution(
     if not _locked:
         raise HTTPException(status_code=400, detail="该审批已被处理，请勿重复操作")
 
+    # 多级审批：还有下一级时只推进级别，不写最终 outcome、不唤醒工作流
+    meta = (execution.result or {}).get("review_meta") or {}
+    levels = meta.get("approval_levels") or []
+    if isinstance(levels, list) and len(levels) > 1:
+        cur = int((execution.result or {}).get("approval_level") or 0)
+        if cur < len(levels) - 1:
+            result = dict(execution.result or {})
+            result["approval_level"] = cur + 1
+            result.setdefault("approval_log", []).append({
+                "level": cur,
+                "by": current_user.username,
+                "at": beijing_now_iso(),
+                "action": "approve",
+            })
+            execution.result = result
+            db.commit()
+            try:
+                _redis_lock.delete(_lock_key)
+            except Exception:  # noqa: BLE001
+                pass
+            log_audit(
+                db,
+                user_id=current_user.id,
+                username=current_user.username,
+                action="approve_level",
+                resource_type="approval",
+                resource_id=str(execution_id),
+                detail=f"多级审批第 {cur + 1}/{len(levels)} 级通过，等待下一级",
+                ip_address=get_client_ip(request),
+            )
+            return ApprovalActionResponse(
+                execution_id=execution_id,
+                status="waiting_for_approval",
+                message=f"第 {cur + 1}/{len(levels)} 级已通过，等待下一级审批",
+            )
+
     # 先写 outcome 到 result，供 stats 即时统计；记录审批人确保可追责
     result = dict(execution.result or {})
     result["outcome"] = "approved"

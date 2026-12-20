@@ -906,6 +906,12 @@ async def execute_human_review_node(
                     "title": title,
                     "instructions": instructions,
                     "node_id": nid,
+                    # 多级审批 + 超时处理配置
+                    "approvers": node_data.get("approvers") or [],
+                    "approval_levels": node_data.get("approval_levels") or [],
+                    "timeout_hours": node_data.get("timeout_hours") or 24,
+                    "on_timeout": node_data.get("on_timeout") or "approve",
+                    "escalate_to": node_data.get("escalate_to") or "",
                 },
                 "context": {k: v for k, v in ctx.items() if k != "_loop_config"} if ctx else None,
             },
@@ -953,6 +959,8 @@ async def execute_human_review_node(
         "title": title,
         "instructions": instructions,
         "execution_id": execution_id,
+        "current_level": 0,
+        "total_levels": max(1, len(node_data.get("approval_levels") or [])),
     }
 
 

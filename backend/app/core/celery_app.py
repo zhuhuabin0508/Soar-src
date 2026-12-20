@@ -141,6 +141,11 @@ celery_app.conf.beat_schedule["run-tool-evals"] = {
     "task": "run_tool_evals",
     "schedule": crontab(hour=2, minute=0),
 }
+# 审批门：超时自动处理 / 升级（每 10 分钟扫描一次）
+celery_app.conf.beat_schedule["check-approval-timeouts"] = {
+    "task": "check_approval_timeouts",
+    "schedule": crontab(minute="*/10"),
+}
 
 celery_app.autodiscover_tasks(["app"])
 
