@@ -177,6 +177,7 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
   const setSelectedNode = useWorkflowStore((s) => s.setSelectedNode)
   const setSelectedNodes = useWorkflowStore((s) => s.setSelectedNodes)
   const updateNodeData = useWorkflowStore((s) => s.updateNodeData)
+  const reparentNode = useWorkflowStore((s) => s.reparentNode)
   // 多选 / 批量删除
   const removeNodes = useWorkflowStore((s) => s.removeNodes)
   const removeNode = useWorkflowStore((s) => s.removeNode)
@@ -330,6 +331,50 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
     setRenameTarget(null)
   }
 
+  // 拖动结束：按中心点判定落入哪个容器，决定挂到容器内还是移出到顶层
+  const onNodeDragStop = useCallback((_, node) => {
+    if (!node) return
+    const t = node.type
+    // 容器自身与起始点不参与重挂载
+    if (t === 'iteration' || t === 'loop' || t === 'iteration-start') return
+    const allNodes = useWorkflowStore.getState().nodes
+    const absOf = (n) => n.positionAbsolute || n.position || { x: 0, y: 0 }
+    const abs = absOf(node)
+    const nodeW = node.width || node.measured?.width || 200
+    const nodeH = node.height || node.measured?.height || 100
+    const cx = abs.x + nodeW / 2
+    const cy = abs.y + nodeH / 2
+    // 命中的容器取面积最小的那个（支持嵌套时取最内层）
+    let target = null
+    let bestArea = Infinity
+    for (const n of allNodes) {
+      if (n.type !== 'iteration' && n.type !== 'loop') continue
+      if (n.id === node.id) continue
+      const p = absOf(n)
+      const w = n.width || n.measured?.width || 480
+      const h = n.height || n.measured?.height || 280
+      if (cx >= p.x && cx <= p.x + w && cy >= p.y && cy <= p.y + h) {
+        const area = w * h
+        if (area < bestArea) {
+          bestArea = area
+          target = n
+        }
+      }
+    }
+    const newParentId = target ? target.id : null
+    const curParentId = node.parentId || null
+    if (newParentId === curParentId) return
+    let newPos
+    if (target) {
+      // 子节点坐标相对父容器
+      const tp = absOf(target)
+      newPos = { x: Math.max(8, abs.x - tp.x), y: Math.max(8, abs.y - tp.y) }
+    } else {
+      newPos = { x: abs.x, y: abs.y }
+    }
+    reparentNode(node.id, newParentId, newPos)
+  }, [reparentNode])
+
   // 右键节点：弹出上下文菜单
   const onNodeContextMenu = useCallback(
     (e, node) => {
@@ -436,6 +481,7 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
         onDrop={onDrop}
         onDragOver={onDragOver}
         onNodeDoubleClick={onNodeDoubleClick}
+        onNodeDragStop={onNodeDragStop}
         onNodeContextMenu={onNodeContextMenu}
         onSelectionChange={onSelectionChange}
         fitView

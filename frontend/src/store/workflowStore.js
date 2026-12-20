@@ -394,6 +394,19 @@ export const useWorkflowStore = create((set, get) => ({
     })
   },
 
+  // 拖动节点进出容器：更新 parentId 与坐标（阶段八）
+  reparentNode: (nodeId, parentId, position) => {
+    const nodes = get().nodes.map((n) => {
+      if (n.id !== nodeId) return n
+      const next = { ...n, position }
+      if (parentId) next.parentId = parentId
+      else delete next.parentId
+      return next
+    })
+    get().pushHistory()
+    set({ nodes: recalcContainers(nodes), isDirty: true })
+  },
+
   updateNodeData: (nodeId, dataPatch) => {
     set({
       nodes: get().nodes.map((n) =>

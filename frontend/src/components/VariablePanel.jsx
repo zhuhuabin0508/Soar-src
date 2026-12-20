@@ -9,6 +9,20 @@ import {
 import { inputCls } from './property/FormControls'
 import { PillTabs } from './ui'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
+import { TypeBadge } from './TypeBadge'
+
+// 按赋值内容粗判变量类型（仅用于展示提示）
+function inferVarType(value) {
+  if (typeof value === 'number') return 'number'
+  if (typeof value === 'boolean') return 'boolean'
+  if (Array.isArray(value)) return 'array'
+  if (value && typeof value === 'object') return 'object'
+  if (typeof value === 'string') {
+    if (value.includes('${') || value.includes('{{')) return 'any'
+    return 'string'
+  }
+  return 'any'
+}
 
 // 内置上下文变量列表（执行时自动注入，不可编辑）
 const BUILTIN_VARS = [
@@ -32,6 +46,7 @@ function extractLocalVars(nodes) {
         if (a && a.name) {
           result.push({
             name: a.name,
+            type: inferVarType(a.value),
             source: label,
             sourceType: '变量赋值',
             desc: a.value != null ? `值: ${String(a.value).slice(0, 40)}` : '',
@@ -44,6 +59,7 @@ function extractLocalVars(nodes) {
         if (v && v.name) {
           result.push({
             name: v.name,
+            type: (v.type || 'any').toLowerCase(),
             source: label,
             sourceType: n.type === 'code_execute' ? '代码执行输出' : 'AI智能体输出',
             desc: v.description || '',
@@ -547,6 +563,7 @@ function LocalVarsSection() {
           >
             <div className="flex items-center gap-2">
               <span className="font-mono text-xs text-primary">{lv.name}</span>
+              <TypeBadge type={lv.type} />
               <span className="ml-auto shrink-0 rounded bg-secondary px-1.5 py-0.5 text-xs text-muted-foreground">
                 {lv.sourceType}
               </span>
