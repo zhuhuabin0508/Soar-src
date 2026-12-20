@@ -1591,20 +1591,125 @@ async def execute_variable_assign(
         ctx["variables"] = variables
 
     applied: dict[str, Any] = {}
+    op_count: dict[str, int] = {}
     for item in node_data.get("assignments") or []:
         if not isinstance(item, dict):
             continue
         name = str(item.get("name") or "").strip()
         if not name:
             continue
+        operation = str(item.get("operation") or "set").strip().lower() or "set"
         value = item.get("value")
-        if isinstance(value, str) and value.strip().startswith("${") and value.strip().endswith("}"):
-            path = value.strip()[2:-1]
-            value = _resolve_variable(ctx, path)
-        variables[name] = value
-        applied[name] = value
+        # 值引用：${path} 与前端 {} 选择器插入的 {{path}} 都支持
+        if isinstance(value, str):
+            text = value.strip()
+            if text.startswith("${") and text.endswith("}"):
+                value = _resolve_variable(ctx, text[2:-1])
+            elif text.startswith("{{") and text.endswith("}}"):
+                value = _resolve_variable(ctx, text[2:-2].strip())
 
-    log(nid, _INFO, f"variable_assign 写入 {len(applied)} 个变量")
+        cur = variables.get(name)
+        if operation == "initialize":
+            if name in variables and variables.get(name) is not None:
+                log(nid, _WARN, f"变量 {name} 已存在，initialize 将覆盖旧值")
+            variables[name] = value
+        elif operation in ("increment", "decrement"):
+            base = cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0
+            if value is None or value == "":
+                delta: Any = 1
+            elif isinstance(value, (int, float)) and not isinstance(value, bool):
+                delta = value
+            else:
+                try:
+                    delta = float(str(value))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"变量 {name} 的 {operation} 增量不是数字: {value!r}"
+                    ) from exc
+            result = base + delta if operation == "increment" else base - delta
+            # 两边都是 int 时结果保持 int，否则是 float
+            if isinstance(base, int) and isinstance(delta, int):
+                result = int(result)
+            variables[name] = result
+        elif operation in ("multiply", "divide"):
+            base = cur if isinstance(cur, (int, float)) and not isinstance(cur, bool) else 0
+            if value is None or value == "":
+                raise ValueError(f"变量 {name} 的 {operation} 需要数字")
+            if isinstance(value, (int, float)) and not isinstance(value, bool):
+                delta = value
+            else:
+                try:
+                    delta = float(str(value))
+                except (TypeError, ValueError) as exc:
+                    raise ValueError(
+                        f"变量 {name} 的 {operation} 增量不是数字: {value!r}"
+                    ) from exc
+            if operation == "multiply":
+                variables[name] = base * delta
+            else:
+                if delta == 0:
+                    raise ValueError(f"变量 {name} 的 divide 除数不能为 0")
+                r = base / delta
+                # 整除结果存整数（12/4 → 3 而不是 3.0）
+                variables[name] = int(r) if r == int(r) else r
+        elif operation == "append":
+            # Dify 语义：数组追加单个元素（value 是数组也整体当一个元素）
+            if isinstance(cur, list):
+                new_val: Any = list(cur)
+                new_val.append(value)
+            elif cur is None:
+                new_val = [value]
+            elif isinstance(cur, str):
+                tail = "" if value is None else (
+                    value if isinstance(value, str) else str(value)
+                )
+                new_val = cur + tail
+            else:
+                raise ValueError(
+                    f"变量 {name} 当前是 {type(cur).__name__}，append 只能用于字符串或数组"
+                )
+            variables[name] = new_val
+        elif operation == "extend":
+            if not (cur is None or isinstance(cur, list)):
+                raise ValueError(
+                    f"变量 {name} 当前是 {type(cur).__name__}，extend 只能用于数组"
+                )
+            if not isinstance(value, list):
+                raise ValueError(
+                    f"变量 {name} 的 extend 值必须是数组，实际是 {type(value).__name__}"
+                )
+            new_val = (list(cur) if isinstance(cur, list) else []) + list(value)
+            variables[name] = new_val
+        elif operation in ("remove_first", "remove_last"):
+            if not isinstance(cur, list):
+                raise ValueError(
+                    f"变量 {name} 当前是 {type(cur).__name__}，{operation} 只能用于数组"
+                )
+            if not cur:
+                log(nid, _WARN, f"变量 {name} 是空数组，{operation} 跳过")
+                variables[name] = []
+            elif operation == "remove_first":
+                variables[name] = list(cur)[1:]
+            else:
+                variables[name] = list(cur)[:-1]
+        elif operation == "clear":
+            if isinstance(cur, list):
+                variables[name] = []
+            elif isinstance(cur, dict):
+                variables[name] = {}
+            elif isinstance(cur, str):
+                variables[name] = ""
+            else:
+                # None / 数字 / 布尔等一律清成 None
+                variables[name] = None
+        else:
+            # set / 空 / 未知操作：保持原来的直接赋值行为
+            variables[name] = value
+        applied[name] = variables[name]
+        op_count[operation] = op_count.get(operation, 0) + 1
+
+    summary = ", ".join(f"{op}×{cnt}" for op, cnt in op_count.items())
+    log(nid, _INFO, f"variable_assign 写入 {len(applied)} 个变量（操作: {summary}）")
     return {"assignments": applied, "variables": dict(variables)}
 
 

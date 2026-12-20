@@ -404,7 +404,9 @@ export const nodeCatalog = [
     defaultData: {
       label: '',
       description: '',
-      assignments: [], // [{ name, value }] 变量赋值列表
+      // [{ name, operation, value }] 变量赋值列表
+      // operation: set/initialize/increment/decrement/multiply/divide/append/extend/remove_first/remove_last/clear（缺省 set）
+      assignments: [],
     },
   },
   {

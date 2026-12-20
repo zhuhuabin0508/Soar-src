@@ -911,6 +911,107 @@ function CodeExecuteForm({ node, update }) {
   )
 }
 
+// 变量赋值节点表单：set / initialize / increment / decrement / append
+function VariableAssignForm({ node, setField }) {
+  const items = Array.isArray(node.data.assignments) ? node.data.assignments : []
+  const updateItem = (idx, patch) => {
+    setField('assignments')(items.map((it, i) => (i === idx ? { ...it, ...patch } : it)))
+  }
+  const addItem = () => {
+    setField('assignments')([...items, { name: '', operation: 'set', value: '' }])
+  }
+  const removeItem = (idx) => {
+    setField('assignments')(items.filter((_, i) => i !== idx))
+  }
+  const opOptions = [
+    { value: 'set', label: 'set 赋值' },
+    { value: 'initialize', label: 'initialize 初始化' },
+    { value: 'increment', label: 'increment 自增' },
+    { value: 'decrement', label: 'decrement 自减' },
+    { value: 'multiply', label: 'multiply 相乘' },
+    { value: 'divide', label: 'divide 相除' },
+    { value: 'append', label: 'append 追加' },
+    { value: 'extend', label: 'extend 扩展（追加整个数组）' },
+    { value: 'remove_first', label: 'remove_first 移除第一个' },
+    { value: 'remove_last', label: 'remove_last 移除最后一个' },
+    { value: 'clear', label: 'clear 清除' },
+  ]
+
+  return (
+    <>
+      <Section
+        title="变量赋值"
+        hint="变量名 + 操作 + 值；值可写 ${节点ID.output.字段}，也可点 {} 选上游字段"
+      >
+        {items.length === 0 && (
+          <p className="text-xs text-muted-foreground">暂无赋值项</p>
+        )}
+        {items.map((it, idx) => (
+          <div
+            key={idx}
+            className="mb-2 flex flex-col gap-1.5 rounded-md border border-border bg-secondary/40 p-2"
+          >
+            <div className="flex gap-2">
+              <div className="min-w-0 flex-1">
+                <TextInput
+                  label="变量名"
+                  value={it.name || ''}
+                  onChange={(val) => updateItem(idx, { name: val })}
+                  placeholder="如 counter"
+                />
+              </div>
+              <div className="w-40">
+                <SelectInput
+                  label="操作"
+                  value={it.operation || 'set'}
+                  onChange={(val) => updateItem(idx, { operation: val })}
+                  options={opOptions}
+                />
+              </div>
+            </div>
+            <div className="flex items-start gap-2">
+              <div className="min-w-0 flex-1">
+                <VariableField
+                  value={it.value ?? ''}
+                  onChange={(val) => updateItem(idx, { value: val })}
+                  currentNodeId={node.id}
+                  placeholder="如 1 或 ${node_id.output.字段}"
+                />
+              </div>
+              <button
+                type="button"
+                title="删除赋值"
+                onClick={() => removeItem(idx)}
+                className="mt-0.5 flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+              </button>
+            </div>
+          </div>
+        ))}
+        <button type="button" onClick={addItem} className="btn-secondary btn-sm w-full">
+          + 添加赋值
+        </button>
+      </Section>
+
+      <Section title="操作说明">
+        <ul className="list-disc space-y-1 pl-4 text-xs text-muted-foreground">
+          <li>initialize = 设初值（已存在会覆盖并告警）</li>
+          <li>set = 直接赋值</li>
+          <li>increment = 数字自增（默认 +1）</li>
+          <li>decrement = 数字自减（默认 -1）</li>
+          <li>multiply = 数字相乘（value 填乘数）</li>
+          <li>divide = 数字相除（value 填除数）</li>
+          <li>append = 字符串拼接 或 数组追加单个元素（追加数组用 extend）</li>
+          <li>extend = 数组扩展（value 必须是数组，元素逐个加进去）</li>
+          <li>remove_first / remove_last = 移除数组第一个/最后一个元素</li>
+          <li>clear = 清空（字符串→""、数组→[]、对象→{}、数字等其他→None）</li>
+        </ul>
+      </Section>
+    </>
+  )
+}
+
 // 根据节点类型渲染对应表单（所有输入框宽度 100% 填满面板）
 // toolOptions：动态加载的 DB 工具列表 {value:name, label}，供 ai_agent 节点选择
 // toolsList：完整工具对象列表（含 id），供 tool 节点查找 id 并推断 schema
@@ -1512,6 +1613,11 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
     // ============ 代码执行（增强：语言单选 / 行号 / 语法高亮 / 输出变量列表）============
     case 'code_execute': {
       return <CodeExecuteForm node={node} update={update} />
+    }
+
+    // ============ 变量赋值 ============
+    case 'variable_assign': {
+      return <VariableAssignForm node={node} setField={setField} />
     }
 
     // ============ 循环 ============
