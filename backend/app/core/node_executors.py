@@ -71,18 +71,38 @@ def _compare(actual: Any, operator: str, expected: Any) -> bool:
     """按操作符比较 actual 与 expected，返回布尔结果。
 
     支持 ==,!=,>,<,>=,<=,contains,not_contains,starts_with,ends_with,
-    is_empty,is_not_empty。
+    is_empty,is_not_empty,in,not_in,matches,type_is。
+
+    类型化比较：==/!= 两边都能转数字时按数值比（bool 除外），> < >= <=
+    数值失败后尝试 ISO 时间比较；expected 是 "true" 而 actual 是布尔时按布尔比。
     """
-    if operator == "==":
-        return str(actual) == str(expected)
-    if operator == "!=":
-        return str(actual) != str(expected)
+    # expected 为字符串、actual 为布尔：先按语义转布尔再比
+    if isinstance(expected, str) and isinstance(actual, bool) and operator in ("==", "!="):
+        exp_bool = expected.strip().lower() in ("true", "1", "yes")
+        return exp_bool if operator == "==" else not exp_bool
+
+    if operator in ("==", "!="):
+        if not isinstance(actual, bool) and not isinstance(expected, bool):
+            try:
+                eq = float(actual) == float(expected)
+            except (TypeError, ValueError):
+                eq = str(actual) == str(expected)
+        else:
+            eq = str(actual) == str(expected)
+        return eq if operator == "==" else not eq
     if operator in (">", "<", ">=", "<="):
         try:
             a = float(actual)
             b = float(expected)
         except (TypeError, ValueError):
-            return False
+            # 数值比较失败：退化为 ISO 时间比较
+            try:
+                from datetime import datetime
+
+                a = datetime.fromisoformat(str(actual).replace("Z", "+00:00"))
+                b = datetime.fromisoformat(str(expected).replace("Z", "+00:00"))
+            except (TypeError, ValueError):
+                return False
         if operator == ">":
             return a > b
         if operator == "<":
@@ -99,12 +119,70 @@ def _compare(actual: Any, operator: str, expected: Any) -> bool:
         return str(actual).startswith(str(expected)) if actual is not None else False
     if operator == "ends_with":
         return str(actual).endswith(str(expected)) if actual is not None else False
+    if operator == "in":
+        if isinstance(expected, (list, tuple)):
+            return actual in expected
+        if isinstance(actual, str) and isinstance(expected, str):
+            return actual in expected
+        return False
+    if operator == "not_in":
+        if isinstance(expected, (list, tuple)):
+            return actual not in expected
+        if isinstance(actual, str) and isinstance(expected, str):
+            return actual not in expected
+        return True
+    if operator == "matches":
+        import re
+
+        try:
+            return bool(re.search(str(expected), str(actual)))
+        except re.error as exc:  # noqa: BLE001
+            logger.warning("条件正则非法，按 False 处理: %s (%s)", expected, exc)
+            return False
+    if operator == "type_is":
+        actual_type = vt.infer_value_type(actual)
+        exp_type = str(expected).strip().lower()
+        # 'array' 可命中 'array[string]' 这类具体类型
+        return actual_type == exp_type or actual_type.startswith(f"{exp_type}[")
     if operator == "is_empty":
         return actual in (None, "", [], {}, ())
     if operator == "is_not_empty":
         return actual not in (None, "", [], {}, ())
     logger.warning("未知操作符，按 False 处理: %s", operator)
     return False
+
+
+def _eval_condition(cond: dict, ctx: dict) -> dict:
+    """对单条条件求值，返回可展示的明细（含实际值、期望值、是否命中）。"""
+    var = cond.get("variable", "")
+    op = cond.get("operator", "==")
+    val = cond.get("value")
+    vtype = (cond.get("value_type") or "").lower()
+    # 期望值按声明的类型先做转换
+    if vtype == "number":
+        try:
+            val = float(val)
+        except (TypeError, ValueError):
+            pass
+    elif vtype == "boolean" and isinstance(val, str):
+        val = val.strip().lower() in ("true", "1", "yes")
+
+    actual = _resolve_variable(ctx, str(var))
+    try:
+        ok = _compare(actual, op, val)
+    except Exception:  # noqa: BLE001
+        logger.exception("条件求值异常: var=%s, op=%s", var, op)
+        ok = False
+    actual_safe = actual if isinstance(
+        actual, (str, int, float, bool, list, dict, type(None))
+    ) else str(actual)
+    return {
+        "variable": var,
+        "operator": op,
+        "expected": val,
+        "actual": actual_safe,
+        "satisfied": bool(ok),
+    }
 
 
 async def execute_webhook_trigger(
@@ -415,39 +493,39 @@ async def execute_condition_branch(
 
     if mode == "switch":
         cases = node_data.get("cases") or []
+        details = []
         for idx, case in enumerate(cases):
-            variable = case.get("variable", "")
-            operator = case.get("operator", "==")
-            value = case.get("value")
-            actual = _resolve_variable(ctx, variable)
-            if _compare(actual, operator, value):
-                label = case.get("label", f"分支{idx + 1}")
+            label = case.get("label", f"分支{idx + 1}")
+            detail = _eval_condition(case, ctx)
+            detail["case_label"] = label
+            details.append(detail)
+            if detail["satisfied"]:
                 route = f"br_{idx}"
                 log(nid, _INFO, f"switch 命中分支: {label} → {route}")
                 ctx["_route"] = route
-                return {"_route": route, "_matched_label": label}
+                return {"_route": route, "_matched_label": label, "_eval": details}
         log(nid, _INFO, "switch 未命中任何 case，走 default")
         ctx["_route"] = "default"
-        return {"_route": "default"}
+        return {"_route": "default", "_eval": details}
 
     # if_else 模式
     conditions = node_data.get("conditions") or []
     logic = (node_data.get("logic") or "AND").upper()
-    results = []
-    for cond in conditions:
-        variable = cond.get("variable", "")
-        operator = cond.get("operator", "==")
-        value = cond.get("value")
-        actual = _resolve_variable(ctx, variable)
-        results.append(_compare(actual, operator, value))
+    details = [_eval_condition(cond, ctx) for cond in conditions]
+    results = [d["satisfied"] for d in details]
     if logic == "OR":
         satisfied = any(results)
     else:
         satisfied = all(results) if results else False
     route = "true" if satisfied else "false"
-    log(nid, _INFO, f"if_else 评估结果={satisfied}, route={route}")
+    hit = sum(1 for r in results if r)
+    log(
+        nid,
+        _INFO,
+        f"if_else 评估结果={satisfied}, route={route}（{len(results)} 条条件命中 {hit} 条）",
+    )
     ctx["_route"] = route
-    return {"_route": route, "_satisfied": satisfied}
+    return {"_route": route, "_satisfied": satisfied, "_conditions": details}
 
 
 async def execute_block_ip(

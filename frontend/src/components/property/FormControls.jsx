@@ -490,6 +490,10 @@ export function ConditionEditor({ value = [], onChange, logic = 'AND', onLogicCh
     { value: 'ends_with', label: '以…结尾 ends_with' },
     { value: 'is_empty', label: '为空 is_empty' },
     { value: 'is_not_empty', label: '非空 is_not_empty' },
+    { value: 'in', label: '在列表/字符串中 in' },
+    { value: 'not_in', label: '不在…中 not_in' },
+    { value: 'matches', label: '正则匹配 matches' },
+    { value: 'type_is', label: '类型是 type_is' },
   ]
   const update = (idx, patch) => {
     const next = value.map((it, i) => (i === idx ? { ...it, ...patch } : it))
@@ -566,12 +570,28 @@ export function ConditionEditor({ value = [], onChange, logic = 'AND', onLogicCh
               </button>
             </div>
             {!['is_empty', 'is_not_empty'].includes(item.operator) && (
-              <input
-                className={inputCls}
-                placeholder="比较值"
-                value={item.value}
-                onChange={(e) => update(idx, { value: e.target.value })}
-              />
+              <div className="flex gap-1.5">
+                <CompactSelect
+                  size="lg"
+                  className="w-24 shrink-0"
+                  value={item.value_type || ''}
+                  onChange={(e) => update(idx, { value_type: e.target.value })}
+                  title="比较值类型（可选）"
+                >
+                  <option value="">任意</option>
+                  <option value="string">string</option>
+                  <option value="number">number</option>
+                  <option value="boolean">boolean</option>
+                  <option value="object">object</option>
+                  <option value="array">array</option>
+                </CompactSelect>
+                <input
+                  className={`${inputCls} min-w-0 flex-1`}
+                  placeholder="比较值"
+                  value={item.value}
+                  onChange={(e) => update(idx, { value: e.target.value })}
+                />
+              </div>
             )}
           </div>
         ))}
