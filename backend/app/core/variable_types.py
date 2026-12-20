@@ -54,6 +54,11 @@ NODE_OUTPUT_TYPES: dict[str, dict[str, str]] = {
         "data_source_type": STRING,
         "output": ANY,
     },
+    "knowledge_retrieval": {
+        "results": ARRAY_OBJECT,
+        "count": NUMBER,
+        "context": STRING,
+    },
     "webhook_trigger": {"payload": OBJECT},
 }
 

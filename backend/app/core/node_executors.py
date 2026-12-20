@@ -202,6 +202,79 @@ async def execute_http_request(
     return {"error": last_error, "status": None}
 
 
+async def execute_knowledge_retrieval(
+    node_data: dict, input_data: dict, ctx: dict, log: Callable[[str, str, str], None]
+) -> dict:
+    """knowledge_retrieval：按查询语句检索知识库分段。
+
+    node_data 字段：``kb_ids``（空=全部启用知识库）、``query``、``top_k``、
+    ``score_threshold``。多库结果合并后统一按分数降序截断 top_k。
+    """
+    from app.core.kb_retriever import search_kb
+
+    nid = _node_id(node_data)
+
+    # 查询语句：兼容 {{...}} 引用；为空时退回上游输入
+    query = node_data.get("query") or ""
+    if isinstance(query, str):
+        text = query.strip()
+        if text.startswith("{{") and text.endswith("}}"):
+            query = _resolve_variable(ctx, text[2:-2].strip())
+        else:
+            query = text
+    if not query:
+        if isinstance(input_data, dict) and input_data.get("query"):
+            query = input_data.get("query")
+        else:
+            query = str(input_data)
+    query = str(query)
+
+    try:
+        top_k = int(node_data.get("top_k") or 5)
+    except (TypeError, ValueError):
+        top_k = 5
+    try:
+        score_threshold = float(node_data.get("score_threshold") or 0)
+    except (TypeError, ValueError):
+        score_threshold = 0.0
+
+    kb_ids = [int(x) for x in (node_data.get("kb_ids") or []) if str(x).strip()]
+    if not kb_ids:
+        # 未指定时检索所有启用知识库
+        from app.database import SessionLocal
+        from app.models.knowledge_base import KnowledgeBase
+
+        db = SessionLocal()
+        try:
+            # KnowledgeBase 模型没有 enabled 字段：未指定 kb_ids 时查全部知识库
+            rows = db.query(KnowledgeBase.id).all()
+            kb_ids = [r[0] for r in rows]
+        finally:
+            db.close()
+
+    hits: list[dict[str, Any]] = []
+    for kb_id in kb_ids:
+        hits.extend(await search_kb(kb_id, query, top_k))
+
+    # 过滤低分 → 按分数降序 → 多库合并后统一截断
+    if score_threshold > 0:
+        hits = [h for h in hits if float(h.get("score") or 0) >= score_threshold]
+    hits.sort(key=lambda h: float(h.get("score") or 0), reverse=True)
+    hits = hits[:top_k]
+
+    context = "\n\n".join(
+        f"【{h.get('title') or ''}】\n{h.get('content') or ''}" for h in hits
+    )
+    log(nid, _INFO, f"知识库检索: query={query!r}, kb_ids={kb_ids}, 命中 {len(hits)} 条")
+    return {
+        "results": hits,
+        "count": len(hits),
+        "context": context,
+        "query": query,
+        "kb_ids": kb_ids,
+    }
+
+
 async def execute_ai_agent(
     node_data: dict, input_data: dict, ctx: dict, log: Callable[[str, str, str], None]
 ) -> dict:
@@ -1836,6 +1909,7 @@ NODE_EXECUTORS: dict[str, Callable] = {
     "annotation": execute_annotation,
     "group": execute_group,
     "http_request": execute_http_request,
+    "knowledge_retrieval": execute_knowledge_retrieval,
     "ai_agent": execute_ai_agent,
     "llm": execute_llm,
     "condition_branch": execute_condition_branch,

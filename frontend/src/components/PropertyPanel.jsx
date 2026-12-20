@@ -12,7 +12,7 @@ import { getNodeDefinition } from '../constants/nodeCatalog'
 import { getNodeSchema } from '../constants/nodeSchemas'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { TypeBadge } from './TypeBadge'
-import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi } from '../api/client'
+import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi, knowledgeBases } from '../api/client'
 import {
   Section,
   TextInput,
@@ -1012,6 +1012,86 @@ function VariableAssignForm({ node, setField }) {
   )
 }
 
+// 知识库检索节点表单：选择知识库 + 查询语句 + top_k / 分数阈值
+function KnowledgeRetrievalForm({ node, setField }) {
+  const [kbList, setKbList] = useState([])
+  const [loading, setLoading] = useState(false)
+
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    ;(async () => {
+      try {
+        const r = await knowledgeBases.list()
+        const list = Array.isArray(r) ? r : r?.items || []
+        if (alive) setKbList(list)
+      } catch {
+        if (alive) setKbList([])
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+
+  return (
+    <>
+      <Section title="知识库" hint="不选则检索所有启用的知识库">
+        {loading ? (
+          <p className="text-xs text-muted-foreground">正在加载知识库…</p>
+        ) : kbList.length === 0 ? (
+          <p className="text-xs text-muted-foreground">暂无知识库，请先到知识库管理创建</p>
+        ) : (
+          <CheckboxGroup
+            label="选择知识库（不选=全部启用库）"
+            options={kbList.map((k) => ({ value: String(k.id), label: k.name }))}
+            value={(node.data.kb_ids || []).map(String)}
+            onChange={(vals) => setField('kb_ids')(vals.map(Number))}
+          />
+        )}
+      </Section>
+
+      <Section title="查询">
+        <VariableField
+          label="查询语句"
+          value={node.data.query || ''}
+          onChange={setField('query')}
+          currentNodeId={node.id}
+          placeholder="如 ${payload.q} 或直接写关键词"
+        />
+        <NumberInput
+          label="返回条数 (top_k)"
+          value={node.data.top_k ?? 5}
+          onChange={setField('top_k')}
+          min={1}
+          max={50}
+        />
+        <NumberInput
+          label="最低分数 (score_threshold)"
+          value={node.data.score_threshold ?? 0}
+          onChange={setField('score_threshold')}
+          min={0}
+          max={1}
+          step={0.01}
+          hint="0=不过滤"
+        />
+      </Section>
+
+      <Section title="输出变量">
+        <OutputVarList
+          vars={[
+            'results : array (命中分段数组)',
+            'count : number (命中数量)',
+            'context : string (拼接好的上下文文本)',
+          ]}
+        />
+      </Section>
+    </>
+  )
+}
+
 // 根据节点类型渲染对应表单（所有输入框宽度 100% 填满面板）
 // toolOptions：动态加载的 DB 工具列表 {value:name, label}，供 ai_agent 节点选择
 // toolsList：完整工具对象列表（含 id），供 tool 节点查找 id 并推断 schema
@@ -1274,6 +1354,11 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
     }
 
     // ============ LLM（纯文本生成，对标 Dify） ============
+    // ============ 知识库检索 ============
+    case 'knowledge_retrieval': {
+      return <KnowledgeRetrievalForm node={node} setField={setField} />
+    }
+
     case 'llm': {
       return (
         <>

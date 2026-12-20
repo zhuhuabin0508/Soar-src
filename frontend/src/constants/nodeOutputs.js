@@ -10,6 +10,11 @@ export const NODE_OUTPUT_FIELDS = {
     { field: 'decision', label: 'decision (决策)', type: 'string' },
   ],
   llm: [{ field: 'text', label: 'text (生成的文本)', type: 'string' }],
+  knowledge_retrieval: [
+    { field: 'results', label: 'results (命中分段数组)', type: 'array[object]' },
+    { field: 'count', label: 'count (命中数量)', type: 'number' },
+    { field: 'context', label: 'context (拼接好的上下文文本)', type: 'string' },
+  ],
   http_request: [
     { field: 'status', label: 'status (HTTP 状态码)', type: 'number' },
     { field: 'headers', label: 'headers (响应头)', type: 'object' },
@@ -50,6 +55,7 @@ export const NODE_TYPE_LABELS = {
   tool: '工具',
   ai_agent: 'AI智能体',
   llm: 'LLM',
+  knowledge_retrieval: '知识库检索',
   http_request: 'HTTP请求',
   condition_branch: '条件分支',
   block_ip: 'IP封禁',

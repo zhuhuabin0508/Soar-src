@@ -238,6 +238,22 @@ export const nodeCatalog = [
     },
   },
   {
+    type: 'knowledge_retrieval',
+    label: '知识库检索',
+    icon: 'ScanSearch',
+    color: '#0ea5e9',
+    category: 'ai',
+    description: '检索知识库分段，把结果或拼接好的 context 交给下游 LLM/节点',
+    defaultData: {
+      label: '',
+      description: '',
+      kb_ids: [], // 知识库 id 列表，空=所有启用知识库
+      query: '', // 查询语句，支持 ${...} / {{...}} 引用上游
+      top_k: 5, // 最多返回分段数
+      score_threshold: 0, // 最低分数阈值（0=不过滤）
+    },
+  },
+  {
     type: 'intent_recognition',
     label: '意图识别',
     icon: 'ScanSearch',
