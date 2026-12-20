@@ -510,6 +510,52 @@ async def _drive_loop(
     return new_output
 
 
+def _load_run_state(execution_id):
+    """从 Execution.result['run_state'] 读上次运行状态；异常/无记录返回 None。"""
+    if not execution_id:
+        return None
+    try:
+        from app.database import SessionLocal
+        from app.models.execution import Execution
+
+        db = SessionLocal()
+        try:
+            ex = db.query(Execution).filter(Execution.id == execution_id).first()
+            if ex is None:
+                return None
+            res = ex.result if isinstance(ex.result, dict) else {}
+            st = res.get("run_state")
+            return st if isinstance(st, dict) else None
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        logger.exception("读取 run_state 失败")
+        return None
+
+
+def _save_run_state(execution_id, state):
+    """把执行状态写回 Execution.result['run_state']（JSON 列必须整体赋值）。异常不抛。"""
+    if not execution_id:
+        return
+    try:
+        from app.database import SessionLocal
+        from app.models.execution import Execution
+
+        db = SessionLocal()
+        try:
+            ex = db.query(Execution).filter(Execution.id == execution_id).first()
+            if ex is None:
+                return
+            res = dict(ex.result) if isinstance(ex.result, dict) else {}
+            res["run_state"] = state
+            ex.result = res
+            db.commit()
+        finally:
+            db.close()
+    except Exception:  # noqa: BLE001
+        logger.exception("写入 run_state 失败")
+
+
 async def run_workflow(
     graph_config: dict,
     payload: dict,
@@ -519,6 +565,7 @@ async def run_workflow(
     workflow_id: Optional[Any] = None,
     env_vars: Optional[dict[str, str]] = None,
     sub_workflow_depth: int = 0,
+    resume: bool = False,
 ) -> dict:
     """异步执行工作流图。
 
@@ -598,6 +645,21 @@ async def run_workflow(
 
     logger.info("run_workflow 启动: trigger_type=%s, nodes=%d, edges=%d", trigger_type, len(nodes), len(edges))
 
+    # 断点续跑：把上次已成功节点的输出回填进 ctx，主循环里直接跳过这些节点
+    completed_outputs: dict[str, Any] = {}
+    if resume and execution_id:
+        st = _load_run_state(execution_id)
+        if st:
+            saved = st.get("completed") or {}
+            if isinstance(saved, dict):
+                completed_outputs = dict(saved)
+                for nid, out in completed_outputs.items():
+                    ctx[nid] = out
+                if isinstance(st.get("variables"), dict):
+                    ctx.setdefault("variables", {})
+                    ctx["variables"].update(st["variables"])
+                log("workflow", "info", f"断点续跑：跳过已完成节点 {list(completed_outputs.keys())}")
+
     # 1. 拓扑排序校验 DAG（检测环）
     try:
         topological_sort(nodes, edges)
@@ -647,6 +709,36 @@ async def run_workflow(
             continue
 
         node_type: str = node.get("type", "unknown")
+
+        # 断点续跑：该节点上次已成功，直接复用输出并沿原路由继续
+        if node_id in completed_outputs:
+            out = completed_outputs[node_id]
+            ctx[node_id] = out
+            if node_type == "condition_branch" and isinstance(out, dict) and out.get("_route") is not None:
+                ctx["_route"] = out.get("_route")
+            traces.append({
+                "node_id": node_id,
+                "node_type": node_type,
+                "status": "success",
+                "input": {},
+                "output": _safe_jsonable(out),
+                "output_types": variable_types.describe_output_types(node_type, out),
+                "started_at": beijing_now().isoformat(),
+                "finished_at": beijing_now().isoformat(),
+                "resumed": True,
+            })
+            log(node_id, "info", "断点续跑：跳过已完成节点，复用上次输出")
+            route = ctx.get("_route") if node_type == "condition_branch" else (
+                out.get("_route")
+                if node_type == "intent_recognition" and isinstance(out, dict)
+                else None
+            )
+            next_ids = [nid for nid in find_next_nodes(edges, node_id, route) if nid in top_ids]
+            for nid in next_ids:
+                if nid not in visited:
+                    queue.append(nid)
+            continue
+
         node_data: dict = {**(node.get("data", {}) or {}), "id": node_id}
         # 执行前解析节点 data 中的 ${var} 变量引用（深拷贝后替换，不污染原图）
         node_data = resolve_variables(node_data, ctx)
@@ -715,6 +807,19 @@ async def run_workflow(
 
         ctx[node_id] = output
 
+        # 进度落库：成功节点输出 + 变量快照，供后续断点续跑
+        if node_status == "success" and not (
+            node_type == "human_review"
+            and isinstance(output, dict)
+            and output.get("status") == "waiting_for_approval"
+        ):
+            completed_outputs[node_id] = output
+            _save_run_state(execution_id, {
+                "status": "running",
+                "completed": _safe_jsonable(completed_outputs),
+                "variables": _safe_jsonable(ctx.get("variables") or {}),
+            })
+
         if node_status == "failed":
             on_failure = node_data.get("on_failure", "stop")
             if on_failure == "continue":
@@ -743,6 +848,21 @@ async def run_workflow(
                 queue.append(nid)
 
     log("workflow", "info", f"工作流执行结束 status={status}")
+
+    # 最终状态落库（含失败节点定位，供断点续跑/排查）
+    if execution_id:
+        final_state = {
+            "status": status,
+            "completed": _safe_jsonable(completed_outputs),
+            "variables": _safe_jsonable(ctx.get("variables") or {}),
+        }
+        if status == "failed":
+            for t in reversed(traces):
+                if t.get("status") == "failed":
+                    final_state["failed_node"] = t.get("node_id")
+                    break
+        _save_run_state(execution_id, final_state)
+
     return {
         "status": status,
         "traces": traces,
