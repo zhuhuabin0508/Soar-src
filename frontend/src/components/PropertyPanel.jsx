@@ -3003,6 +3003,7 @@ function NextStepSection({ node }) {
   const [activeHandle, setActiveHandle] = useState(null)
 
   const labelOf = (n) => n.data?.label || n.data?.name || NODE_TYPE_LABELS[n.type] || n.type
+  const colorOf = (t) => getNodeDefinition(t)?.color || '#6366f1'
 
   const isCond = node.type === 'condition_branch'
   const outlets = isCond
@@ -3057,58 +3058,79 @@ function NextStepSection({ node }) {
     setOpen(false)
   }
 
-  const dsList = (handle = null) => {
-    const ds = downstreamOf(handle)
-    if (ds.length === 0) return null
-    return (
-      <div className="mb-2 flex flex-col gap-1">
-        {ds.map((d) => (
-          <button
-            key={d.id}
-            type="button"
-            onClick={() => setSelectedNode(d.id)}
-            className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs transition hover:bg-accent"
-          >
-            <span className="text-muted-foreground">→</span>
-            <span className="truncate">{labelOf(d)}</span>
-          </button>
-        ))}
-      </div>
-    )
-  }
+  // 已连到该出口的下游节点卡片（带彩色图标）
+  const nodeCards = (handle = null) =>
+    downstreamOf(handle).map((d) => (
+      <button
+        key={d.id}
+        type="button"
+        onClick={() => setSelectedNode(d.id)}
+        className="mb-1.5 flex w-full items-center gap-2 rounded-lg border border-border bg-background px-2.5 py-2 text-left text-xs text-foreground transition hover:border-primary/60"
+      >
+        <span
+          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+          style={{ backgroundColor: `${colorOf(d.type)}22`, color: colorOf(d.type) }}
+        >
+          {renderNodeIcon(getNodeDefinition(d.type)?.icon, 'h-3.5 w-3.5')}
+        </span>
+        <span className="truncate">{labelOf(d)}</span>
+      </button>
+    ))
 
-  const nextBtn = (handle = null) => (
+  const addBtn = (handle = null, hasNode = false) => (
     <button
       type="button"
       onClick={(e) => toggle(e, handle)}
-      className="flex w-full items-center gap-2 rounded-lg border border-dashed border-border bg-muted px-2.5 py-2 text-left text-xs text-muted-foreground transition hover:border-primary hover:text-foreground"
+      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-background/70 px-2 py-2 text-xs text-muted-foreground transition hover:bg-background hover:text-foreground"
     >
-      <span className="flex h-5 w-5 items-center justify-center rounded bg-background text-sm">＋</span>
-      选择下一个节点
+      <span className="text-sm leading-none">＋</span>
+      {hasNode ? '添加并行节点' : '选择下一个节点'}
     </button>
   )
 
   return (
-    <div className="rounded-md border border-border bg-card p-3">
+    <div className="rounded-lg border border-border bg-card p-3">
       <div className="text-sm font-semibold text-foreground">下一步</div>
-      <div className="mb-2 text-[11px] text-muted-foreground">添加此工作流中的下一个节点</div>
+      <div className="mb-3 text-[11px] text-muted-foreground">添加此工作流程中的下一个节点</div>
 
-      {isCond ? (
-        <div className="flex flex-col gap-2">
-          {outlets.map((o) => (
-            <div key={o.id} className="rounded-lg border border-border p-2">
-              <div className="mb-1.5 text-[11px] font-semibold text-muted-foreground">{o.label}</div>
-              {dsList(o.id)}
-              {nextBtn(o.id)}
-            </div>
-          ))}
+      <div className="flex gap-2.5">
+        {isCond && (
+          <div className="flex flex-col items-center">
+            <span
+              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+              style={{
+                backgroundColor: `${colorOf(node.type)}22`,
+                color: colorOf(node.type),
+              }}
+            >
+              {renderNodeIcon(getNodeDefinition(node.type)?.icon)}
+            </span>
+            <div className="my-1 w-px flex-1 bg-border" />
+          </div>
+        )}
+
+        <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+          {isCond ? (
+            outlets.map((o) => {
+              const ds = downstreamOf(o.id)
+              return (
+                <div key={o.id} className="rounded-xl bg-muted/60 p-2">
+                  <div className="pb-1.5 pl-0.5 text-[11px] font-medium tracking-wide text-muted-foreground">
+                    {o.label}
+                  </div>
+                  {nodeCards(o.id)}
+                  {addBtn(o.id, ds.length > 0)}
+                </div>
+              )
+            })
+          ) : (
+            <>
+              {nodeCards()}
+              {addBtn(null, downstreamOf().length > 0)}
+            </>
+          )}
         </div>
-      ) : (
-        <>
-          {dsList()}
-          {nextBtn()}
-        </>
-      )}
+      </div>
 
       {open && (
         <>
