@@ -115,6 +115,12 @@ def sync_tianqing_software(
     finally:
         db.close()
 
+    # 天擎软件同步成功后，只重洗组件表
+    if any(r.get("status") in ("success", "partial") for r in results):
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(["component"], trigger="tianqing_software", user_id=user_id)
+
     logger.info(
         "天擎组件同步任务完成 results=%s",
         [(r.get("device_id"), r.get("status")) for r in results],

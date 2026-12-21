@@ -17,6 +17,8 @@ from app.tasks.govcloud_sync_tasks import (
     sync_tianqing_endpoints_task,
 )
 from app.tasks.foeye3_asset_tasks import sync_foeye3_assets
+# 四张公共表清洗（Worker 启动时需注册任务名）
+from app.tasks.asset_std_clean_tasks import clean_std_assets_task
 from app.tasks.xdr_taxonomy_tasks import enrich_xdr_threat_taxonomy
 from app.tasks.xdr_related_log_tasks import enrich_xdr_alert_context, fetch_alert_related_log
 from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
@@ -39,6 +41,7 @@ __all__ = [
     "sync_qingteng_hosts_task",
     "sync_tianqing_endpoints_task",
     "sync_foeye3_assets",
+    "clean_std_assets_task",
     "enrich_xdr_threat_taxonomy",
     "enrich_xdr_alert_context",
     "fetch_alert_related_log",

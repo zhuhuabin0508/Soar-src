@@ -111,6 +111,12 @@ def sync_foeye3_assets(
     finally:
         db.close()
 
+    # 测绘一次同步同时写 IP 和端口，成功后只重洗测绘表
+    if any(r.get("status") in ("success", "partial") for r in results):
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(["surface"], trigger="foeye3_assets", user_id=user_id)
+
     logger.info(
         "测绘资产同步任务完成 results=%s",
         [(r.get("device_id"), r.get("status")) for r in results],

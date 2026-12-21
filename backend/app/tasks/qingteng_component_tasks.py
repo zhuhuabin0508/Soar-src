@@ -123,6 +123,12 @@ def sync_qingteng_components(
     finally:
         db.close()
 
+    # 青藤组件同步成功后，只重洗组件表（partial 时成功的模块也已写入原始表）
+    if any(r.get("status") in ("success", "partial") for r in results):
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(["component"], trigger="qingteng_components", user_id=user_id)
+
     logger.info(
         "青藤组件同步任务完成 results=%s",
         [(r.get("device_id"), r.get("status")) for r in results],
@@ -189,6 +195,12 @@ def sync_qingteng_modules(
                 })
     finally:
         db.close()
+
+    # 青藤明细同步成功后，只重洗明细表
+    if any(r.get("status") in ("success", "partial") for r in results):
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(["item"], trigger="qingteng_items", user_id=user_id)
 
     logger.info(
         "青藤资产同步任务完成 results=%s",

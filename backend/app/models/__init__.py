@@ -159,6 +159,7 @@ from app.models.skill import Skill
 from app.models.system_config import SystemConfig
 from app.models.tianqing_endpoint import TianqingEndpointAsset
 from app.models.tianqing_software import TianqingSoftwareAsset
+from app.models.std_asset import StdAssetComponent, StdAssetHost, StdAssetItem, StdAssetSurface
 from app.models.unified_asset import (
     UnifiedAsset,
     UnifiedAssetLink,
@@ -246,6 +247,10 @@ __all__ = [
     "GovCloudNetwork",
     "GovCloudElasticIP",
     "TianqingEndpointAsset",
+    "StdAssetHost",
+    "StdAssetComponent",
+    "StdAssetItem",
+    "StdAssetSurface",
     "UnifiedAsset",
     "UnifiedAssetLink",
     "UnifiedAssetObservation",

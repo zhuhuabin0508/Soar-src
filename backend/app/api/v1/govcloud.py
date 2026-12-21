@@ -2030,6 +2030,10 @@ def sync_qingteng_hosts(
             device_ids=ok_device_ids or None,
             full_snapshot=import_mode == "full" and ok_count == len(devices),
         )
+        # 青藤主机同步成功后，只重洗主机表
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(["host"], trigger="qingteng_hosts", user_id=user.id)
 
     return {
         "success": ok_count == len(results),
@@ -2689,6 +2693,10 @@ def sync_tianqing_endpoints(
             device_ids=ok_device_ids or None,
             full_snapshot=import_mode == "full" and ok_count == len(devices),
         )
+        # 天擎终端同步成功后，只重洗主机表
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(["host"], trigger="tianqing_endpoints", user_id=user.id)
 
     return {
         "success": ok_count == len(results),

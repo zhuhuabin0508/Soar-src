@@ -142,6 +142,13 @@ def sync_jiaotu_assets(
             full_snapshot=mode == "full",
             trigger="after_sync",
         )
+    # 椒图一次同步同时写主机和明细，成功后主机表、组件表、明细表都要重洗
+    if ok_ids:
+        from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+        dispatch_clean_after_sync(
+            ["host", "component", "item"], trigger="jiaotu_assets", user_id=user_id,
+        )
     return {"results": results}
 
 
@@ -294,6 +301,13 @@ def sync_jiaotu_detail_chunk(
                 device_ids=[device_id],
                 full_snapshot=mode == "full",
                 trigger="after_sync",
+            )
+        # 椒图一次同步同时写主机和明细，成功后主机表、组件表、明细表都要重洗
+        if str(final.get("asset_status") or "").lower() == "success":
+            from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+            dispatch_clean_after_sync(
+                ["host", "component", "item"], trigger="jiaotu_assets", user_id=user_id,
             )
         return final
     except Exception as exc:  # noqa: BLE001

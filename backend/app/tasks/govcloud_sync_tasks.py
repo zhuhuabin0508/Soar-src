@@ -71,6 +71,10 @@ def sync_qingteng_hosts_task(
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("青藤异步同步后派发归集失败: %s", exc)
+            # 青藤主机同步成功后，只重洗主机表
+            from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+            dispatch_clean_after_sync(["host"], trigger="qingteng_hosts", user_id=user_id)
 
         return {
             "success": len(ok_ids) == len(results),
@@ -134,6 +138,10 @@ def sync_tianqing_endpoints_task(
                 )
             except Exception as exc:  # noqa: BLE001
                 logger.warning("天擎异步同步后派发归集失败: %s", exc)
+            # 天擎终端同步成功后，只重洗主机表
+            from app.tasks.asset_std_clean_tasks import dispatch_clean_after_sync
+
+            dispatch_clean_after_sync(["host"], trigger="tianqing_endpoints", user_id=user_id)
 
         return {
             "success": len(ok_ids) == len(results),
