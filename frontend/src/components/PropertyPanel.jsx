@@ -1395,6 +1395,61 @@ function ScheduleTriggerForm({ node, setField }) {
   )
 }
 
+// HTTP 键值表格（Dify 风格：表头 键|值，每行两格输入 + 删除，底部 + 添加一行）
+function HttpKVGrid({ value = [], onChange, keyPlaceholder = '键', valuePlaceholder = '值' }) {
+  const rows = Array.isArray(value) ? value : []
+  const updateRow = (idx, patch) => onChange(rows.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
+  const addRow = () => onChange([...rows, { key: '', value: '' }])
+  const removeRow = (idx) => onChange(rows.filter((_, i) => i !== idx))
+  return (
+    <div className="overflow-hidden rounded-lg border border-border">
+      <div className="grid grid-cols-[1fr_1fr_28px] border-b border-border bg-muted/40 text-[11px] text-muted-foreground">
+        <div className="px-2 py-1.5">键</div>
+        <div className="border-l border-border px-2 py-1.5">值</div>
+        <div />
+      </div>
+      {rows.map((row, i) => (
+        <div key={i} className="grid grid-cols-[1fr_1fr_28px] border-b border-border">
+          <input
+            className="h-9 min-w-0 bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
+            placeholder={keyPlaceholder}
+            value={row?.key ?? ''}
+            onChange={(e) => updateRow(i, { key: e.target.value })}
+          />
+          <input
+            className="h-9 min-w-0 border-l border-border bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
+            placeholder={valuePlaceholder}
+            value={row?.value ?? ''}
+            onChange={(e) => updateRow(i, { value: e.target.value })}
+          />
+          <button
+            type="button"
+            onClick={() => removeRow(i)}
+            title="删除"
+            className="flex items-center justify-center text-muted-foreground transition hover:text-destructive"
+          >
+            <Trash2 className="h-3 w-3" />
+          </button>
+        </div>
+      ))}
+      {rows.length === 0 && (
+        <button type="button" onClick={addRow} className="grid w-full grid-cols-[1fr_1fr_28px] text-left">
+          <div className="px-2 py-2 text-xs text-muted-foreground/50">{keyPlaceholder}</div>
+          <div className="border-l border-border px-2 py-2 text-xs text-muted-foreground/50">{valuePlaceholder}</div>
+          <div />
+        </button>
+      )}
+      <button
+        type="button"
+        onClick={addRow}
+        className="flex w-full items-center justify-center gap-1 bg-muted/20 py-1.5 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
+      >
+        ＋ 添加一行
+      </button>
+    </div>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -1410,85 +1465,106 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
 
     // ============ HTTP 请求 ============
     case 'http_request': {
-      const authType = node.data.auth_type
+      const authType = node.data.auth_type || 'none'
+      const bodyType = node.data.body_type || 'none'
+      const bodyRadios = [
+        { value: 'none', label: 'none' },
+        { value: 'form', label: 'form-data' },
+        { value: 'urlencoded', label: 'x-www-form-urlencoded' },
+        { value: 'json', label: 'JSON' },
+        { value: 'raw', label: 'raw' },
+      ]
       return (
         <>
-          <Section title="请求设置">
-            <SelectInput
-              label="Method"
-              value={node.data.method}
-              onChange={setField('method')}
-              options={['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD']}
-            />
-            <TextInput
-              label="URL"
-              value={node.data.url}
-              onChange={setField('url')}
-              placeholder="https://api.example.com/endpoint"
-            />
-          </Section>
+          <Section title="API" hint="请求方法、地址与认证">
+            <div className="flex items-center gap-1.5">
+              <select
+                className={`${inputBaseCls} w-[92px] shrink-0`}
+                value={node.data.method || 'GET'}
+                onChange={(e) => setField('method')(e.target.value)}
+              >
+                {['GET', 'POST', 'PUT', 'DELETE', 'PATCH', 'HEAD'].map((m) => (
+                  <option key={m} value={m}>
+                    {m}
+                  </option>
+                ))}
+              </select>
+              <input
+                className={`${inputBaseCls} min-w-0 flex-1`}
+                placeholder="https://api.example.com/endpoint"
+                value={node.data.url || ''}
+                onChange={(e) => setField('url')(e.target.value)}
+              />
+            </div>
 
-          <Section title="认证 Authentication">
-            <SelectInput
-              label="认证方式"
-              value={authType}
-              onChange={setField('auth_type')}
-              options={[
-                { value: 'none', label: '无' },
-                { value: 'basic', label: 'Basic Auth' },
-                { value: 'api_key', label: 'API Key (Header)' },
-                { value: 'bearer', label: 'Bearer Token' },
-              ]}
-            />
+            <div className="mt-2.5 flex items-center gap-1.5">
+              <span className="shrink-0 text-[11px] text-muted-foreground">认证</span>
+              <select
+                className={`${inputBaseCls} min-w-0 flex-1`}
+                value={authType}
+                onChange={(e) => setField('auth_type')(e.target.value)}
+              >
+                <option value="none">无</option>
+                <option value="basic">Basic Auth</option>
+                <option value="api_key">API Key (Header)</option>
+                <option value="bearer">Bearer Token</option>
+              </select>
+            </div>
             {authType === 'basic' && (
-              <div className="grid grid-cols-2 gap-2">
-                <TextInput label="用户名" value={node.data.auth.username} onChange={setAuth('username')} />
-                <TextInput label="密码" value={node.data.auth.password} onChange={setAuth('password')} />
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <TextInput label="用户名" value={node.data.auth?.username} onChange={setAuth('username')} />
+                <TextInput label="密码" value={node.data.auth?.password} onChange={setAuth('password')} />
               </div>
             )}
             {authType === 'api_key' && (
-              <div className="grid grid-cols-2 gap-2">
-                <TextInput label="Header 名" value={node.data.auth.key_name} onChange={setAuth('key_name')} placeholder="X-API-Key" />
-                <TextInput label="Key 值" value={node.data.auth.key_value} onChange={setAuth('key_value')} />
+              <div className="mt-2 grid grid-cols-2 gap-2">
+                <TextInput label="Header 名" value={node.data.auth?.key_name} onChange={setAuth('key_name')} placeholder="X-API-Key" />
+                <TextInput label="Key 值" value={node.data.auth?.key_value} onChange={setAuth('key_value')} />
               </div>
             )}
             {authType === 'bearer' && (
-              <TextInput label="Token" value={node.data.auth.token} onChange={setAuth('token')} placeholder="Bearer token" />
+              <div className="mt-2">
+                <TextInput label="Token" value={node.data.auth?.token} onChange={setAuth('token')} placeholder="Bearer token" />
+              </div>
             )}
           </Section>
 
           <Section title="Headers">
-            <KeyValueEditor value={node.data.headers} onChange={setField('headers')} keyPlaceholder="Header 名" valuePlaceholder="Header 值" />
+            <HttpKVGrid value={node.data.headers} onChange={setField('headers')} keyPlaceholder="键" valuePlaceholder="值" />
           </Section>
 
-          <Section title="Query Parameters">
-            <KeyValueEditor value={node.data.query_params} onChange={setField('query_params')} keyPlaceholder="参数名" valuePlaceholder="参数值" />
+          <Section title="Params">
+            <HttpKVGrid value={node.data.query_params} onChange={setField('query_params')} keyPlaceholder="键" valuePlaceholder="值" />
           </Section>
 
-          <Section title="请求体 Body">
-            <SelectInput
-              label="Body 类型"
-              value={node.data.body_type}
-              onChange={setField('body_type')}
-              options={[
-                { value: 'none', label: '无' },
-                { value: 'json', label: 'JSON' },
-                { value: 'form', label: 'Form-Data' },
-                { value: 'urlencoded', label: 'x-www-form-urlencoded' },
-                { value: 'raw', label: 'Raw' },
-              ]}
-            />
-            {(node.data.body_type === 'json' || node.data.body_type === 'raw') && (
-              <TextArea
-                label="Body 内容"
-                value={node.data.body_content}
-                onChange={setField('body_content')}
+          <Section title="Body">
+            <div className="grid grid-cols-3 gap-x-2 gap-y-1.5">
+              {bodyRadios.map((o) => (
+                <label key={o.value} className="flex cursor-pointer items-center gap-1.5 text-xs text-foreground">
+                  <input
+                    type="radio"
+                    name={`http-body-type-${node.id}`}
+                    className="h-3.5 w-3.5 accent-primary"
+                    checked={bodyType === o.value}
+                    onChange={() => setField('body_type')(o.value)}
+                  />
+                  <span className="truncate">{o.label}</span>
+                </label>
+              ))}
+            </div>
+            {(bodyType === 'json' || bodyType === 'raw') && (
+              <textarea
+                className={`${inputBaseCls} mt-2 w-full resize-y font-mono`}
                 rows={6}
-                placeholder='{"key": "value"}'
+                placeholder={bodyType === 'json' ? '{\n  "key": "value"\n}' : '请求体内容'}
+                value={node.data.body_content || ''}
+                onChange={(e) => setField('body_content')(e.target.value)}
               />
             )}
-            {(node.data.body_type === 'form' || node.data.body_type === 'urlencoded') && (
-              <KeyValueEditor value={node.data.body_form} onChange={setField('body_form')} keyPlaceholder="字段名" valuePlaceholder="字段值" />
+            {(bodyType === 'form' || bodyType === 'urlencoded') && (
+              <div className="mt-2">
+                <HttpKVGrid value={node.data.body_form} onChange={setField('body_form')} keyPlaceholder="键" valuePlaceholder="值" />
+              </div>
             )}
           </Section>
 
