@@ -14,7 +14,7 @@ import {CompactSelect, AutoGrowTextarea } from '../ui'
 // 使用语义令牌（border-input / bg-background / text-foreground / focus:ring-primary）
 // 明暗主题切换零改动，避免硬编码 gray-* 在亮色主题下不可见
 export const inputBaseCls =
-  'rounded-md border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none transition placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-1 focus:ring-primary'
+  'rounded-lg border border-input bg-background px-2.5 py-1.5 text-sm text-foreground outline-none transition placeholder:text-muted-foreground hover:border-primary/50 focus:border-primary focus:ring-2 focus:ring-primary/25'
 // 完整样式：基础 + w-full，用于独立占满父容器宽度的输入框
 export const inputCls = `${inputBaseCls} w-full`
 export const textareaCls = `${inputCls} resize-y font-mono`
@@ -148,7 +148,7 @@ export function Section({ title, children, hint }) {
     <div className="border-b border-border pb-3 last:border-0">
       <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
         {title}
-        {hint && <InfoTip text={hint} />}
+        <InfoTip text={hint || `${title}：该区块的配置项说明`} />
       </div>
       <div className="flex flex-col gap-2">{children}</div>
     </div>

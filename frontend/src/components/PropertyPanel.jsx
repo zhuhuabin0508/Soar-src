@@ -1913,6 +1913,16 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
 
     // ============ 人工介入 ============
     case 'human_review': {
+      // 超时：数值 + 单位（分钟/小时/天），统一换算成 timeout_hours 供后端使用
+      const unit = node.data.timeout_unit || 'hour'
+      const factor = unit === 'day' ? 24 : unit === 'minute' ? 1 / 60 : 1
+      const tv = node.data.timeout_value != null ? node.data.timeout_value : (node.data.timeout_hours ?? 24)
+      const setTv = (v) =>
+        update(node.id, { timeout_value: v, timeout_unit: unit, timeout_hours: Math.round(v * factor * 1000) / 1000 })
+      const setUnit = (u) => {
+        const f = u === 'day' ? 24 : u === 'minute' ? 1 / 60 : 1
+        update(node.id, { timeout_unit: u, timeout_value: tv, timeout_hours: Math.round(tv * f * 1000) / 1000 })
+      }
       return (
         <>
           <Section title="工单标题">
@@ -1939,13 +1949,38 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
 
           <Section title="审批与超时" hint="审批人 / 超时自动处理 / 多级审批（任一级拒绝即终止）">
             <ApproverPicker label="审批人" value={node.data.approvers || []} onChange={setField('approvers')} />
-            <NumberInput
-              label="超时时间(小时)"
-              value={node.data.timeout_hours ?? 24}
-              onChange={setField('timeout_hours')}
-              min={1}
-              max={720}
-            />
+            <div>
+              <label className="mb-1 block text-xs font-medium text-muted-foreground">超时设置</label>
+              <div className="flex items-center gap-1.5">
+                <input
+                  type="number"
+                  min={1}
+                  className={`${inputBaseCls} w-24`}
+                  value={tv}
+                  onChange={(e) => setTv(Number(e.target.value))}
+                />
+                <div className="flex overflow-hidden rounded-lg border border-border">
+                  {[
+                    { v: 'minute', l: '分钟' },
+                    { v: 'hour', l: '小时' },
+                    { v: 'day', l: '天' },
+                  ].map((o) => (
+                    <button
+                      key={o.v}
+                      type="button"
+                      onClick={() => setUnit(o.v)}
+                      className={`px-2.5 py-1.5 text-xs transition ${
+                        unit === o.v
+                          ? 'bg-primary text-primary-foreground'
+                          : 'text-muted-foreground hover:bg-accent hover:text-foreground'
+                      }`}
+                    >
+                      {o.l}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            </div>
             <SelectInput
               label="超时处理"
               value={node.data.on_timeout || 'approve'}
@@ -3174,7 +3209,13 @@ function PropertyPanel() {
             {/* 节点概要：节点名称直接显示（无框，点击可编辑），描述跟随下方（Dify 风格） */}
             <div className="rounded-md border border-border bg-muted p-3">
               <div className="flex items-center gap-2.5">
-                <span className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground">
+                <span
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md"
+                  style={{
+                    backgroundColor: `${getNodeDefinition(selectedNode.type)?.color || '#6366f1'}22`,
+                    color: getNodeDefinition(selectedNode.type)?.color || '#6366f1',
+                  }}
+                >
                   {renderNodeIcon(getNodeDefinition(selectedNode.type)?.icon)}
                 </span>
                 <div className="min-w-0 flex-1">
@@ -3188,6 +3229,15 @@ function PropertyPanel() {
                     ID: {selectedNode.id} · {selectedNode.type}
                   </div>
                 </div>
+                <button
+                  type="button"
+                  title="试运行此节点"
+                  onClick={handleQuickTest}
+                  disabled={running}
+                  className="flex h-7 w-7 shrink-0 items-center justify-center rounded-md border border-border text-muted-foreground transition hover:border-primary/60 hover:text-primary disabled:opacity-50"
+                >
+                  <Play className="h-3.5 w-3.5" />
+                </button>
               </div>
               <div className="mt-2">
                 <TextInput
