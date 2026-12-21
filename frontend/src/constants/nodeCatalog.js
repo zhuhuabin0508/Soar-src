@@ -521,16 +521,17 @@ export const nodeCatalog = [
   },
   {
     type: 'end',
-    label: '结束',
+    label: '输出',
     icon: 'CircleStop',
     color: '#6b7280',
     category: 'logic',
-    description: '工作流结束节点，标识流程终止',
+    description: '工作流最终输出节点（输出变量交给调用方）',
     defaultData: {
       label: '',
       description: '',
       end_type: 'success',
       remark: '',
+      output_variables: [],
     },
   },
 ]

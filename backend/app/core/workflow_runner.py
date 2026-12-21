@@ -264,6 +264,14 @@ async def _run_subgraph(
                             _rv = _raw_list[_i].get("variable")
                             if _rv:
                                 _item["variable"] = _rv
+        if node_type == "end":
+            _raw_end = (node.get("data") or {}).get("output_variables")
+            if isinstance(_raw_end, list) and isinstance(node_data.get("output_variables"), list):
+                for _i, _item in enumerate(node_data["output_variables"]):
+                    if isinstance(_item, dict) and _i < len(_raw_end) and isinstance(_raw_end[_i], dict):
+                        _rv = _raw_end[_i].get("value")
+                        if _rv is not None:
+                            _item["value"] = _rv
         node_input = _build_node_input(node_type, node_data, ctx, payload)
 
         started_at = beijing_now()
@@ -614,6 +622,7 @@ async def run_workflow(
 
     logs: list[dict[str, Any]] = []
     traces: list[dict[str, Any]] = []
+    end_outputs: dict[str, Any] = {}
 
     # 初始化上下文：注入 payload、工作流级变量、内置上下文变量、环境变量
     ctx: dict[str, Any] = {"payload": payload, "_sub_workflow_depth": sub_workflow_depth}
@@ -766,6 +775,14 @@ async def run_workflow(
                             _rv = _raw_list[_i].get("variable")
                             if _rv:
                                 _item["variable"] = _rv
+        if node_type == "end":
+            _raw_end = (node.get("data") or {}).get("output_variables")
+            if isinstance(_raw_end, list) and isinstance(node_data.get("output_variables"), list):
+                for _i, _item in enumerate(node_data["output_variables"]):
+                    if isinstance(_item, dict) and _i < len(_raw_end) and isinstance(_raw_end[_i], dict):
+                        _rv = _raw_end[_i].get("value")
+                        if _rv is not None:
+                            _item["value"] = _rv
         node_input = _build_node_input(node_type, node_data, ctx, payload)
         # 迭代节点 data_source=input：把直接上游节点的输出塞进 input 键，供节点当作数据源
         if node_type == "iteration" and node_data.get("data_source") == "input":
@@ -828,6 +845,9 @@ async def run_workflow(
             "started_at": started_at.isoformat(),
             "finished_at": finished_at.isoformat(),
         })
+
+        if node_type == "end" and isinstance(output, dict) and isinstance(output.get("outputs"), dict):
+            end_outputs = output["outputs"]
 
         ctx[node_id] = output
 
@@ -892,4 +912,5 @@ async def run_workflow(
         "traces": traces,
         "ctx": _safe_jsonable(ctx),
         "logs": logs,
+        "outputs": end_outputs,
     }

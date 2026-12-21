@@ -1151,14 +1151,38 @@ async def execute_device_action(
 async def execute_end_node(
     node_data: dict, input_data: dict, ctx: dict, log: Callable[[str, str, str], None]
 ) -> dict:
-    """end：工作流结束节点。
-
-    标记工作流正常结束。``end_type`` 可选 success / failed / cancelled。
-    """
+    """end：工作流结束节点；按「输出变量」把指定值整理成 outputs 返回给调用方。"""
     nid = _node_id(node_data)
     end_type = node_data.get("end_type") or "success"
-    log(nid, _INFO, f"工作流结束节点: end_type={end_type}")
-    return {"status": "ended", "end_type": end_type}
+    outputs: dict = {}
+    for item in (node_data.get("output_variables") or []):
+        if not isinstance(item, dict):
+            continue
+        name = str(item.get("name") or "").strip()
+        if not name:
+            continue
+        raw = item.get("value")
+        val = raw
+        if isinstance(raw, str):
+            s = raw.strip()
+            if s.startswith("${") and s.endswith("}"):
+                s = s[2:-1].strip()
+            elif s.startswith("{{") and s.endswith("}}"):
+                s = s[2:-2].strip()
+            if s:
+                got = _resolve_variable(ctx, s)
+                if got is not None:
+                    val = got
+                elif "${" in raw:
+                    try:
+                        from app.core.workflow_runner import resolve_variables as _resolve_tpl
+
+                        val = _resolve_tpl(raw, ctx)
+                    except Exception:  # noqa: BLE001
+                        val = raw
+        outputs[name] = val
+    log(nid, _INFO, f"工作流结束节点: end_type={end_type}, 输出变量={list(outputs.keys())}")
+    return {"status": "ended", "end_type": end_type, "outputs": outputs}
 
 
 async def execute_code_execute(

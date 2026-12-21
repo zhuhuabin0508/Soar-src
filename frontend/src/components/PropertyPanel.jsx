@@ -1460,6 +1460,55 @@ function HttpKVGrid({ value = [], onChange, keyPlaceholder = '键', valuePlaceho
   )
 }
 
+// 结束节点「输出变量」编辑器（Dify 风格：变量名 + 选择变量 + 删除，＋ 添加变量）
+function EndOutputsEditor({ value = [], onChange, currentNodeId }) {
+  const rows = Array.isArray(value) ? value : []
+  const update = (idx, patch) => onChange(rows.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
+  const add = () => onChange([...rows, { name: '', value: '' }])
+  const remove = (idx) => onChange(rows.filter((_, i) => i !== idx))
+  return (
+    <div className="flex flex-col gap-1.5">
+      {rows.map((r, i) => (
+        <div key={i} className="flex items-center gap-1.5">
+          <input
+            className={`${inputBaseCls} w-[96px] shrink-0`}
+            placeholder="变量名"
+            value={r?.name ?? ''}
+            onChange={(e) => update(i, { name: e.target.value })}
+          />
+          <VariablePicker
+            currentNodeId={currentNodeId}
+            align="left"
+            field={{ value: r?.value ?? '', placeholder: '选择要输出的变量' }}
+            onPick={(insert) =>
+              update(i, {
+                value: String(insert || '')
+                  .replace(/^\{\{\s*|\s*\}\}$/g, '')
+                  .replace(/^\$\{\s*|\s*\}$/g, ''),
+              })
+            }
+          />
+          <button
+            type="button"
+            onClick={() => remove(i)}
+            title="删除"
+            className="flex h-8 w-7 shrink-0 items-center justify-center rounded-md text-muted-foreground transition hover:text-destructive"
+          >
+            <Trash2 className="h-3.5 w-3.5" />
+          </button>
+        </div>
+      ))}
+      <button
+        type="button"
+        onClick={add}
+        className="flex w-full items-center justify-center gap-1 rounded-lg border border-dashed border-border py-1.5 text-[11px] text-muted-foreground transition hover:border-primary hover:text-foreground"
+      >
+        ＋ 添加变量
+      </button>
+    </div>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -2319,7 +2368,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
       )
     }
 
-    // ============ 结束节点 ============
+    // ============ 输出（结束节点，可定义输出变量）============
     case 'end': {
       return (
         <>
@@ -2335,19 +2384,22 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               ]}
               hint="标记工作流的最终结局，用于执行追溯与统计。"
             />
-            <TextInput
-              label="备注"
-              value={node.data.remark}
-              onChange={setField('remark')}
-              placeholder="可选备注"
+            <TextInput label="备注" value={node.data.remark} onChange={setField('remark')} placeholder="可选备注" />
+          </Section>
+
+          <Section title="输出变量" hint="工作流结束时交给外部（试运行 / 调用方）的结果：左边写变量名，右边选变量">
+            <EndOutputsEditor
+              value={node.data.output_variables || []}
+              onChange={setField('output_variables')}
+              currentNodeId={node.id}
             />
           </Section>
 
           <Section title="行为说明">
             <div className="rounded-md border border-border bg-muted p-3 text-[11px] leading-relaxed text-muted-foreground">
               <div className="mb-1 text-muted-foreground">运行时行为：</div>
-              <div>· 结束节点无出口，工作流走到此节点即终止</div>
-              <div>· 用于显式标识流程终点，便于可视化与执行追溯</div>
+              <div>· 输出节点无出口，工作流走到此节点即终止</div>
+              <div>· 「输出变量」会在结束时解析并写入执行结果的 outputs</div>
             </div>
           </Section>
         </>

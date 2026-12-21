@@ -840,6 +840,7 @@ async def test_run_workflow(
     status = result.get("status", "success")
     traces = result.get("traces", [])
     logs = result.get("logs", [])
+    workflow_outputs = result.get("outputs", {})
 
     # 写入节点轨迹
     for trace in traces:
@@ -864,7 +865,7 @@ async def test_run_workflow(
 
     execution.status = status
     # 保留 runner 已写入的 run_state（断点续跑依据），避免被覆盖丢掉
-    final_result = {"context": result.get("ctx", {})}
+    final_result = {"context": result.get("ctx", {}), "outputs": workflow_outputs}
     if isinstance(execution.result, dict) and execution.result.get("run_state"):
         final_result["run_state"] = execution.result["run_state"]
     execution.result = final_result
@@ -889,6 +890,7 @@ async def test_run_workflow(
         "status": status,
         "traces": traces,
         "logs": logs,
+        "outputs": workflow_outputs,
     }
 
 
