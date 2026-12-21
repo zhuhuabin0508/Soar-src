@@ -522,8 +522,9 @@ export const nodeCatalog = [
   {
     type: 'end',
     label: '输出',
-    icon: 'LogOut',
+    icon: 'WorkflowEnd',
     color: '#f97316',
+    solid: true,
     category: 'logic',
     description: '工作流最终输出节点（输出变量交给调用方）',
     defaultData: {
