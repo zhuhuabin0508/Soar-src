@@ -1203,6 +1203,133 @@ function ApproverPicker({ label = '审批人', value = [], onChange }) {
   )
 }
 
+// 单个用户下拉（用于 超时升级转交给）
+function UserSelect({ label, value, onChange, placeholder = '请选择…' }) {
+  const [users, setUsers] = useState([])
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const r = await usersApi.options()
+        if (alive) setUsers(Array.isArray(r) ? r : r?.items || [])
+      } catch {
+        /* ignore */
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+  return (
+    <div>
+      {label && <label className="mb-1 block text-xs font-medium text-muted-foreground">{label}</label>}
+      <select className={`${inputBaseCls} w-full`} value={value || ''} onChange={(e) => onChange(e.target.value)}>
+        <option value="">{loading ? '加载中…' : placeholder}</option>
+        {users.map((usr) => (
+          <option key={usr.id} value={usr.username}>
+            {usr.display_name ? `${usr.display_name}（${usr.username}）` : usr.username}
+            {usr.is_active === false ? ' · 已停用' : ''}
+          </option>
+        ))}
+      </select>
+    </div>
+  )
+}
+
+// 多级审批编辑器：每级可选多个审批人（数组），级别顺序即审批顺序
+function ApprovalLevelsEditor({ value = [], onChange }) {
+  const [users, setUsers] = useState([])
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const r = await usersApi.options()
+        if (alive) setUsers(Array.isArray(r) ? r : r?.items || [])
+      } catch {
+        /* ignore */
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+  const levels = Array.isArray(value) ? value : []
+  const setLevel = (li, next) => onChange(levels.map((lv, i) => (i === li ? next : lv)))
+  const addLevel = () => onChange([...levels, ['']])
+  const removeLevel = (li) => onChange(levels.filter((_, i) => i !== li))
+
+  const UserRow = ({ u, li, idx }) => (
+    <div className="flex items-center gap-1.5">
+      <select
+        className={`${inputBaseCls} min-w-0 flex-1`}
+        value={u || ''}
+        onChange={(e) => setLevel(li, levels[li].map((x, i) => (i === idx ? e.target.value : x)))}
+      >
+        <option value="">{loading ? '加载中…' : '请选择审批人…'}</option>
+        {users.map((usr) => (
+          <option key={usr.id} value={usr.username}>
+            {usr.display_name ? `${usr.display_name}（${usr.username}）` : usr.username}
+            {usr.is_active === false ? ' · 已停用' : ''}
+          </option>
+        ))}
+      </select>
+      <button
+        type="button"
+        title="删除审批人"
+        onClick={() => setLevel(li, levels[li].filter((_, i) => i !== idx))}
+        className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+      >
+        <Trash2 className="h-3.5 w-3.5" />
+      </button>
+    </div>
+  )
+
+  return (
+    <div>
+      <label className="mb-1 block text-xs font-medium text-muted-foreground">多级审批（按顺序；不配=单级）</label>
+      <div className="flex flex-col gap-2">
+        {levels.map((lv, li) => (
+          <div key={li} className="rounded-md border border-border bg-secondary/30 p-2">
+            <div className="mb-1 flex items-center justify-between">
+              <span className="text-[11px] font-medium text-muted-foreground">第 {li + 1} 级</span>
+              <button
+                type="button"
+                title="删除这一级"
+                onClick={() => removeLevel(li)}
+                className="rounded px-1 text-[11px] text-muted-foreground hover:text-destructive"
+              >
+                删除本级
+              </button>
+            </div>
+            <div className="flex flex-col gap-1.5">
+              {(Array.isArray(lv) ? lv : []).map((u, idx) => (
+                <UserRow key={idx} u={u} li={li} idx={idx} />
+              ))}
+              <button
+                type="button"
+                onClick={() => setLevel(li, [...(Array.isArray(lv) ? lv : []), ''])}
+                className="btn-secondary btn-sm w-full"
+              >
+                + 添加审批人
+              </button>
+            </div>
+          </div>
+        ))}
+        <button type="button" onClick={addLevel} className="btn-secondary btn-sm w-full">
+          + 添加一级
+        </button>
+      </div>
+      <p className="mt-1 text-[11px] text-muted-foreground">点同意时只认当前那一级的名单（管理员除外）；审批通过后才进入下一级</p>
+    </div>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -1830,28 +1957,8 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 { value: 'escalate', label: 'escalate — 升级' },
               ]}
             />
-            <TextInput
-              label="超时升级转交给（上级）"
-              value={node.data.escalate_to}
-              onChange={setField('escalate_to')}
-              placeholder="上级审批人/角色"
-            />
-            <TextArea
-              label="多级审批（每级一行，填用户名）"
-              rows={3}
-              value={(node.data.approval_levels || [])
-                .map((l) => (l || []).join(','))
-                .join('\n')}
-              onChange={(v) =>
-                setField('approval_levels')(
-                  v
-                    .split('\n')
-                    .map((line) => line.split(',').map((s) => s.trim()).filter(Boolean))
-                    .filter((l) => l.length > 0)
-                )
-              }
-              placeholder={'每级一行，填用户名，如：zhangsan,lisi\nwangwu'}
-            />
+            <UserSelect label="超时升级转交给（上级）" value={node.data.escalate_to} onChange={setField('escalate_to')} placeholder="不升级（留空）" />
+            <ApprovalLevelsEditor value={node.data.approval_levels || []} onChange={setField('approval_levels')} />
           </Section>
 
           <Section title="行为说明">
