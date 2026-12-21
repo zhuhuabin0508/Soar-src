@@ -8,7 +8,7 @@ import {
   Play, Copy, Check, Plus, Trash2, ChevronDown, Variable, Braces, Settings, Search,
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
-import { getNodeDefinition } from '../constants/nodeCatalog'
+import { getNodeDefinition, nodeCatalog } from '../constants/nodeCatalog'
 import { getNodeSchema } from '../constants/nodeSchemas'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { TypeBadge } from './TypeBadge'
@@ -2720,6 +2720,80 @@ function TestNodeResultModal({ open, result, error, onClose }) {
   )
 }
 
+// 「下一步」区块：展示下游节点，并提供「连接已有节点 / 新建节点」下拉
+function NextStepSection({ node }) {
+  const nodes = useWorkflowStore((s) => s.nodes)
+  const edges = useWorkflowStore((s) => s.edges)
+  const addNode = useWorkflowStore((s) => s.addNode)
+  const onConnect = useWorkflowStore((s) => s.onConnect)
+  const setSelectedNode = useWorkflowStore((s) => s.setSelectedNode)
+
+  const labelOf = (n) => n.data?.label || n.data?.name || NODE_TYPE_LABELS[n.type] || n.type
+  const downstream = edges
+    .filter((e) => e.source === node.id)
+    .map((e) => nodes.find((n) => n.id === e.target))
+    .filter(Boolean)
+
+  const onPick = (val) => {
+    if (!val) return
+    if (val.startsWith('node:')) {
+      const tid = val.slice(5)
+      onConnect({ source: node.id, target: tid })
+      setSelectedNode(tid)
+    } else if (val.startsWith('new:')) {
+      const type = val.slice(4)
+      const before = new Set(useWorkflowStore.getState().nodes.map((n) => n.id))
+      const pos = { x: (node.position?.x ?? 0) + 240, y: node.position?.y ?? 0 }
+      addNode(type, pos, null, node.parentId || null)
+      const st = useWorkflowStore.getState()
+      const created = st.nodes.find((n) => !before.has(n.id))
+      if (created) {
+        onConnect({ source: node.id, target: created.id })
+        setSelectedNode(created.id)
+      }
+    }
+  }
+
+  return (
+    <div className="rounded-md border border-border bg-card p-3">
+      <div className="text-sm font-semibold text-foreground">下一步</div>
+      <div className="mb-2 text-[11px] text-muted-foreground">添加此工作流中的下一个节点</div>
+      {downstream.length > 0 && (
+        <div className="mb-2 flex flex-col gap-1">
+          {downstream.map((d) => (
+            <button
+              key={d.id}
+              type="button"
+              onClick={() => setSelectedNode(d.id)}
+              className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs transition hover:bg-accent"
+            >
+              <span className="text-muted-foreground">→</span>
+              <span className="truncate">{labelOf(d)}</span>
+            </button>
+          ))}
+        </div>
+      )}
+      <select value="" onChange={(e) => onPick(e.target.value)} className={inputBaseCls}>
+        <option value="">＋ 选择下一个节点</option>
+        <optgroup label="已有节点">
+          {nodes.filter((n) => n.id !== node.id).map((n) => (
+            <option key={n.id} value={`node:${n.id}`}>
+              {labelOf(n)}（{n.type}）
+            </option>
+          ))}
+        </optgroup>
+        <optgroup label="新建节点">
+          {nodeCatalog.map((d) => (
+            <option key={d.type} value={`new:${d.type}`}>
+              新建 · {d.label}
+            </option>
+          ))}
+        </optgroup>
+      </select>
+    </div>
+  )
+}
+
 // 右侧属性面板
 function PropertyPanel() {
   const selectedNodeId = useWorkflowStore((s) => s.selectedNodeId)
@@ -2941,6 +3015,8 @@ function PropertyPanel() {
 
             {/* 类型对应表单（含各节点专属的输入/输出变量说明） */}
             {renderForm(selectedNode, updateNodeData, toolOptions, toolsList, llmOptions, agentOptions, workflowId)}
+
+            <NextStepSection node={selectedNode} />
 
             {/* 试运行此节点按钮 + 自定义输入入口 */}
             <div className="flex gap-1.5">
