@@ -299,6 +299,28 @@ export function CheckRow({ label, checked, onChange, hint }) {
   )
 }
 
+// 胶囊开关行（Dify 风格：左侧文字+提示，右侧开关）
+export function SwitchRow({ label, checked, onChange, hint, disabled }) {
+  return (
+    <div className="flex items-center justify-between gap-2">
+      <span className="flex items-center gap-1 text-xs font-medium text-muted-foreground">
+        {label}
+        {hint && <InfoTip text={hint} />}
+      </span>
+      <button
+        type="button"
+        role="switch"
+        aria-checked={!!checked}
+        disabled={disabled}
+        onClick={() => onChange(!checked)}
+        className={`relative inline-flex h-5 w-9 shrink-0 items-center rounded-full transition-colors ${checked ? 'bg-primary' : 'bg-secondary'}`}
+      >
+        <span className={`inline-block h-4 w-4 rounded-full bg-white shadow transition-transform ${checked ? 'translate-x-4' : 'translate-x-0.5'}`} />
+      </button>
+    </div>
+  )
+}
+
 // 复选框组（多选工具等）
 export function CheckboxGroup({ label, options, value, onChange, columns = 1 }) {
   const toggle = (v) => {

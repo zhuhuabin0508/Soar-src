@@ -22,6 +22,7 @@ import {
   PromptTextArea,
   FieldWithPicker,
   CheckRow,
+  SwitchRow,
   CheckboxGroup,
   KeyValueEditor,
   TypedParamEditor,
@@ -108,18 +109,20 @@ function CollapsibleSection({ title, children, defaultOpen = false, hint }) {
 // ===== 错误处理配置（共享组件）=====
 // 用于动作节点：ai_agent / llm / http_request / device_action / block_ip / send_notification / tool / code_execute
 // 字段：timeout / retry / retry_interval / on_failure / continue_on_error
-function ErrorHandlingSection({ data, update }) {
+function ErrorHandlingSection({ data, update, showTimeout = true }) {
   const setField = (field) => (value) => update({ [field]: value })
   return (
     <CollapsibleSection title="错误处理">
       <div className="grid grid-cols-3 gap-2">
-        <NumberInput
-          label="超时(秒)"
-          value={data.timeout ?? 30}
-          onChange={setField('timeout')}
-          min={1}
-          max={3600}
-        />
+        {showTimeout && (
+          <NumberInput
+            label="超时(秒)"
+            value={data.timeout ?? 30}
+            onChange={setField('timeout')}
+            min={1}
+            max={3600}
+          />
+        )}
         <NumberInput
           label="重试次数"
           value={data.retry ?? 0}
@@ -1243,33 +1246,20 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 { value: 'base64', label: 'Base64' },
               ]}
             />
-            <CheckRow
-              label="校验 SSL 证书"
+            <SwitchRow
+              label="验证 SSL 证书"
               checked={node.data.ssl_verify !== false}
               onChange={setField('ssl_verify')}
-              hint="关闭后不校验证书（仅内网/测试环境）"
+              hint="关闭后不校验 TLS 证书（仅内网/测试环境用）"
             />
-            <div className="grid grid-cols-3 gap-2">
-              <NumberInput
-                label="连接超时(秒)"
-                value={node.data.timeout_connect ?? 0}
-                onChange={setField('timeout_connect')}
-                min={0}
-                hint="0=用「错误处理」里的总超时"
-              />
-              <NumberInput
-                label="读取超时(秒)"
-                value={node.data.timeout_read ?? 0}
-                onChange={setField('timeout_read')}
-                min={0}
-              />
-              <NumberInput
-                label="写入超时(秒)"
-                value={node.data.timeout_write ?? 0}
-                onChange={setField('timeout_write')}
-                min={0}
-              />
-            </div>
+            <CollapsibleSection title="超时设置" defaultOpen={false}>
+              <div className="grid grid-cols-3 gap-2">
+                <NumberInput label="连接超时(秒)" value={node.data.timeout_connect ?? 0} onChange={setField('timeout_connect')} min={0} />
+                <NumberInput label="读取超时(秒)" value={node.data.timeout_read ?? 0} onChange={setField('timeout_read')} min={0} />
+                <NumberInput label="写入超时(秒)" value={node.data.timeout_write ?? 0} onChange={setField('timeout_write')} min={0} />
+              </div>
+              <p className="text-[11px] text-muted-foreground">填 0 表示沿用默认总超时（{node.data.timeout ?? 30} 秒）</p>
+            </CollapsibleSection>
           </Section>
 
           <Section title="输出变量">
@@ -1280,8 +1270,8 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             ]} />
           </Section>
 
-          {/* 错误处理折叠面板：超时 / 重试 / 失败策略 */}
-          <ErrorHandlingSection data={node.data} update={(patch) => update(node.id, patch)} />
+          {/* 错误处理折叠面板：重试 / 失败策略（超时改由上方「超时设置」统一配置） */}
+          <ErrorHandlingSection data={node.data} update={(patch) => update(node.id, patch)} showTimeout={false} />
         </>
       )
     }
