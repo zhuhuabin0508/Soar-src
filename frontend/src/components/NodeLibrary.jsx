@@ -86,6 +86,11 @@ function renderIcon(iconName, className = 'h-5 w-5') {
   return <Icon className={className} />
 }
 
+// 对外暴露图标渲染（属性面板「下一步」选择器复用）
+export function NodeIcon({ icon, className = 'h-4 w-4' }) {
+  return renderIcon(icon, className)
+}
+
 // 工具节点卡片的固定展示色
 const TOOL_COLOR = '#14b8a6'
 // 收藏星标的金色

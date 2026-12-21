@@ -8,7 +8,8 @@ import {
   Play, Copy, Check, Plus, Trash2, ChevronDown, Variable, Braces, Settings, Search,
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
-import { getNodeDefinition, nodeCatalog } from '../constants/nodeCatalog'
+import { getNodeDefinition, nodeCatalog, NODE_CATEGORIES } from '../constants/nodeCatalog'
+import { NodeIcon } from './NodeLibrary'
 import { getNodeSchema } from '../constants/nodeSchemas'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { TypeBadge } from './TypeBadge'
@@ -2720,7 +2721,7 @@ function TestNodeResultModal({ open, result, error, onClose }) {
   )
 }
 
-// 「下一步」区块：展示下游节点，并提供「连接已有节点 / 新建节点」下拉
+// 「下一步」区块：Dify 风格弹层选择器（搜索 + 按分类的图标列表）
 function NextStepSection({ node }) {
   const nodes = useWorkflowStore((s) => s.nodes)
   const edges = useWorkflowStore((s) => s.edges)
@@ -2728,36 +2729,60 @@ function NextStepSection({ node }) {
   const onConnect = useWorkflowStore((s) => s.onConnect)
   const setSelectedNode = useWorkflowStore((s) => s.setSelectedNode)
 
+  const [open, setOpen] = useState(false)
+  const [q, setQ] = useState('')
+  const [pos, setPos] = useState({ left: 0, top: 0, width: 320 })
+  const btnRef = useRef(null)
+
   const labelOf = (n) => n.data?.label || n.data?.name || NODE_TYPE_LABELS[n.type] || n.type
   const downstream = edges
     .filter((e) => e.source === node.id)
     .map((e) => nodes.find((n) => n.id === e.target))
     .filter(Boolean)
 
-  const onPick = (val) => {
-    if (!val) return
-    if (val.startsWith('node:')) {
-      const tid = val.slice(5)
-      onConnect({ source: node.id, target: tid })
-      setSelectedNode(tid)
-    } else if (val.startsWith('new:')) {
-      const type = val.slice(4)
-      const before = new Set(useWorkflowStore.getState().nodes.map((n) => n.id))
-      const pos = { x: (node.position?.x ?? 0) + 240, y: node.position?.y ?? 0 }
-      addNode(type, pos, null, node.parentId || null)
-      const st = useWorkflowStore.getState()
-      const created = st.nodes.find((n) => !before.has(n.id))
-      if (created) {
-        onConnect({ source: node.id, target: created.id })
-        setSelectedNode(created.id)
-      }
+  const toggle = () => {
+    if (!open && btnRef.current) {
+      const r = btnRef.current.getBoundingClientRect()
+      const width = Math.min(360, Math.max(300, r.width))
+      const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8))
+      const estH = 420
+      const top = r.bottom + 6 + estH > window.innerHeight ? Math.max(8, r.top - estH - 6) : r.bottom + 6
+      setPos({ left, top, width })
     }
+    setQ('')
+    setOpen((o) => !o)
   }
+
+  const createAndConnect = (type) => {
+    const before = new Set(useWorkflowStore.getState().nodes.map((n) => n.id))
+    const p = { x: (node.position?.x ?? 0) + 240, y: node.position?.y ?? 0 }
+    addNode(type, p, null, node.parentId || null)
+    const st = useWorkflowStore.getState()
+    const created = st.nodes.find((n) => !before.has(n.id))
+    if (created) {
+      onConnect({ source: node.id, target: created.id })
+      setSelectedNode(created.id)
+    }
+    setOpen(false)
+  }
+
+  const connectExisting = (tid) => {
+    onConnect({ source: node.id, target: tid })
+    setSelectedNode(tid)
+    setOpen(false)
+  }
+
+  const kw = q.trim().toLowerCase()
+  const matchType = (d) => !kw || `${d.label} ${d.type} ${d.description || ''}`.toLowerCase().includes(kw)
+  const otherNodes = nodes.filter(
+    (n) => n.id !== node.id && (!kw || labelOf(n).toLowerCase().includes(kw))
+  )
 
   return (
     <div className="rounded-md border border-border bg-card p-3">
       <div className="text-sm font-semibold text-foreground">下一步</div>
       <div className="mb-2 text-[11px] text-muted-foreground">添加此工作流中的下一个节点</div>
+
       {downstream.length > 0 && (
         <div className="mb-2 flex flex-col gap-1">
           {downstream.map((d) => (
@@ -2773,23 +2798,82 @@ function NextStepSection({ node }) {
           ))}
         </div>
       )}
-      <select value="" onChange={(e) => onPick(e.target.value)} className={inputBaseCls}>
-        <option value="">＋ 选择下一个节点</option>
-        <optgroup label="已有节点">
-          {nodes.filter((n) => n.id !== node.id).map((n) => (
-            <option key={n.id} value={`node:${n.id}`}>
-              {labelOf(n)}（{n.type}）
-            </option>
-          ))}
-        </optgroup>
-        <optgroup label="新建节点">
-          {nodeCatalog.map((d) => (
-            <option key={d.type} value={`new:${d.type}`}>
-              新建 · {d.label}
-            </option>
-          ))}
-        </optgroup>
-      </select>
+
+      <button
+        ref={btnRef}
+        type="button"
+        onClick={toggle}
+        className="flex w-full items-center gap-2 rounded-lg border border-dashed border-border bg-muted px-2.5 py-2 text-left text-xs text-muted-foreground transition hover:border-primary/60 hover:text-foreground"
+      >
+        <span className="flex h-5 w-5 items-center justify-center rounded bg-background text-sm">＋</span>
+        选择下一个节点
+      </button>
+
+      {open && (
+        <>
+          <div className="fixed inset-0 z-[9998]" onClick={() => setOpen(false)} />
+          <div
+            className="fixed z-[9999] flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
+            style={{ left: pos.left, top: pos.top, width: pos.width, maxHeight: 420 }}
+          >
+            <div className="shrink-0 border-b border-border p-2">
+              <input
+                autoFocus
+                className={inputBaseCls}
+                placeholder="搜索节点、Agent、人工、知识库…"
+                value={q}
+                onChange={(e) => setQ(e.target.value)}
+              />
+            </div>
+            <div className="min-h-0 flex-1 overflow-y-auto p-1">
+              {otherNodes.length > 0 && (
+                <div className="mb-1">
+                  <div className="px-2 pb-1 pt-1.5 text-[11px] text-muted-foreground">已有节点</div>
+                  {otherNodes.map((n) => (
+                    <button
+                      key={n.id}
+                      type="button"
+                      onClick={() => connectExisting(n.id)}
+                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent"
+                    >
+                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
+                        <NodeIcon icon={getNodeDefinition(n.type)?.icon} className="h-3.5 w-3.5" />
+                      </span>
+                      <span className="truncate">{labelOf(n)}</span>
+                    </button>
+                  ))}
+                </div>
+              )}
+              {NODE_CATEGORIES.map((cat) => {
+                const items = nodeCatalog.filter((d) => d.category === cat.key && matchType(d))
+                if (items.length === 0) return null
+                return (
+                  <div key={cat.key}>
+                    <div className="px-2 pb-1 pt-1.5 text-[11px] text-muted-foreground">{cat.label}</div>
+                    {items.map((d) => (
+                      <button
+                        key={d.type}
+                        type="button"
+                        onClick={() => createAndConnect(d.type)}
+                        title={d.description}
+                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent"
+                      >
+                        <span
+                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
+                          style={{ backgroundColor: `${d.color}1f`, color: d.color }}
+                        >
+                          <NodeIcon icon={d.icon} className="h-3.5 w-3.5" />
+                        </span>
+                        <span className="truncate">{d.label}</span>
+                      </button>
+                    ))}
+                  </div>
+                )
+              })}
+            </div>
+          </div>
+        </>
+      )}
     </div>
   )
 }
