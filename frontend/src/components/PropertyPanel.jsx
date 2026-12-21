@@ -3,7 +3,7 @@ import {
   Paperclip,
   Wrench,
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
-  User, Code2, Repeat, RefreshCw, CircleStop,
+  User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
   AlertTriangle,
   Play, Copy, Check, Plus, Trash2, ChevronDown, Variable, Braces, Settings, Search,
 } from 'lucide-react'
@@ -42,7 +42,7 @@ import { CompactSelect } from './ui'
 // 节点图标名 → lucide 组件映射（nodeCatalog.icon 存的是组件名字符串）
 const ICON_MAP = {
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
-  Wrench, User, Code2, Repeat, RefreshCw, CircleStop,
+  Wrench, User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
 }
 
 // 根据 icon 字段渲染 lucide 图标，未命中时回退到 Wrench
@@ -2384,7 +2384,6 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               ]}
               hint="标记工作流的最终结局，用于执行追溯与统计。"
             />
-            <TextInput label="备注" value={node.data.remark} onChange={setField('remark')} placeholder="可选备注" />
           </Section>
 
           <Section title="输出变量" hint="工作流结束时交给外部（试运行 / 调用方）的结果：左边写变量名，右边选变量">

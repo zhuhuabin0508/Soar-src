@@ -4,7 +4,7 @@ import { Handle, Position, NodeToolbar, NodeResizer } from 'reactflow'
 import {
   Wrench, Pencil, Copy, Loader2, Play, X,
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
-  User, Code2, Repeat, RefreshCw, CircleStop,
+  User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
   Clock, Radio, Hand, Hourglass, GitMerge, Box, ScanSearch, Braces,
   Variable, StickyNote, SquareStack, FileText, AlertTriangle, Plus,
 } from 'lucide-react'
@@ -17,7 +17,7 @@ import { Modal } from '../Dialog'
 // 节点图标名 → lucide 组件映射（nodeCatalog.icon 存的是组件名字符串）
 const ICON_MAP = {
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
-  Wrench, User, Code2, Repeat, RefreshCw, CircleStop,
+  Wrench, User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
   Clock, Radio, Hand, Hourglass, GitMerge, Box, ScanSearch, Braces,
   Variable, StickyNote, SquareStack, FileText,
 }

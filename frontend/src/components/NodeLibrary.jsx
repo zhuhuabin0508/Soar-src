@@ -40,6 +40,7 @@ import {
   FileText,
   SquareStack,
   CircleStop,
+  LogOut,
 } from 'lucide-react'
 import { NODE_CATEGORIES, nodeCatalog, isNodeBackendReady } from '../constants/nodeCatalog'
 import { tools as toolsApi } from '../api/client'
@@ -78,6 +79,7 @@ const ICON_MAP = {
   FileText,
   SquareStack,
   CircleStop,
+  LogOut,
 }
 
 // 根据 icon 字段渲染 lucide 图标，未命中时回退到 Wrench

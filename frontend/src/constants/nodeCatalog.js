@@ -522,8 +522,8 @@ export const nodeCatalog = [
   {
     type: 'end',
     label: '输出',
-    icon: 'CircleStop',
-    color: '#6b7280',
+    icon: 'LogOut',
+    color: '#f97316',
     category: 'logic',
     description: '工作流最终输出节点（输出变量交给调用方）',
     defaultData: {
