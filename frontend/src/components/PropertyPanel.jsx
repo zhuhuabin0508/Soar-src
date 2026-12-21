@@ -2990,7 +2990,7 @@ function TestNodeResultModal({ open, result, error, onClose }) {
   )
 }
 
-// 「下一步」区块：Dify 风格弹层选择器（搜索 + 按分类的图标列表）
+// 「下一步」区块：Dify 风格弹层选择器；条件分支节点按分支（IF/ELSE 或 switch 各分支）分开
 function NextStepSection({ node }) {
   const nodes = useWorkflowStore((s) => s.nodes)
   const edges = useWorkflowStore((s) => s.edges)
@@ -3000,27 +3000,43 @@ function NextStepSection({ node }) {
 
   const [open, setOpen] = useState(false)
   const [pos, setPos] = useState({ left: 0, top: 0, width: 320 })
-  const btnRef = useRef(null)
+  const [activeHandle, setActiveHandle] = useState(null)
 
   const labelOf = (n) => n.data?.label || n.data?.name || NODE_TYPE_LABELS[n.type] || n.type
-  const downstream = edges
-    .filter((e) => e.source === node.id)
-    .map((e) => nodes.find((n) => n.id === e.target))
-    .filter(Boolean)
 
-  const toggle = () => {
-    if (!open && btnRef.current) {
-      const r = btnRef.current.getBoundingClientRect()
+  const isCond = node.type === 'condition_branch'
+  const outlets = isCond
+    ? node.data?.mode === 'switch'
+      ? [
+          ...(node.data?.cases || []).map((c, i) => ({ id: `br_${i}`, label: c.label || `分支${i + 1}` })),
+          { id: 'default', label: '默认' },
+        ]
+      : [
+          { id: 'true', label: `IF · ${node.data?.true_label || '是'}` },
+          { id: 'false', label: `ELSE · ${node.data?.false_label || '否'}` },
+        ]
+    : null
+
+  const downstreamOf = (handle = null) =>
+    edges
+      .filter((e) => e.source === node.id && (handle === null || (e.sourceHandle || '') === handle))
+      .map((e) => nodes.find((n) => n.id === e.target))
+      .filter(Boolean)
+
+  const toggle = (e, handle = null) => {
+    const el = e?.currentTarget
+    if (!open && el) {
+      const r = el.getBoundingClientRect()
       const width = Math.min(360, Math.max(300, r.width))
       const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8))
       const estH = 480
       const top = r.bottom + 6 + estH > window.innerHeight ? Math.max(8, r.top - estH - 6) : r.bottom + 6
       setPos({ left, top, width })
     }
+    setActiveHandle(handle)
     setOpen((o) => !o)
   }
 
-  // 节点库点击：节点直接新建；工具带 tool_name 预设
   const handlePick = (type, toolName) => {
     const preset = toolName ? { tool_name: toolName } : null
     createAndConnect(type, preset)
@@ -3033,42 +3049,66 @@ function NextStepSection({ node }) {
     const st = useWorkflowStore.getState()
     const created = st.nodes.find((n) => !before.has(n.id))
     if (created) {
-      onConnect({ source: node.id, target: created.id })
+      const conn = { source: node.id, target: created.id }
+      if (activeHandle) conn.sourceHandle = activeHandle
+      onConnect(conn)
       setSelectedNode(created.id)
     }
     setOpen(false)
   }
+
+  const dsList = (handle = null) => {
+    const ds = downstreamOf(handle)
+    if (ds.length === 0) return null
+    return (
+      <div className="mb-2 flex flex-col gap-1">
+        {ds.map((d) => (
+          <button
+            key={d.id}
+            type="button"
+            onClick={() => setSelectedNode(d.id)}
+            className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs transition hover:bg-accent"
+          >
+            <span className="text-muted-foreground">→</span>
+            <span className="truncate">{labelOf(d)}</span>
+          </button>
+        ))}
+      </div>
+    )
+  }
+
+  const nextBtn = (handle = null) => (
+    <button
+      type="button"
+      onClick={(e) => toggle(e, handle)}
+      className="flex w-full items-center gap-2 rounded-lg border border-dashed border-border bg-muted px-2.5 py-2 text-left text-xs text-muted-foreground transition hover:border-primary hover:text-foreground"
+    >
+      <span className="flex h-5 w-5 items-center justify-center rounded bg-background text-sm">＋</span>
+      选择下一个节点
+    </button>
+  )
 
   return (
     <div className="rounded-md border border-border bg-card p-3">
       <div className="text-sm font-semibold text-foreground">下一步</div>
       <div className="mb-2 text-[11px] text-muted-foreground">添加此工作流中的下一个节点</div>
 
-      {downstream.length > 0 && (
-        <div className="mb-2 flex flex-col gap-1">
-          {downstream.map((d) => (
-            <button
-              key={d.id}
-              type="button"
-              onClick={() => setSelectedNode(d.id)}
-              className="flex items-center gap-2 rounded-md border border-border px-2 py-1.5 text-left text-xs transition hover:bg-accent"
-            >
-              <span className="text-muted-foreground">→</span>
-              <span className="truncate">{labelOf(d)}</span>
-            </button>
+      {isCond ? (
+        <div className="flex flex-col gap-2">
+          {outlets.map((o) => (
+            <div key={o.id} className="rounded-lg border border-border p-2">
+              <div className="mb-1.5 text-[11px] font-semibold text-muted-foreground">{o.label}</div>
+              {dsList(o.id)}
+              {nextBtn(o.id)}
+            </div>
           ))}
         </div>
+      ) : (
+        <>
+          {dsList()}
+          {nextBtn()}
+        </>
       )}
-
-      <button
-        ref={btnRef}
-        type="button"
-        onClick={toggle}
-        className="flex w-full items-center gap-2 rounded-lg border border-dashed border-border bg-muted px-2.5 py-2 text-left text-xs text-muted-foreground transition hover:border-primary/60 hover:text-foreground"
-      >
-        <span className="flex h-5 w-5 items-center justify-center rounded bg-background text-sm">＋</span>
-        选择下一个节点
-      </button>
 
       {open && (
         <>
