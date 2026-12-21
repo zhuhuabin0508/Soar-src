@@ -172,7 +172,7 @@ function buildVariableTree(currentNodeId, nodes, edges, variables) {
 
 // 树节点：可展开/折叠，子项点击插入变量引用
 function TreeNode({ node, onPick, filter }) {
-  const [open, setOpen] = useState(false)
+  const [open, setOpen] = useState(true)
   const filterLower = (filter || '').toLowerCase()
   const matchFilter = (text) =>
     !filterLower || String(text).toLowerCase().includes(filterLower)
