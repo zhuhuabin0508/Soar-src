@@ -3250,20 +3250,18 @@ function NextStepSection({ node }) {
       <div className="mb-3 text-[11px] text-muted-foreground">添加此工作流程中的下一个节点</div>
 
       <div className="flex gap-2.5">
-        {isCond && (
-          <div className="flex flex-col items-center">
-            <span
-              className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-              style={{
-                backgroundColor: `${colorOf(node.type)}22`,
-                color: colorOf(node.type),
-              }}
-            >
-              {renderNodeIcon(getNodeDefinition(node.type)?.icon)}
-            </span>
-            <div className="my-1 w-px flex-1 bg-border" />
-          </div>
-        )}
+        <div className="flex flex-col items-center">
+          <span
+            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+            style={{
+              backgroundColor: `${colorOf(node.type)}22`,
+              color: colorOf(node.type),
+            }}
+          >
+            {renderNodeIcon(getNodeDefinition(node.type)?.icon)}
+          </span>
+          <div className="my-1 w-px flex-1 bg-border" />
+        </div>
 
         <div className="flex min-w-0 flex-1 flex-col gap-2.5">
           {isCond ? (
@@ -3280,10 +3278,10 @@ function NextStepSection({ node }) {
               )
             })
           ) : (
-            <>
+            <div className="rounded-xl bg-muted/60 p-2">
               {nodeCards()}
               {addBtn(null, downstreamOf().length > 0)}
-            </>
+            </div>
           )}
         </div>
       </div>
