@@ -532,6 +532,9 @@ export const workflows = {
       method: 'POST',
       body: { graph_config: graphConfig },
     }),
+  // 定时触发器：计算 Cron 接下来几次执行时间
+  cronPreview: (cron, timezone) =>
+    request('/workflows/cron-preview', { method: 'POST', body: { cron, timezone, count: 5 } }),
   // 重置 webhook 密钥：返回 { webhook_secret }
   resetSecret: (id) => request(`/workflows/${id}/reset-secret`, { method: 'POST' }),
   // 工作流版本管理

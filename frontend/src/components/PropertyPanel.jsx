@@ -1326,6 +1326,75 @@ function ApprovalLevelsEditor({ value = [], onChange }) {
   )
 }
 
+// 定时触发器表单：Cron + 时区 + 「接下来 5 次执行时间」实时预览
+function ScheduleTriggerForm({ node, setField }) {
+  const cron = node.data?.cron || ''
+  const timezone = node.data?.timezone || 'Asia/Shanghai'
+  const [runs, setRuns] = useState([])
+  const [err, setErr] = useState('')
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    let alive = true
+    setLoading(true)
+    const t = setTimeout(async () => {
+      try {
+        const r = await workflowsApi.cronPreview(cron, timezone)
+        if (!alive) return
+        if (r && r.valid) {
+          setRuns(r.next_runs || [])
+          setErr('')
+        } else {
+          setRuns([])
+          setErr((r && r.error) || 'Cron 表达式无效')
+        }
+      } catch (e) {
+        if (alive) {
+          setRuns([])
+          setErr('计算失败：' + (e?.message || e))
+        }
+      } finally {
+        if (alive) setLoading(false)
+      }
+    }, 300)
+    return () => {
+      alive = false
+      clearTimeout(t)
+    }
+  }, [cron, timezone])
+  return (
+    <>
+      <Section title="定时触发">
+        <TextInput
+          label="Cron 表达式"
+          value={cron}
+          onChange={setField('cron')}
+          placeholder="0 * * * *"
+          hint="5 段：分 时 日 月 周，例：0 */2 * * * 每 2 小时整点"
+        />
+        <TextInput label="时区" value={timezone} onChange={setField('timezone')} placeholder="Asia/Shanghai" />
+      </Section>
+      <Section title="接下来 5 次执行时间" hint="根据 Cron 表达式实时计算">
+        <div className="rounded-lg border border-border bg-muted/50 px-3 py-2">
+          {loading ? (
+            <div className="text-xs text-muted-foreground">计算中…</div>
+          ) : err ? (
+            <div className="text-xs text-destructive">{err}</div>
+          ) : runs.length === 0 ? (
+            <div className="text-xs text-muted-foreground">暂无</div>
+          ) : (
+            runs.map((r, i) => (
+              <div key={i} className="flex items-center gap-3 py-0.5 font-mono text-xs">
+                <span className="text-muted-foreground">{String(i + 1).padStart(2, '0')}</span>
+                <span>{r}</span>
+              </div>
+            ))
+          )}
+        </div>
+      </Section>
+    </>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -1650,6 +1719,11 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           <ErrorHandlingSection data={node.data} update={(patch) => update(node.id, patch)} />
         </>
       )
+    }
+
+    // ============ 定时触发（Cron + 接下来 5 次执行时间预览）============
+    case 'schedule_trigger': {
+      return <ScheduleTriggerForm node={node} setField={setField} />
     }
 
     // ============ 条件分支（可视化增强：规则积木 + AND/OR + 变量选择器 + 表达式预览）============

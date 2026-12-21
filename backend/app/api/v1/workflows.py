@@ -377,6 +377,40 @@ def validate_workflow_endpoint(body: ValidateRequest) -> dict:
     return validate_workflow(body.graph_config)
 
 
+class CronPreviewRequest(BaseModel):
+    cron: str = ""
+    timezone: str = "Asia/Shanghai"
+    count: int = 5
+
+
+@router.post("/cron-preview", dependencies=[Depends(_WF_VIEW)])
+def cron_preview(body: CronPreviewRequest) -> dict:
+    """计算 Cron 表达式接下来的 N 次执行时间（按给定时区），供定时触发器节点实时预览。"""
+    from croniter import croniter
+    from datetime import datetime as _dt
+    from zoneinfo import ZoneInfo
+
+    tzname = (body.timezone or "Asia/Shanghai").strip() or "Asia/Shanghai"
+    expr = (body.cron or "").strip()
+    if not expr or not croniter.is_valid(expr):
+        return {"valid": False, "next_runs": [], "error": "Cron 表达式无效（5 段：分 时 日 月 周）"}
+    try:
+        tz = ZoneInfo(tzname)
+    except Exception:  # noqa: BLE001
+        return {"valid": False, "next_runs": [], "error": f"时区无效: {tzname}"}
+    try:
+        n = max(1, min(int(body.count or 5), 20))
+        it = croniter(expr, _dt.now(tz))
+        runs = []
+        for _ in range(n):
+            dt = it.get_next(_dt)
+            off = int(dt.utcoffset().total_seconds() // 3600)
+            runs.append(dt.strftime("%Y-%m-%d %H:%M") + f" (UTC{off:+d})")
+        return {"valid": True, "next_runs": runs, "error": ""}
+    except Exception as exc:  # noqa: BLE001
+        return {"valid": False, "next_runs": [], "error": str(exc)}
+
+
 class DraftGenerateRequest(BaseModel):
     description: str = Field(..., min_length=1, description="自然语言描述")
 
