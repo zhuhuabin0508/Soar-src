@@ -3237,11 +3237,21 @@ function NextStepSection({ node }) {
     <button
       type="button"
       onClick={(e) => toggle(e, handle)}
-      className="flex w-full items-center justify-center gap-1.5 rounded-lg bg-background/70 px-2 py-2 text-xs text-muted-foreground transition hover:bg-background hover:text-foreground"
+      className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-background/40 px-2 py-2 text-xs text-muted-foreground transition hover:border-primary hover:text-foreground"
     >
-      <span className="text-sm leading-none">＋</span>
+      <span className="flex h-5 w-5 items-center justify-center rounded-md bg-background text-sm leading-none">＋</span>
       {hasNode ? '添加并行节点' : '选择下一个节点'}
     </button>
+  )
+
+  // 当前节点的彩色图标徽章
+  const selfIcon = (
+    <span
+      className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
+      style={{ backgroundColor: `${colorOf(node.type)}22`, color: colorOf(node.type) }}
+    >
+      {renderNodeIcon(getNodeDefinition(node.type)?.icon)}
+    </span>
   )
 
   return (
@@ -3249,26 +3259,17 @@ function NextStepSection({ node }) {
       <div className="text-sm font-semibold text-foreground">下一步</div>
       <div className="mb-3 text-[11px] text-muted-foreground">添加此工作流程中的下一个节点</div>
 
-      <div className="flex gap-2.5">
-        <div className="flex flex-col items-center">
-          <span
-            className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg"
-            style={{
-              backgroundColor: `${colorOf(node.type)}22`,
-              color: colorOf(node.type),
-            }}
-          >
-            {renderNodeIcon(getNodeDefinition(node.type)?.icon)}
-          </span>
-          <div className="my-1 w-px flex-1 bg-border" />
-        </div>
-
-        <div className="flex min-w-0 flex-1 flex-col gap-2.5">
-          {isCond ? (
-            outlets.map((o) => {
+      {isCond ? (
+        <div className="flex gap-2.5">
+          <div className="flex flex-col items-center">
+            {selfIcon}
+            <div className="my-1 w-px flex-1 bg-border" />
+          </div>
+          <div className="flex min-w-0 flex-1 flex-col gap-2.5">
+            {outlets.map((o) => {
               const ds = downstreamOf(o.id)
               return (
-                <div key={o.id} className="rounded-xl bg-muted/60 p-2">
+                <div key={o.id} className="rounded-xl border border-border bg-muted/40 p-2">
                   <div className="pb-1.5 pl-0.5 text-[11px] font-medium tracking-wide text-muted-foreground">
                     {o.label}
                   </div>
@@ -3276,15 +3277,21 @@ function NextStepSection({ node }) {
                   {addBtn(o.id, ds.length > 0)}
                 </div>
               )
-            })
-          ) : (
-            <div className="rounded-xl bg-muted/60 p-2">
-              {nodeCards()}
-              {addBtn(null, downstreamOf().length > 0)}
-            </div>
-          )}
+            })}
+          </div>
         </div>
-      </div>
+      ) : (
+        <div className="flex items-start">
+          <div className="flex h-9 items-center">
+            {selfIcon}
+            <div className="h-px w-2 shrink-0 bg-border" />
+          </div>
+          <div className="min-w-0 flex-1 rounded-xl border border-border bg-muted/40 p-2">
+            {nodeCards()}
+            {addBtn(null, downstreamOf().length > 0)}
+          </div>
+        </div>
+      )}
 
       {open && (
         <>
