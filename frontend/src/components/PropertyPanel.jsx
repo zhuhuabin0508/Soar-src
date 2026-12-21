@@ -14,6 +14,7 @@ import { getNodeSchema } from '../constants/nodeSchemas'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { TypeBadge } from './TypeBadge'
 import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi, knowledgeBases } from '../api/client'
+import { usersApi } from '../api/users'
 import {
   Section,
   TextInput,
@@ -1139,6 +1140,69 @@ function renderSchemaFields(schema, node, setField) {
   )
 }
 
+// 审批人选择器：可添加多行，从平台用户里选（对齐 Dify）
+function ApproverPicker({ label = '审批人', value = [], onChange }) {
+  const [users, setUsers] = useState([])
+  const [loading, setLoading] = useState(true)
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const r = await usersApi.options()
+        if (alive) setUsers(Array.isArray(r) ? r : r?.items || [])
+      } catch {
+        /* ignore */
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+  const list = Array.isArray(value) ? value : []
+  const update = (idx, v) => onChange(list.map((x, i) => (i === idx ? v : x)))
+  const remove = (idx) => onChange(list.filter((_, i) => i !== idx))
+  const add = () => onChange([...list, ''])
+
+  return (
+    <div>
+      <label className="mb-1 block text-xs font-medium text-muted-foreground">{label}</label>
+      <div className="flex flex-col gap-1.5">
+        {list.map((u, idx) => (
+          <div key={idx} className="flex items-center gap-1.5">
+            <select
+              className={`${inputBaseCls} min-w-0 flex-1`}
+              value={u || ''}
+              onChange={(e) => update(idx, e.target.value)}
+            >
+              <option value="">{loading ? '加载中…' : '请选择审批人…'}</option>
+              {users.map((usr) => (
+                <option key={usr.id} value={usr.username}>
+                  {usr.display_name ? `${usr.display_name}（${usr.username}）` : usr.username}
+                  {usr.is_active === false ? ' · 已停用' : ''}
+                </option>
+              ))}
+            </select>
+            <button
+              type="button"
+              title="删除"
+              onClick={() => remove(idx)}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ))}
+        <button type="button" onClick={add} className="btn-secondary btn-sm w-full">
+          + 添加审批人
+        </button>
+      </div>
+      <p className="mt-1 text-[11px] text-muted-foreground">只允许名单里的人在工作台点同意/拒绝（管理员除外）</p>
+    </div>
+  )
+}
+
 function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptions, workflowId) {
   // setField：更新节点 data 上的某个字段
   const setField = (field) => (value) => update(node.id, { [field]: value })
@@ -1747,14 +1811,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           </Section>
 
           <Section title="审批与超时" hint="审批人 / 超时自动处理 / 多级审批（任一级拒绝即终止）">
-            <TextInput
-              label="审批人（逗号分隔）"
-              value={(node.data.approvers || []).join(',')}
-              onChange={(v) =>
-                setField('approvers')(v.split(',').map((s) => s.trim()).filter(Boolean))
-              }
-              placeholder="张三,李四"
-            />
+            <ApproverPicker label="审批人" value={node.data.approvers || []} onChange={setField('approvers')} />
             <NumberInput
               label="超时时间(小时)"
               value={node.data.timeout_hours ?? 24}
@@ -1780,7 +1837,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               placeholder="上级审批人/角色"
             />
             <TextArea
-              label="多级审批（每级一行，逗号分隔审批人）"
+              label="多级审批（每级一行，填用户名）"
               rows={3}
               value={(node.data.approval_levels || [])
                 .map((l) => (l || []).join(','))
@@ -1793,7 +1850,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                     .filter((l) => l.length > 0)
                 )
               }
-              placeholder={'张三,李四\n王五'}
+              placeholder={'每级一行，填用户名，如：zhangsan,lisi\nwangwu'}
             />
           </Section>
 

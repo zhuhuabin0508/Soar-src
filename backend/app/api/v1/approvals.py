@@ -249,6 +249,23 @@ def approve_execution(
             detail=f"Execution status is {execution.status}, not waiting_for_approval",
         )
 
+    # 审批人校验：配置了审批人（或当前级别的分级审批人）时，只允许名单内用户操作（管理员除外）
+    meta = (execution.result or {}).get("review_meta") or {}
+    levels = meta.get("approval_levels") or []
+    try:
+        cur_level = int((execution.result or {}).get("approval_level") or 0)
+    except (TypeError, ValueError):
+        cur_level = 0
+    allowed: list[str] = []
+    if isinstance(levels, list) and len(levels) > 1 and cur_level < len(levels):
+        allowed = [str(x).strip() for x in (levels[cur_level] or []) if str(x).strip()]
+    if not allowed:
+        allowed = [str(x).strip() for x in (meta.get("approvers") or []) if str(x).strip()]
+    if allowed:
+        from app.dependencies import is_admin as _is_admin
+        if current_user.username not in allowed and not _is_admin(current_user, db):
+            raise HTTPException(status_code=403, detail=f"您不在审批人名单内，可审批人：{', '.join(allowed)}")
+
     # P0-2 修复：审批锁防双击/并发审批——同一 execution 只允许一次审批生效，
     # 抢到锁的才往下写信号/投递任务，避免重复投递导致双执行。
     _redis_lock = get_redis()
@@ -394,6 +411,23 @@ def reject_execution(
             status_code=400,
             detail=f"Execution status is {execution.status}, not waiting_for_approval",
         )
+
+    # 审批人校验：配置了审批人（或当前级别的分级审批人）时，只允许名单内用户操作（管理员除外）
+    meta = (execution.result or {}).get("review_meta") or {}
+    levels = meta.get("approval_levels") or []
+    try:
+        cur_level = int((execution.result or {}).get("approval_level") or 0)
+    except (TypeError, ValueError):
+        cur_level = 0
+    allowed: list[str] = []
+    if isinstance(levels, list) and len(levels) > 1 and cur_level < len(levels):
+        allowed = [str(x).strip() for x in (levels[cur_level] or []) if str(x).strip()]
+    if not allowed:
+        allowed = [str(x).strip() for x in (meta.get("approvers") or []) if str(x).strip()]
+    if allowed:
+        from app.dependencies import is_admin as _is_admin
+        if current_user.username not in allowed and not _is_admin(current_user, db):
+            raise HTTPException(status_code=403, detail=f"您不在审批人名单内，可审批人：{', '.join(allowed)}")
 
     # P0-2 修复：审批锁防双击/并发审批（与 approve 同一把锁，互斥）
     _redis_lock = get_redis()
