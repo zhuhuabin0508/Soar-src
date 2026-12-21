@@ -14,7 +14,7 @@
 // 暗色主题，统一使用语义令牌（bg-secondary / border-border / text-foreground / text-primary）
 
 import { useMemo, useState, useRef, useEffect } from 'react'
-import { Braces, Search, ChevronRight, Variable as VariableIcon } from 'lucide-react'
+import { Braces, Search, ChevronRight, ChevronDown, Variable as VariableIcon } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
 import { inputBaseCls } from './property/FormControls'
 import { AutoGrowTextarea } from './ui'
@@ -224,7 +224,7 @@ function TreeNode({ node, onPick, filter }) {
 }
 
 // 变量选择器弹层
-export function VariablePicker({ currentNodeId, onPick, align = 'right' }) {
+export function VariablePicker({ currentNodeId, onPick, align = 'right', field = null }) {
   const nodes = useWorkflowStore((s) => s.nodes)
   const edges = useWorkflowStore((s) => s.edges)
   const variables = useWorkflowStore((s) => s.variables)
@@ -257,19 +257,32 @@ export function VariablePicker({ currentNodeId, onPick, align = 'right' }) {
   }
 
   return (
-    <div className="relative shrink-0" ref={ref}>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        title="插入变量 {{...}}"
-        className="flex h-[34px] w-8 items-center justify-center rounded-md border border-border bg-secondary text-xs text-muted-foreground transition hover:bg-muted hover:text-primary"
-      >
-        <Braces className="h-4 w-4" />
-      </button>
+    <div className={field ? 'relative min-w-0 flex-1' : 'relative shrink-0'} ref={ref}>
+      {field ? (
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          className={`${inputBaseCls} flex w-full items-center justify-between gap-1 text-left`}
+        >
+          <span className={`truncate ${field.value ? '' : 'text-muted-foreground'}`}>
+            {field.value || field.placeholder || '选择变量'}
+          </span>
+          <ChevronDown className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
+        </button>
+      ) : (
+        <button
+          type="button"
+          onClick={() => setOpen((o) => !o)}
+          title="插入变量 {{...}}"
+          className="flex h-[34px] w-8 items-center justify-center rounded-md border border-border bg-secondary text-xs text-muted-foreground transition hover:bg-muted hover:text-primary"
+        >
+          <Braces className="h-4 w-4" />
+        </button>
+      )}
       {open && (
         <div
-          className={`absolute top-full z-dropdown mt-1 max-h-[340px] w-72 overflow-hidden rounded-md border border-border bg-popover shadow-xl ${
-            align === 'left' ? 'left-0' : 'right-0'
+          className={`absolute top-full z-dropdown mt-1 max-h-[340px] overflow-hidden rounded-md border border-border bg-popover shadow-xl ${
+            field ? 'w-[min(340px,90vw)] left-0' : `w-72 ${align === 'left' ? 'left-0' : 'right-0'}`
           }`}
         >
           {/* 搜索框 */}

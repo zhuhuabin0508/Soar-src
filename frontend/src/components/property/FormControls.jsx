@@ -8,6 +8,7 @@ import InfoTip from '../InfoTip'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../../constants/nodeOutputs'
 import { TypeBadge } from '../TypeBadge'
 import {CompactSelect, AutoGrowTextarea } from '../ui'
+import { VariablePicker } from '../VariablePicker'
 
 // 基础样式（不含宽度），用于 flex 行内需要自定义宽度的元素
 // 避免 w-full 与 flex-1 / w-24 同行时产生宽度冲突导致溢出
@@ -554,16 +555,25 @@ export function ConditionEditor({ value = [], onChange, logic = 'AND', onLogicCh
           <div key={idx} className="flex flex-col gap-1 rounded-md border border-border bg-muted p-1.5">
             {/* 第一行：变量名 + 引用按钮 */}
             <div className="flex gap-1.5">
-              <input
-                className={`${inputBaseCls} min-w-0 flex-1`}
-                placeholder="变量名 如 severity"
-                value={item.variable}
-                onChange={(e) => update(idx, { variable: e.target.value })}
-              />
-              {currentNodeId && (
-                <VariableRefButton
+              {currentNodeId ? (
+                <VariablePicker
                   currentNodeId={currentNodeId}
-                  onPick={(ref) => update(idx, { variable: item.variable ? `${item.variable} ${ref}` : ref })}
+                  align="left"
+                  field={{ value: item.variable, placeholder: '选择变量' }}
+                  onPick={(insert) =>
+                    update(idx, {
+                      variable: String(insert || '')
+                        .replace(/^\{\{\s*|\s*\}\}$/g, '')
+                        .replace(/^\$\{\s*|\s*\}$/g, ''),
+                    })
+                  }
+                />
+              ) : (
+                <input
+                  className={`${inputBaseCls} min-w-0 flex-1`}
+                  placeholder="变量名 如 severity"
+                  value={item.variable}
+                  onChange={(e) => update(idx, { variable: e.target.value })}
                 />
               )}
             </div>

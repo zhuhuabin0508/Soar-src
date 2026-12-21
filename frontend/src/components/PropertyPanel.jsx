@@ -618,22 +618,18 @@ function ConditionBranchForm({ node, update }) {
               {/* 变量 */}
               <div>
                 <label className={labelCls}>变量</label>
-                <div className="flex items-center gap-1.5">
-                  <input
-                    className={`${inputBaseCls} min-w-0 flex-1`}
-                    placeholder="变量名 如 severity 或 {{payload.severity}}"
-                    value={item.variable}
-                    onChange={(e) => updateCondition(idx, { variable: e.target.value })}
-                  />
-                  <VariablePicker
-                    currentNodeId={node.id}
-                    onPick={(insert) =>
-                      updateCondition(idx, {
-                        variable: item.variable ? `${item.variable} ${insert}` : insert,
-                      })
-                    }
-                  />
-                </div>
+                <VariablePicker
+                  currentNodeId={node.id}
+                  align="left"
+                  field={{ value: item.variable, placeholder: '选择变量' }}
+                  onPick={(insert) =>
+                    updateCondition(idx, {
+                      variable: String(insert || '')
+                        .replace(/^\{\{\s*|\s*\}\}$/g, '')
+                        .replace(/^\$\{\s*|\s*\}$/g, ''),
+                    })
+                  }
+                />
               </div>
 
               {/* 操作符 */}

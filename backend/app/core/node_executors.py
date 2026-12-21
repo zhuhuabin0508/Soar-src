@@ -154,7 +154,11 @@ def _compare(actual: Any, operator: str, expected: Any) -> bool:
 
 def _eval_condition(cond: dict, ctx: dict) -> dict:
     """对单条条件求值，返回可展示的明细（含实际值、期望值、是否命中）。"""
-    var = cond.get("variable", "")
+    var = str(cond.get("variable", "") or "").strip()
+    if var.startswith("${") and var.endswith("}"):
+        var = var[2:-1].strip()
+    elif var.startswith("{{") and var.endswith("}}"):
+        var = var[2:-2].strip()
     op = cond.get("operator", "==")
     val = cond.get("value")
     vtype = (cond.get("value_type") or "").lower()
@@ -167,7 +171,7 @@ def _eval_condition(cond: dict, ctx: dict) -> dict:
     elif vtype == "boolean" and isinstance(val, str):
         val = val.strip().lower() in ("true", "1", "yes")
 
-    actual = _resolve_variable(ctx, str(var))
+    actual = _resolve_variable(ctx, var)
     try:
         ok = _compare(actual, op, val)
     except Exception:  # noqa: BLE001

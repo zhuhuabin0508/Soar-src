@@ -252,6 +252,18 @@ async def _run_subgraph(
 
         node_data: dict = {**(node.get("data", {}) or {}), "id": node_id}
         node_data = resolve_variables(node_data, ctx)
+        # condition_branch：variable 是变量路径，别被 resolve_variables 提前替换成值
+        if node_type == "condition_branch":
+            _raw_cond = node.get("data") or {}
+            for _key in ("conditions", "cases"):
+                _new_list = node_data.get(_key)
+                _raw_list = _raw_cond.get(_key)
+                if isinstance(_new_list, list) and isinstance(_raw_list, list):
+                    for _i, _item in enumerate(_new_list):
+                        if isinstance(_item, dict) and _i < len(_raw_list) and isinstance(_raw_list[_i], dict):
+                            _rv = _raw_list[_i].get("variable")
+                            if _rv:
+                                _item["variable"] = _rv
         node_input = _build_node_input(node_type, node_data, ctx, payload)
 
         started_at = beijing_now()
@@ -742,6 +754,18 @@ async def run_workflow(
         node_data: dict = {**(node.get("data", {}) or {}), "id": node_id}
         # 执行前解析节点 data 中的 ${var} 变量引用（深拷贝后替换，不污染原图）
         node_data = resolve_variables(node_data, ctx)
+        # condition_branch：variable 是变量路径，别被 resolve_variables 提前替换成值
+        if node_type == "condition_branch":
+            _raw_cond = node.get("data") or {}
+            for _key in ("conditions", "cases"):
+                _new_list = node_data.get(_key)
+                _raw_list = _raw_cond.get(_key)
+                if isinstance(_new_list, list) and isinstance(_raw_list, list):
+                    for _i, _item in enumerate(_new_list):
+                        if isinstance(_item, dict) and _i < len(_raw_list) and isinstance(_raw_list[_i], dict):
+                            _rv = _raw_list[_i].get("variable")
+                            if _rv:
+                                _item["variable"] = _rv
         node_input = _build_node_input(node_type, node_data, ctx, payload)
         # 迭代节点 data_source=input：把直接上游节点的输出塞进 input 键，供节点当作数据源
         if node_type == "iteration" and node_data.get("data_source") == "input":
