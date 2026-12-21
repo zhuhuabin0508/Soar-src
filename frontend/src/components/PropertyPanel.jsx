@@ -1433,11 +1433,21 @@ function HttpKVGrid({ value = [], onChange, keyPlaceholder = '键', valuePlaceho
         </div>
       ))}
       {rows.length === 0 && (
-        <button type="button" onClick={addRow} className="grid w-full grid-cols-[1fr_1fr_28px] text-left">
-          <div className="px-2 py-2 text-xs text-muted-foreground/50">{keyPlaceholder}</div>
-          <div className="border-l border-border px-2 py-2 text-xs text-muted-foreground/50">{valuePlaceholder}</div>
+        <div className="grid grid-cols-[1fr_1fr_28px] border-b border-border">
+          <input
+            className="h-9 min-w-0 bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
+            placeholder={keyPlaceholder}
+            value=""
+            onChange={(e) => onChange([{ key: e.target.value, value: '' }])}
+          />
+          <input
+            className="h-9 min-w-0 border-l border-border bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
+            placeholder={valuePlaceholder}
+            value=""
+            onChange={(e) => onChange([{ key: '', value: e.target.value }])}
+          />
           <div />
-        </button>
+        </div>
       )}
       <button
         type="button"
@@ -1530,11 +1540,11 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
           </Section>
 
           <Section title="Headers">
-            <HttpKVGrid value={node.data.headers} onChange={setField('headers')} keyPlaceholder="键" valuePlaceholder="值" />
+            <HttpKVGrid value={node.data.headers} onChange={setField('headers')} keyPlaceholder="输入键…" valuePlaceholder="输入值…" />
           </Section>
 
           <Section title="Params">
-            <HttpKVGrid value={node.data.query_params} onChange={setField('query_params')} keyPlaceholder="键" valuePlaceholder="值" />
+            <HttpKVGrid value={node.data.query_params} onChange={setField('query_params')} keyPlaceholder="输入键…" valuePlaceholder="输入值…" />
           </Section>
 
           <Section title="Body">
@@ -1563,7 +1573,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             )}
             {(bodyType === 'form' || bodyType === 'urlencoded') && (
               <div className="mt-2">
-                <HttpKVGrid value={node.data.body_form} onChange={setField('body_form')} keyPlaceholder="键" valuePlaceholder="值" />
+                <HttpKVGrid value={node.data.body_form} onChange={setField('body_form')} keyPlaceholder="输入键…" valuePlaceholder="输入值…" />
               </div>
             )}
           </Section>
