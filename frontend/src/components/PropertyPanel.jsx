@@ -9,7 +9,7 @@ import {
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
 import { getNodeDefinition, nodeCatalog, NODE_CATEGORIES } from '../constants/nodeCatalog'
-import { NodeIcon } from './NodeLibrary'
+import NodeLibrary, { NodeIcon } from './NodeLibrary'
 import { getNodeSchema } from '../constants/nodeSchemas'
 import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { TypeBadge } from './TypeBadge'
@@ -2730,7 +2730,6 @@ function NextStepSection({ node }) {
   const setSelectedNode = useWorkflowStore((s) => s.setSelectedNode)
 
   const [open, setOpen] = useState(false)
-  const [q, setQ] = useState('')
   const [pos, setPos] = useState({ left: 0, top: 0, width: 320 })
   const btnRef = useRef(null)
 
@@ -2745,18 +2744,23 @@ function NextStepSection({ node }) {
       const r = btnRef.current.getBoundingClientRect()
       const width = Math.min(360, Math.max(300, r.width))
       const left = Math.max(8, Math.min(r.left, window.innerWidth - width - 8))
-      const estH = 420
+      const estH = 480
       const top = r.bottom + 6 + estH > window.innerHeight ? Math.max(8, r.top - estH - 6) : r.bottom + 6
       setPos({ left, top, width })
     }
-    setQ('')
     setOpen((o) => !o)
   }
 
-  const createAndConnect = (type) => {
+  // 节点库点击：节点直接新建；工具带 tool_name 预设
+  const handlePick = (type, toolName) => {
+    const preset = toolName ? { tool_name: toolName } : null
+    createAndConnect(type, preset)
+  }
+
+  const createAndConnect = (type, preset = null) => {
     const before = new Set(useWorkflowStore.getState().nodes.map((n) => n.id))
     const p = { x: (node.position?.x ?? 0) + 240, y: node.position?.y ?? 0 }
-    addNode(type, p, null, node.parentId || null)
+    addNode(type, p, preset, node.parentId || null)
     const st = useWorkflowStore.getState()
     const created = st.nodes.find((n) => !before.has(n.id))
     if (created) {
@@ -2765,18 +2769,6 @@ function NextStepSection({ node }) {
     }
     setOpen(false)
   }
-
-  const connectExisting = (tid) => {
-    onConnect({ source: node.id, target: tid })
-    setSelectedNode(tid)
-    setOpen(false)
-  }
-
-  const kw = q.trim().toLowerCase()
-  const matchType = (d) => !kw || `${d.label} ${d.type} ${d.description || ''}`.toLowerCase().includes(kw)
-  const otherNodes = nodes.filter(
-    (n) => n.id !== node.id && (!kw || labelOf(n).toLowerCase().includes(kw))
-  )
 
   return (
     <div className="rounded-md border border-border bg-card p-3">
@@ -2814,62 +2806,10 @@ function NextStepSection({ node }) {
           <div className="fixed inset-0 z-[9998]" onClick={() => setOpen(false)} />
           <div
             className="fixed z-[9999] flex flex-col overflow-hidden rounded-xl border border-border bg-card shadow-2xl"
-            style={{ left: pos.left, top: pos.top, width: pos.width, maxHeight: 420 }}
+            style={{ left: pos.left, top: pos.top, width: pos.width, maxHeight: 480 }}
           >
-            <div className="shrink-0 border-b border-border p-2">
-              <input
-                autoFocus
-                className={inputBaseCls}
-                placeholder="搜索节点、Agent、人工、知识库…"
-                value={q}
-                onChange={(e) => setQ(e.target.value)}
-              />
-            </div>
-            <div className="min-h-0 flex-1 overflow-y-auto p-1">
-              {otherNodes.length > 0 && (
-                <div className="mb-1">
-                  <div className="px-2 pb-1 pt-1.5 text-[11px] text-muted-foreground">已有节点</div>
-                  {otherNodes.map((n) => (
-                    <button
-                      key={n.id}
-                      type="button"
-                      onClick={() => connectExisting(n.id)}
-                      className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent"
-                    >
-                      <span className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md bg-primary/10 text-primary">
-                        <NodeIcon icon={getNodeDefinition(n.type)?.icon} className="h-3.5 w-3.5" />
-                      </span>
-                      <span className="truncate">{labelOf(n)}</span>
-                    </button>
-                  ))}
-                </div>
-              )}
-              {NODE_CATEGORIES.map((cat) => {
-                const items = nodeCatalog.filter((d) => d.category === cat.key && matchType(d))
-                if (items.length === 0) return null
-                return (
-                  <div key={cat.key}>
-                    <div className="px-2 pb-1 pt-1.5 text-[11px] text-muted-foreground">{cat.label}</div>
-                    {items.map((d) => (
-                      <button
-                        key={d.type}
-                        type="button"
-                        onClick={() => createAndConnect(d.type)}
-                        title={d.description}
-                        className="flex w-full items-center gap-2 rounded-md px-2 py-1.5 text-left text-xs transition hover:bg-accent"
-                      >
-                        <span
-                          className="flex h-6 w-6 shrink-0 items-center justify-center rounded-md"
-                          style={{ backgroundColor: `${d.color}1f`, color: d.color }}
-                        >
-                          <NodeIcon icon={d.icon} className="h-3.5 w-3.5" />
-                        </span>
-                        <span className="truncate">{d.label}</span>
-                      </button>
-                    ))}
-                  </div>
-                )
-              })}
+            <div className="min-h-0 flex-1 overflow-y-auto">
+              <NodeLibrary onPick={handlePick} hideRegister />
             </div>
           </div>
         </>

@@ -150,13 +150,17 @@ function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart, onClick }) 
 }
 
 // 工具节点卡片
-function ToolCard({ tool, onDragStart }) {
+function ToolCard({ tool, onDragStart, onClick }) {
+  const pickMode = typeof onClick === 'function'
   return (
     <div
-      draggable
-      onDragStart={onDragStart}
+      draggable={!pickMode}
+      onDragStart={pickMode ? undefined : onDragStart}
+      onClick={pickMode ? onClick : undefined}
       title={tool.description || tool.name}
-      className="flex w-full cursor-grab items-center gap-1.5 rounded-md border border-transparent bg-secondary px-1.5 py-1.5 transition hover:border-border hover:bg-secondary active:cursor-grabbing"
+      className={`flex w-full items-center gap-1.5 rounded-md border border-transparent bg-secondary px-1.5 py-1.5 transition hover:border-border hover:bg-secondary ${
+        pickMode ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
+      }`}
     >
       <div
         className="flex h-5 w-5 shrink-0 items-center justify-center rounded"
@@ -222,7 +226,7 @@ function EmptyTip({ text }) {
 }
 
 // 节点库面板：搜索 + 顶部 Tab + 分类分组网格 + 收藏 + 工具 + 注册入口
-function NodeLibrary({ onPick }) {
+function NodeLibrary({ onPick, hideRegister = false }) {
   const favoriteNodes = useWorkflowStore((s) => s.favoriteNodes)
   const toggleFavoriteNode = useWorkflowStore((s) => s.toggleFavoriteNode)
 
@@ -404,6 +408,7 @@ function NodeLibrary({ onPick }) {
                   key={t.id ?? t.name}
                   tool={t}
                   onDragStart={(e) => onToolDragStart(e, t.name)}
+                  onClick={onPick ? () => onPick('tool', t.name) : undefined}
                 />
               ))}
             </>
@@ -447,6 +452,7 @@ function NodeLibrary({ onPick }) {
                 key={t.id ?? t.name}
                 tool={t}
                 onDragStart={(e) => onToolDragStart(e, t.name)}
+                onClick={onPick ? () => onPick('tool', t.name) : undefined}
               />
             ))}
           </div>
@@ -461,18 +467,20 @@ function NodeLibrary({ onPick }) {
       )}
 
       {/* 注册自定义节点入口 */}
-      <div className="border-t border-border pt-2.5">
-        <button
-          type="button"
-          onClick={() => {
-            window.location.href = '/tools'
-          }}
-          className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-secondary px-3 py-2 text-[11px] font-medium text-foreground transition hover:border-primary hover:bg-accent hover:text-primary"
-        >
-          <PlusCircle className="h-3.5 w-3.5" />
-          注册自定义节点
-        </button>
-      </div>
+      {!hideRegister && (
+        <div className="border-t border-border pt-2.5">
+          <button
+            type="button"
+            onClick={() => {
+              window.location.href = '/tools'
+            }}
+            className="flex w-full items-center justify-center gap-2 rounded-lg border border-dashed border-border bg-secondary px-3 py-2 text-[11px] font-medium text-foreground transition hover:border-primary hover:bg-accent hover:text-primary"
+          >
+            <PlusCircle className="h-3.5 w-3.5" />
+            注册自定义节点
+          </button>
+        </div>
+      )}
     </div>
   )
 }
