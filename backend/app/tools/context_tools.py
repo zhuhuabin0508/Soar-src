@@ -341,3 +341,41 @@ async def read_document(file_id: int) -> dict:
         }
     finally:
         db.close()
+
+
+async def check_sent_url(url: str) -> dict:
+    """工作流查重：检查某个链接是否已登记为「已发送」。"""
+    from app.database import SessionLocal
+    from app.models.workflow_sent_url import WorkflowSentUrl
+
+    url = (url or "").strip()
+    if not url:
+        return {"url": url, "exists": False, "error": "缺少 url 参数"}
+    db = SessionLocal()
+    try:
+        row = db.query(WorkflowSentUrl).filter(WorkflowSentUrl.url == url).first()
+        return {"url": url, "exists": row is not None}
+    finally:
+        db.close()
+
+
+async def record_sent_url(url: str) -> dict:
+    """工作流查重：把某个链接登记为「已发送」（重复登记幂等）。"""
+    from app.database import SessionLocal
+    from app.models.workflow_sent_url import WorkflowSentUrl
+
+    url = (url or "").strip()
+    if not url:
+        return {"url": url, "recorded": False, "error": "缺少 url 参数"}
+    db = SessionLocal()
+    try:
+        row = db.query(WorkflowSentUrl).filter(WorkflowSentUrl.url == url).first()
+        if row is None:
+            db.add(WorkflowSentUrl(url=url))
+            try:
+                db.commit()
+            except Exception:  # noqa: BLE001
+                db.rollback()
+        return {"url": url, "recorded": True}
+    finally:
+        db.close()

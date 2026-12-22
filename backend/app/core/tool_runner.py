@@ -1999,15 +1999,19 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
     # 命名空间，工具代码可直接调用 get_asset_info(ip) 等，无需 import。
     try:
         from app.tools.context_tools import (
+            check_sent_url,
             check_subnet,
             check_whitelist,
             get_asset_info,
             get_threat_intel,
+            record_sent_url,
         )
         namespace["get_asset_info"] = get_asset_info
         namespace["get_threat_intel"] = get_threat_intel
         namespace["check_whitelist"] = check_whitelist
         namespace["check_subnet"] = check_subnet
+        namespace["check_sent_url"] = check_sent_url
+        namespace["record_sent_url"] = record_sent_url
     except ImportError:  # pragma: no cover
         logger.debug("context_tools 未安装，工具命名空间不注入安全上下文函数")
     # 渗透测试安全工具集（nmap/nuclei/hydra 等）已整体退役，沙箱命名空间不再注入

@@ -1455,4 +1455,38 @@ HERMES_BUILTIN_TOOLS: list[dict[str, Any]] = [
         "tags": ["主动发现", "工具申请", "审批"],
         "enabled": True,
     },
+    {
+        "name": "check_sent_url",
+        "description": "工作流查重：检查某个链接是否已登记为已发送（漏洞通报等定时通知去重用）",
+        "parameters_schema": [
+            {"name": "url", "type": "String", "required": True, "description": "待检查的链接"},
+        ],
+        "code": (
+            "async def run(**kwargs):\n"
+            "    url = (kwargs.get('url') or '').strip()\n"
+            "    if not url:\n"
+            "        return {'url': url, 'exists': False, 'error': '缺少 url 参数'}\n"
+            "    return await check_sent_url(url)\n"
+        ),
+        "tool_type": "code",
+        "category": "security",
+        "enabled": True,
+    },
+    {
+        "name": "record_sent_url",
+        "description": "工作流查重：把一个链接登记为已发送（重复登记幂等）",
+        "parameters_schema": [
+            {"name": "url", "type": "String", "required": True, "description": "要登记的链接"},
+        ],
+        "code": (
+            "async def run(**kwargs):\n"
+            "    url = (kwargs.get('url') or '').strip()\n"
+            "    if not url:\n"
+            "        return {'url': url, 'recorded': False, 'error': '缺少 url 参数'}\n"
+            "    return await record_sent_url(url)\n"
+        ),
+        "tool_type": "code",
+        "category": "security",
+        "enabled": True,
+    },
 ]
