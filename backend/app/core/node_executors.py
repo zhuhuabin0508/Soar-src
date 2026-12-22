@@ -198,6 +198,28 @@ async def execute_webhook_trigger(
     return {"payload": input_data}
 
 
+def _kv_list_to_dict(items: Any) -> dict:
+    """把前端键值表格 [{key, value}, ...] 转成 dict；已是 dict 则规整为字符串值。"""
+    if isinstance(items, dict):
+        return {
+            str(k).strip(): ("" if v is None else str(v))
+            for k, v in items.items()
+            if str(k).strip()
+        }
+    out: dict = {}
+    if isinstance(items, list):
+        for it in items:
+            if isinstance(it, dict):
+                k = it.get("key") if it.get("key") is not None else it.get("name")
+                k = str(k).strip() if k is not None else ""
+                v = it.get("value")
+                if k:
+                    out[k] = "" if v is None else str(v)
+            elif isinstance(it, (list, tuple)) and len(it) >= 2 and str(it[0]).strip():
+                out[str(it[0]).strip()] = "" if it[1] is None else str(it[1])
+    return out
+
+
 async def execute_http_request(
     node_data: dict, input_data: dict, ctx: dict, log: Callable[[str, str, str], None]
 ) -> dict:
@@ -212,11 +234,40 @@ async def execute_http_request(
         log(nid, _ERROR, "httpx 未安装，无法发起 HTTP 请求")
         return {"error": "httpx not installed", "status": None}
 
+    import json
+
     method = (node_data.get("method") or "GET").upper()
     url = node_data.get("url") or ""
-    headers = node_data.get("headers") or {}
-    query = node_data.get("query") or None
+    # 兼容前端表单字段：headers/query_params 为键值表格（[{key,value}]）；后端原生为 dict
+    headers = _kv_list_to_dict(node_data.get("headers"))
+    query = node_data.get("query")
+    if not query:
+        query = node_data.get("query_params") or node_data.get("params") or None
+    if query:
+        query = _kv_list_to_dict(query)
     body = node_data.get("body")
+    raw_content = None
+    form_data = None
+    files = None
+    # 前端表单 Body：body_type + body_content / body_form（仅在未直接传 body 时生效）
+    if body is None:
+        bt = str(node_data.get("body_type") or "none").lower()
+        if bt == "json":
+            raw = str(node_data.get("body_content") or "").strip()
+            if raw:
+                try:
+                    body = json.loads(raw)
+                except (TypeError, ValueError):
+                    raw_content = node_data.get("body_content") or ""
+                    headers.setdefault("Content-Type", "application/json")
+        elif bt == "raw":
+            raw_content = node_data.get("body_content") or ""
+        elif bt in ("form", "urlencoded"):
+            kv = _kv_list_to_dict(node_data.get("body_form"))
+            if bt == "form":
+                files = [(k, (None, v)) for k, v in kv.items()]
+            else:
+                form_data = kv
     auth_cfg = node_data.get("auth")
     timeout = node_data.get("timeout") or 10
     retry = int(node_data.get("retry") or 0)
@@ -248,20 +299,35 @@ async def execute_http_request(
 
     log(nid, _INFO, f"HTTP {method} -> {url}")
 
-    # 组装 auth
+    # 组装 auth（兼容前端 auth_type + auth 对象，以及后端旧 auth={type:...}）
     auth = None
-    if auth_cfg and isinstance(auth_cfg, dict):
-        if auth_cfg.get("type") == "basic":
-            auth = (auth_cfg.get("username", ""), auth_cfg.get("password", ""))
-        elif auth_cfg.get("type") == "bearer":
-            headers = {**headers, "Authorization": f"Bearer {auth_cfg.get('token', '')}"}
+    auth_dict = auth_cfg if isinstance(auth_cfg, dict) else {}
+    auth_kind = str(node_data.get("auth_type") or auth_dict.get("type") or "none").lower()
+    if auth_kind == "basic":
+        auth = (str(auth_dict.get("username") or ""), str(auth_dict.get("password") or ""))
+    elif auth_kind == "bearer":
+        token = auth_dict.get("token") or ""
+        if token:
+            headers["Authorization"] = f"Bearer {token}"
+    elif auth_kind == "api_key":
+        key_name = auth_dict.get("key_name") or ""
+        if key_name:
+            headers[key_name] = str(auth_dict.get("key_value") or "")
 
     last_error: str = ""
     for attempt in range(retry + 1):
         try:
             async with httpx.AsyncClient(timeout=timeout_arg, verify=ssl_verify) as client:
                 resp = await client.request(
-                    method, url, headers=headers, params=query, json=body if body is not None else None, auth=auth
+                    method,
+                    url,
+                    headers=headers,
+                    params=query,
+                    json=body if body is not None else None,
+                    data=form_data,
+                    files=files,
+                    content=raw_content,
+                    auth=auth,
                 )
             log(nid, _INFO, f"HTTP 响应 status={resp.status_code}")
             try:
@@ -714,7 +780,17 @@ async def execute_send_notification(
         msg["To"] = ", ".join(recipients)
         if cc:
             msg["Cc"] = ", ".join(cc)
-        msg.attach(MIMEText(body, "plain", charset))
+        # 正文含 HTML 标签时按 text/html 发送（如报告邮件），否则保持纯文本
+        import re as _re
+
+        _body_is_html = bool(
+            _re.search(
+                r"<\s*(html|body|div|p|table|tr|td|th|span|br|h[1-6]|ul|ol|li|a|strong|b)\b",
+                body or "",
+                _re.I,
+            )
+        )
+        msg.attach(MIMEText(body, "html" if _body_is_html else "plain", charset))
 
         # 同步发送邮件的内部函数（在 thread pool 中执行，避免阻塞事件循环）
         # 改用标准库 smtplib 替代 aiosmtplib，解决 Docker 容器中 TLS 握手
