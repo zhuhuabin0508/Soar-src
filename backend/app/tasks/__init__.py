@@ -26,6 +26,7 @@ from app.tasks.alert_correction_tasks import process_alert_correction_turn
 from app.tasks.backup_tasks import scan_backup_schedule
 from app.tasks.disk_governance_tasks import disk_governance_check
 from app.tasks.approval_timeout_tasks import check_approval_timeouts
+from app.tasks.workflow_schedule_tasks import execute_scheduled_workflow, scan_workflow_schedules
 
 __all__ = [
     "execute_workflow",
@@ -52,4 +53,6 @@ __all__ = [
     "scan_backup_schedule",
     "disk_governance_check",
     "check_approval_timeouts",
+    "scan_workflow_schedules",
+    "execute_scheduled_workflow",
 ]

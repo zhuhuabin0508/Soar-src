@@ -147,6 +147,12 @@ celery_app.conf.beat_schedule["check-approval-timeouts"] = {
     "schedule": crontab(minute="*/10"),
 }
 
+# 工作流定时触发：每分钟扫描已发布工作流里的 schedule_trigger 节点，到点派发执行
+celery_app.conf.beat_schedule["scan-workflow-schedules"] = {
+    "task": "scan_workflow_schedules",
+    "schedule": crontab(minute="*"),
+}
+
 celery_app.autodiscover_tasks(["app"])
 
 logger.info("Celery app configured and tasks autodiscovered")
