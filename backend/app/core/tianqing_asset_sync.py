@@ -54,7 +54,7 @@ ODP_PROJECT = "skylar.business.odp"
 
 # 已消费的 meta 字段（这些不进 extra）
 _CONSUMED_META_KEYS = frozenset({
-    "name", "ip", "report_ip", "mac", "tos", "client_type", "login_account",
+    "name", "ip", "report_ip", "report_ipv6", "mac", "tos", "client_type", "login_account",
     "domain", "computer_working_group", "system_language", "activation",
 })
 
@@ -237,7 +237,7 @@ def _clients_query(limit: int, offset: int, root_path: str) -> str:
         "ast_node: { and: { children: [ { leaf: { key: \"node_path\", operator: 6, "
         "string_value: \"%s\" } } ] } } }) { "
         "count relation_entitys { key { id } "
-        "meta { name ip report_ip mac tos { os arch dist version { kernel_version version } } "
+        "meta { name ip report_ip report_ipv6 mac tos { os arch dist version { kernel_version version } } "
         "client_type login_account domain computer_working_group system_language activation } "
         "normal_node { relation_entity { meta { name path } } } "
         "online_info { is_online last_time } "
@@ -353,6 +353,7 @@ def _row_to_values(device: Device, row: dict, batch_id: int, now) -> Optional[di
         "computer_name": str(meta.get("name") or "")[:255],
         "ip": str(meta.get("ip") or "")[:64],
         "report_ip": str(meta.get("report_ip") or "")[:64],
+        "report_ipv6": str(meta.get("report_ipv6") or "")[:64],
         "mac": str(meta.get("mac") or "")[:64],
         "os_type": _enum_label(TIANQING_OS_LABELS, tos.get("os")),
         "os_name": str(tos.get("dist") or ""),

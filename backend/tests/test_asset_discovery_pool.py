@@ -75,9 +75,9 @@ def db():
         column.type = original_type
 
 
-def _host(source, source_id, ip, mac, asset_type="server"):
+def _host(source, source_id, ip, mac, asset_type="server", ipv6=""):
     return StdAssetHost(source_code=source, source_id=source_id, device_id=1, host_key=source_id,
-                        ip=ip, mac=mac, status="online", asset_type=asset_type, os_raw="CentOS 7")
+                        ip=ip, ipv6=ipv6, mac=mac, status="online", asset_type=asset_type, os_raw="CentOS 7")
 
 
 def _surface(source_id, ip, kind, mac):
@@ -242,3 +242,17 @@ def test_pool_endpoint_hides_rows_without_mac(db):
     assert {i["source_code"]: i["source_table"] for i in result["items"]} == {
         "QT": "std_asset_host", "FY": "std_asset_surface",
     }
+
+
+def test_pool_returns_ipv6_without_using_it_for_entry(db):
+    db.add_all([
+        _host("QT", "qt-1", "10.0.0.1", "aa:bb:cc:dd:ee:01", ipv6="fe80::1"),
+        # 只有 IPv6、没有 MAC 的主机仍不进认领池
+        _host("QT", "qt-nomac", "10.0.0.2", "", ipv6="fe80::2"),
+        _surface("fy-1", "10.0.1.2", "ip", "c8:5b:76:ce:fd:5f"),
+    ])
+    db.commit()
+    result = _pool_page(db)
+    assert sorted(item["discovery_key"] for item in result["items"]) == ["FY:fy-1", "QT:qt-1"]
+    assert next(i["ipv6"] for i in result["items"] if i["source_code"] == "QT") == "fe80::1"
+    assert next(i["ipv6"] for i in result["items"] if i["source_code"] == "FY") == ""

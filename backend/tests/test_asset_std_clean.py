@@ -83,6 +83,7 @@ def test_qingteng_host_keeps_mac_and_falls_back_localhost():
     assert mapped["asset_name"] == "10.0.0.1"
     # 只取 ipv4 等于 display_ip 的网卡，跳过 lo / lo:0 / 全零 MAC / 虚拟网卡
     assert mapped["mac"] == "fa:16:3e:41:34:51"
+    assert mapped["ipv6"] == ""
     assert mapped["owner"] == "张三"
     assert mapped["biz_group"] == "组A"
     assert mapped["status"] == "online"
@@ -114,6 +115,21 @@ def test_qingteng_mac_empty_when_display_ip_matches_no_card():
     assert map_qingteng_host(_qt_host(None))["mac"] == ""
 
 
+def test_qingteng_ipv6_follows_display_ip_card():
+    row = _qt_host([
+        {"name": "eth0", "mac": "dc:ef:80:00:c3:4e", "ipv4": "10.0.0.1", "ipv6": "fe80::aaaa/64"},
+        {"name": "bond0", "mac": "8c:2a:8e:26:a2:97", "ipv4": "10.223.132.156", "ipv6": "fe80::bbbb/64"},
+    ], display_ip="10.223.132.156")
+    mapped = map_qingteng_host(row)
+    assert mapped["ip"] == "10.223.132.156"
+    assert mapped["mac"] == "8c:2a:8e:26:a2:97"
+    assert mapped["ipv6"] == "fe80::bbbb"
+    # display_ip 对不上网卡：IPv6 也留空，不拿其他网卡的地址
+    assert map_qingteng_host(_qt_host([
+        {"name": "eth0", "mac": "fa:16:3e:41:34:51", "ipv4": "10.0.0.1", "ipv6": "fe80::1/64"},
+    ], display_ip="10.9.9.9"))["ipv6"] == ""
+
+
 def test_jiaotu_memory_bytes_to_mb_and_empty_owner():
     row = SimpleNamespace(
         source_id="2:uuid",
@@ -141,6 +157,36 @@ def test_jiaotu_memory_bytes_to_mb_and_empty_owner():
     assert mapped["owner"] == ""
     assert mapped["biz_group"] == ""
     assert mapped["os_family"] == "银河麒麟"
+    assert mapped["ipv6"] == ""
+
+
+def test_jiaotu_ipv6_comes_from_extra():
+    row = SimpleNamespace(
+        source_id="2:uuid",
+        jiaotu_device_id=2,
+        jiaotu_device_name="椒图",
+        machine_uuid="uuid",
+        machine_name="host-a",
+        intranet_ip="10.0.0.2",
+        extranet_ip="",
+        mac="fa:16:3e:41:34:52",
+        os_name="Kylin Linux Advanced Server V10 (Tercel)",
+        online_status=True,
+        cpu="Kunpeng 920",
+        memory_size=67108864,
+        agent_version="linux_8",
+        manufacturer="Huawei",
+        serial="S2",
+        os_type="Linux",
+        adv_version="增强版",
+        extra={"ipv6": "fe80::b970:3872:65b6:5333,fe80::4d08:fcc7:6d9:8e47"},
+        batch_id=None,
+    )
+    mapped = map_jiaotu_host(row)
+    assert mapped["ip"] == "10.0.0.2"
+    assert mapped["mac"] == "fa:16:3e:41:34:52"
+    assert mapped["ipv6"] == "fe80::b970:3872:65b6:5333,fe80::4d08:fcc7:6d9:8e47"
+    assert "ipv6" not in mapped["extra"]
 
 
 def test_tianqing_login_account_stays_in_extra():
@@ -172,8 +218,37 @@ def test_tianqing_login_account_stays_in_extra():
     assert mapped["extra"]["group_name"] == "运营中心"
     assert mapped["extra"]["computer_working_group"] == "工作组"
     assert mapped["mac"] == "14-DE-39-D8-41-E5"
+    assert mapped["ipv6"] == ""
     # 版本从 os_name 提取；os_name 为空时回退 os_version
     assert mapped["os_version"] == "10 SP1"
+
+
+def test_tianqing_ipv6_comes_from_report_ipv6():
+    row = SimpleNamespace(
+        source_id="3:cid",
+        tianqing_device_id=3,
+        tianqing_device_name="天擎",
+        client_id="cid",
+        computer_name="pc-1",
+        ip="192.168.1.8",
+        report_ip="192.168.1.8",
+        report_ipv6="fe80::1234",
+        mac="14-DE-39-D8-41-E5",
+        os_name="银河麒麟桌面操作系统 v10 (sp1)",
+        os_version="V10SP1",
+        os_type="Linux",
+        login_account="zhangsan",
+        group_name="运营中心",
+        computer_working_group="工作组",
+        online_status=False,
+        main_program_version="10.8.0",
+        extra={},
+        batch_id=None,
+    )
+    mapped = map_tianqing_host(row)
+    assert mapped["ip"] == "192.168.1.8"
+    assert mapped["mac"] == "14-DE-39-D8-41-E5"
+    assert mapped["ipv6"] == "fe80::1234"
 
 
 def test_tianqing_os_version_falls_back_to_os_version_column():
@@ -411,3 +486,13 @@ def test_foeye_mac_kept_in_extra():
     assert mapped["surface_kind"] == "ip"
     assert mapped["extra"]["mac"] == "fa:16:3e:50:00:01"
     assert mapped["state"] == "online"
+    assert mapped["ipv6"] == ""
+    assert map_foeye_service(_foeye_service(), {})["ipv6"] == ""
+
+
+def test_foeye_ipv6_kept_when_source_has_it():
+    host = map_foeye_host(_foeye_host(extra={"ipv6": "fe80::abcd/64"}))
+    assert host["ipv6"] == "fe80::abcd"
+    assert "ipv6" not in host["extra"]
+    service = map_foeye_service(_foeye_service(extra={"ipv6": "fe80::abcd"}), {})
+    assert service["ipv6"] == "fe80::abcd"

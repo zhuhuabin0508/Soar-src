@@ -377,6 +377,12 @@ def _ensure_govcloud_search_indexes(engine) -> None:
     ):
         ensure_columns(engine, table, {"row_hash": "VARCHAR(40)"})
 
+    # tianqing_endpoints 表新增上报 IPv6 列（ODP meta.report_ipv6，存量行回填空串）
+    ensure_columns(
+        engine,
+        "tianqing_endpoints",
+        {"report_ipv6": "VARCHAR(64) NOT NULL DEFAULT ''"},
+    )
 
     btree_indexes = (
         ("ix_gch_ip", "govcloud_cloud_hosts", "ip_address"),
@@ -689,6 +695,18 @@ def _ensure_asset_v7_migrations(engine) -> None:
             "file_content": "BYTEA",
             "detection": "JSONB",
         },
+    )
+
+    # 清洗主机表、测绘表补 IPv6 列。总览补 MAC、认领匹配仍只用 IPv4，这列只存档。
+    ensure_columns(
+        engine,
+        "std_asset_host",
+        {"ipv6": "VARCHAR(512) NOT NULL DEFAULT ''"},
+    )
+    ensure_columns(
+        engine,
+        "std_asset_surface",
+        {"ipv6": "VARCHAR(512) NOT NULL DEFAULT ''"},
     )
 
     # ---- M-07 索引（含部分唯一索引）----

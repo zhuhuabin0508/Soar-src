@@ -13,6 +13,7 @@ from app.core.asset_cleaners import (
     apply_rule,
     apply_rules,
     clean_ip,
+    clean_ipv6,
     clean_mac,
     hostname_placeholder,
     list_rules,
@@ -57,6 +58,15 @@ def test_clean_ip_matches_legacy(raw):
 @pytest.mark.parametrize("raw", MAC_SAMPLES)
 def test_clean_mac_matches_legacy(raw):
     assert clean_mac(raw) == _normalize_mac(raw)
+
+
+def test_clean_ipv6_keeps_real_addresses_and_drops_invalid():
+    assert clean_ipv6("fe80::4d08:fcc7:6d9:8e47/64") == "fe80::4d08:fcc7:6d9:8e47"
+    assert clean_ipv6("fe80::1,fe80::2,fe80::1") == "fe80::1,fe80::2"
+    assert clean_ipv6("::1") == "::1"
+    assert clean_ipv6("10.0.0.1") == ""
+    assert clean_ipv6("not-an-ip") == ""
+    assert clean_ipv6("") == ""
 
 
 @pytest.mark.parametrize("raw", OS_SAMPLES)

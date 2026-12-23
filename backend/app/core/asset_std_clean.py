@@ -12,7 +12,7 @@ from typing import Any, Iterable
 from sqlalchemy import insert
 from sqlalchemy.orm import Session
 
-from app.core.asset_cleaners import hostname_placeholder, os_family as raw_os_family
+from app.core.asset_cleaners import clean_ipv6, hostname_placeholder, os_family as raw_os_family
 from app.core.timezone import beijing_now
 from app.models.foeye3_host import Foeye3HostAsset
 from app.models.foeye3_service import Foeye3ServiceAsset
@@ -161,6 +161,25 @@ def _mac_from_nics(cards: Any, display_ip: Any) -> str:
     return ""
 
 
+def _ipv6_from_nics(cards: Any, display_ip: Any) -> str:
+    """从青藤 network_cards 取主机 IPv6：只取 ipv4 等于主机 display_ip 的那块网卡。
+
+    和 MAC 用同一块网卡，IPv4、IPv6、MAC 才对得上。对不上任何网卡时返回空串，
+    不回退到其他网卡，不编造。
+    """
+    if not isinstance(cards, list):
+        return ""
+    ip = _text(display_ip)
+    if not ip:
+        return ""
+    for card in cards:
+        if not isinstance(card, dict):
+            continue
+        if _text(card.get("ipv4")) == ip:
+            return clean_ipv6(card.get("ipv6"))
+    return ""
+
+
 def _qt_status(agent_status: Any) -> str:
     mapping = {0: "online", 1: "offline", 2: "disabled"}
     try:
@@ -229,6 +248,7 @@ def map_qingteng_host(row: QingtengHostAsset) -> dict:
         "host_key": _text(row.agent_id, 128),
         "asset_name": hostname_placeholder(row.hostname, ip)[:512],
         "ip": ip,
+        "ipv6": _ipv6_from_nics(row.network_cards, row.display_ip),
         "ip_external": _text(row.external_ip, 64),
         "mac": _mac_from_nics(row.network_cards, row.display_ip),
         "os_family": std_os_family(row.platform),
@@ -257,6 +277,7 @@ def map_jiaotu_host(row: JiaotuHostAsset) -> dict:
         "adv_version": _text(row.adv_version),
     }
     extra.update(_payload(row.extra))
+    ipv6 = clean_ipv6(extra.pop("ipv6", ""))
     os_raw = _text(row.os_name)
     return {
         "source_code": "JT",
@@ -266,6 +287,7 @@ def map_jiaotu_host(row: JiaotuHostAsset) -> dict:
         "host_key": _text(row.machine_uuid, 128),
         "asset_name": hostname_placeholder(row.machine_name, ip)[:512],
         "ip": ip,
+        "ipv6": ipv6,
         "ip_external": _text(row.extranet_ip, 64),
         "mac": _text(row.mac, 64),
         "os_family": std_os_family(os_raw),
@@ -308,6 +330,7 @@ def map_tianqing_host(row: TianqingEndpointAsset) -> dict:
         "host_key": _text(row.client_id, 128),
         "asset_name": hostname_placeholder(row.computer_name, ip)[:512],
         "ip": ip,
+        "ipv6": clean_ipv6(getattr(row, "report_ipv6", "")),
         "ip_external": "",
         "mac": _text(row.mac, 64),
         "os_family": std_os_family(os_raw),
@@ -559,6 +582,7 @@ def map_foeye_host(row: Foeye3HostAsset) -> dict | None:
     if not ip:
         return None
     extra = _payload(row.extra)
+    ipv6 = clean_ipv6(extra.pop("ipv6", "") or getattr(row, "ipv6", ""))
     extra.update({
         "mac": _text(row.mac),
         "city": _text(row.city),
@@ -573,6 +597,7 @@ def map_foeye_host(row: Foeye3HostAsset) -> dict | None:
         "device_name": _text(row.foeye3_device_name, 255),
         "surface_kind": "ip",
         "ip": ip,
+        "ipv6": ipv6,
         "port": None,
         "protocol": "",
         "domain": "",
@@ -603,6 +628,7 @@ def map_foeye_service(row: Foeye3ServiceAsset, ip_state: dict[tuple[int, str], s
     if not ip:
         return None
     extra = _payload(row.extra)
+    ipv6 = clean_ipv6(extra.pop("ipv6", "") or getattr(row, "ipv6", ""))
     extra.update({
         "subdomain": _text(row.subdomain),
         "banner": _text(row.banner)[:4096],
@@ -616,6 +642,7 @@ def map_foeye_service(row: Foeye3ServiceAsset, ip_state: dict[tuple[int, str], s
         "device_name": _text(row.foeye3_device_name, 255),
         "surface_kind": "service",
         "ip": ip,
+        "ipv6": ipv6,
         "port": _port(row.port),
         "protocol": _text(row.protocol, 64).lower(),
         "domain": _text(row.domain, 255).lower(),
@@ -642,7 +669,7 @@ def map_foeye_service(row: Foeye3ServiceAsset, ip_state: dict[tuple[int, str], s
 
 
 HOST_UPDATE = [
-    "device_id", "device_name", "host_key", "asset_name", "ip", "ip_external", "mac",
+    "device_id", "device_name", "host_key", "asset_name", "ip", "ipv6", "ip_external", "mac",
     "os_family", "os_version", "os_raw", "biz_group", "owner", "status", "asset_type",
     "cpu_core", "cpu_model", "memory_mb", "agent_version", "extra", "batch_id", "updated_at",
 ]
@@ -657,7 +684,7 @@ ITEM_UPDATE = [
     "vendor", "run_user", "status", "installed_at", "payload", "batch_id", "updated_at",
 ]
 SURFACE_UPDATE = [
-    "device_id", "device_name", "surface_kind", "ip", "port", "protocol", "domain",
+    "device_id", "device_name", "surface_kind", "ip", "ipv6", "port", "protocol", "domain",
     "hostname", "title", "server", "product", "asset_name", "company", "business_app",
     "owner", "computer_room", "state", "asset_level", "is_honeypot", "is_fraud",
     "is_xc", "discover_way", "last_seen_at", "extra", "batch_id", "updated_at",
@@ -741,16 +768,22 @@ def _iter_model(db: Session, model, extra_filter=None) -> Iterable:
 def _surface_mappers() -> list[tuple[type, object | None, Any]]:
     """测绘表的两路映射：先写 IP 行并记下 (设备, IP) → 状态，端口行据此继承状态。"""
     ip_state: dict[tuple[int, str], str] = {}
+    ip_ipv6: dict[tuple[int, str], str] = {}
 
     def map_host(row: Foeye3HostAsset) -> dict | None:
         mapped = map_foeye_host(row)
         if mapped is not None:
-            ip_state[(mapped["device_id"], mapped["ip"])] = mapped["state"]
+            key = (mapped["device_id"], mapped["ip"])
+            ip_state[key] = mapped["state"]
+            ip_ipv6[key] = mapped.get("ipv6") or ""
         return mapped
 
-    # IP 行写完后再取端口行，此时 ip_state 已齐全
+    # IP 行写完后再取端口行，此时 ip_state / ip_ipv6 已齐全
     def map_service(row: Foeye3ServiceAsset) -> dict | None:
-        return map_foeye_service(row, ip_state)
+        mapped = map_foeye_service(row, ip_state)
+        if mapped is not None and not mapped.get("ipv6"):
+            mapped["ipv6"] = ip_ipv6.get((mapped["device_id"], mapped["ip"]), "")
+        return mapped
 
     return [
         (Foeye3HostAsset, None, map_host),

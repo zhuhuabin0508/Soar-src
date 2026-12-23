@@ -42,6 +42,7 @@ TIANQING_ENDPOINT_FIELDS = [
     "computer_name",
     "ip",
     "report_ip",
+    "report_ipv6",
     "mac",
     "os_type",
     "os_name",
@@ -86,6 +87,7 @@ TIANQING_FIELD_LABELS = {
     "computer_name": "计算机名",
     "ip": "通信 IP",
     "report_ip": "上报 IP",
+    "report_ipv6": "上报 IPv6",
     "mac": "MAC 地址",
     "os_type": "操作系统类型",
     "os_name": "操作系统",
@@ -139,6 +141,7 @@ class TianqingEndpointAsset(Base):
     computer_name = Column(String(255), nullable=False, default="")
     ip = Column(String(64), nullable=False, default="")
     report_ip = Column(String(64), nullable=False, default="")
+    report_ipv6 = Column(String(64), nullable=False, default="")
     mac = Column(String(64), nullable=False, default="")
 
     os_type = Column(String(32), nullable=False, default="")

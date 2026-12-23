@@ -77,6 +77,33 @@ def clean_ip(raw: Any) -> str:
     return value
 
 
+def clean_ipv6(raw: Any, max_length: int = 512) -> str:
+    """保留真实 IPv6。去掉前缀长度，多个地址用逗号连接；非法片段丢掉，不编造。"""
+    value = str(raw or "").strip()
+    if not value:
+        return ""
+    kept: list[str] = []
+    seen: set[str] = set()
+    for token in IP_SPLIT_RE.split(value):
+        token = token.strip().strip("[]")
+        if not token:
+            continue
+        if "/" in token:
+            token = token.split("/", 1)[0].strip()
+        if not token:
+            continue
+        try:
+            addr = ipaddress.IPv6Address(token)
+        except ValueError:
+            continue
+        text = str(addr)
+        if text in seen:
+            continue
+        seen.add(text)
+        kept.append(text)
+    return ",".join(kept)[:max_length]
+
+
 def clean_mac(raw: Any) -> str:
     """MAC 归一：AA:BB:CC:DD:EE:FF；拒绝零 MAC、广播、组播（与既有实现一致）。"""
     value = str(raw or "").strip()

@@ -46,6 +46,7 @@ class StdAssetHost(Base):
     host_key = Column(String(128), nullable=False)
     asset_name = Column(String(512), nullable=False, default="")
     ip = Column(String(64), nullable=False, default="")
+    ipv6 = Column(String(512), nullable=False, default="")
     ip_external = Column(String(64), nullable=False, default="")
     mac = Column(String(64), nullable=False, default="")
     os_family = Column(String(32), nullable=False, default="")
@@ -73,6 +74,7 @@ class StdAssetHost(Base):
             "host_key": self.host_key,
             "asset_name": self.asset_name or "",
             "ip": self.ip or "",
+            "ipv6": self.ipv6 or "",
             "ip_external": self.ip_external or "",
             "mac": self.mac or "",
             "os_family": self.os_family or "",
@@ -225,6 +227,7 @@ class StdAssetSurface(Base):
     device_name = Column(String(255), nullable=False, default="")
     surface_kind = Column(String(16), nullable=False)
     ip = Column(String(64), nullable=False)
+    ipv6 = Column(String(512), nullable=False, default="")
     port = Column(Integer, nullable=True)
     protocol = Column(String(64), nullable=False, default="")
     domain = Column(String(255), nullable=False, default="")
@@ -257,6 +260,7 @@ class StdAssetSurface(Base):
             "device_name": self.device_name or "",
             "surface_kind": self.surface_kind,
             "ip": self.ip,
+            "ipv6": self.ipv6 or "",
             "port": self.port,
             "protocol": self.protocol or "",
             "domain": self.domain or "",

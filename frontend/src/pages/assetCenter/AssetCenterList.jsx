@@ -185,6 +185,9 @@ export default function AssetCenterList() {
     const cols = [
       { key: 'host_name', header: '资产名称', width: '180px', render: (r) => r.host_name || '—' },
       { key: 'ip', header: 'IP', width: '130px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
+      { key: 'ipv6', header: 'IPv6', width: '220px', className: 'font-mono tabular-nums', render: (r) => (
+        <span title={r.ipv6 || ''}>{r.ipv6 || '—'}</span>
+      ) },
       { key: 'mac', header: 'MAC', width: '150px', className: 'font-mono tabular-nums', render: (r) => r.mac || '—' },
       { key: 'asset_type_label', header: '类型', width: '90px', render: (r) => r.asset_type_label || '—' },
       { key: 'owner_org_name', header: '归属单位', width: '160px', render: (r) => r.owner_org_name || '—' },
