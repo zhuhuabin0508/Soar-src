@@ -22,7 +22,6 @@ from app.core.audit import get_client_ip
 from app.core.data_access import (
     DataScopeContext,
     apply_org_node,
-    apply_scope,
     get_scope_context,
     resolve_write_org_node,
 )
@@ -697,8 +696,8 @@ def _apply_asset_filters(
     if org_node_id is not None and db is not None:
         # 页面按组织节点筛选：选中父节点时同时包含其全部下级
         query = apply_org_node(query, Asset.org_node_id, org_node_id, db)
-    if ctx is not None:
-        query = apply_scope(query, Asset, ctx)
+    # 资产清单只走功能权限，不按调用人组织范围裁剪。
+    # ctx 仍保留给调用方，避免改动列表/IP 搜索的参数传递。
     return query
 
 
@@ -1131,7 +1130,6 @@ def get_field_options(
     返回 ``field_values`` 供模板字段筛选下拉补全选项。
     """
     base = db.query(Asset)
-    base = apply_scope(base, Asset, get_scope_context(db, current))
     if type_code:
         base = base.filter(Asset.type_code == type_code)
 
@@ -1172,7 +1170,6 @@ def get_asset_stats(
 ) -> dict:
     """资产统计信息（总数 / 按类型 / 按来源 / 按重要性 / 按状态 / 按模板）。"""
     query = db.query(Asset)
-    query = apply_scope(query, Asset, get_scope_context(db, current))
     if type_code:
         query = query.filter(Asset.type_code == type_code)
 
@@ -1231,7 +1228,6 @@ def get_asset_overview(
     from datetime import timedelta
 
     base = db.query(Asset)
-    base = apply_scope(base, Asset, get_scope_context(db, current))
     total = base.count()
 
     # 模板元信息 + 每个模板下资产数
@@ -1351,7 +1347,6 @@ def export_assets(
             if k:
                 selected_fields.add(k)
     query = db.query(Asset)
-    query = apply_scope(query, Asset, get_scope_context(db, user))
     if ids:
         # 解析逗号分隔的 ID，忽略非法值
         id_list = []
@@ -2391,7 +2386,6 @@ def detect_duplicates(
     base = db.query(Asset).filter(
         Asset.identifier != "", Asset.identifier.isnot(None)
     )
-    base = apply_scope(base, Asset, get_scope_context(db, current))
     if type_code:
         base = base.filter(Asset.type_code == type_code)
 
@@ -2489,10 +2483,7 @@ def batch_update_assets(
         for t in db.query(AssetTag).filter(AssetTag.id.in_(all_tag_ids)).all():
             tag_map[t.id] = t
     # 查出受影响资产，逐条更新并记 diff（不用 bulk update 以便记录每条变更）
-    ctx = get_scope_context(db, user)
-    records = apply_scope(
-        db.query(Asset).filter(Asset.id.in_(body.ids)), Asset, ctx
-    ).all()
+    records = db.query(Asset).filter(Asset.id.in_(body.ids)).all()
     updated = 0
     for rec in records:
         before = _asset_snapshot(rec)
@@ -2537,7 +2528,7 @@ def get_asset(
 ) -> dict:
     """获取单个资产详情。"""
     record = db.query(Asset).filter(Asset.id == asset_id).first()
-    if record is None or not assert_in_scope(record.org_node_id, resolve_org_scope(db, current)):
+    if record is None:
         raise HTTPException(status_code=404, detail="资产不存在")
     return _asset_to_dict(record, db)
 
@@ -2552,15 +2543,7 @@ def list_asset_changes(
     """返回指定资产的变更历史（按时间倒序，用于详情抽屉时间线展示）。
 
     即使资产已被删除，历史记录仍保留（asset_id 不级联清理）。
-    已删除资产没有 org_node_id 可校验，普通用户不返回，只有全量范围可见。
     """
-    scope = resolve_org_scope(db, current)
-    asset = db.query(Asset).filter(Asset.id == asset_id).first()
-    if asset is not None:
-        if not assert_in_scope(asset.org_node_id, scope):
-            raise HTTPException(status_code=404, detail="资产不存在")
-    elif not scope.all:
-        raise HTTPException(status_code=404, detail="资产不存在")
     rows = (
         db.query(AssetChange)
         .filter(AssetChange.asset_id == asset_id)
@@ -2604,9 +2587,6 @@ def merge_asset(
         raise HTTPException(status_code=404, detail="源资产不存在")
     if target.id == source.id:
         raise HTTPException(status_code=422, detail="不能合并到自身")
-    scope = resolve_org_scope(db, user)
-    if not assert_in_scope(target.org_node_id, scope) or not assert_in_scope(source.org_node_id, scope):
-        raise HTTPException(status_code=404, detail="资产不存在")
 
     # 合并前校验：从 source 覆盖/并入的 IP 类值必须是合法 IP；非法直接 422，
     # 避免把源资产的脏 IP（主机名/待定/N/A）复制进目标资产。
@@ -2848,7 +2828,7 @@ def update_asset(
     记录 AssetChange(action='update') 字段级 diff。
     """
     record = db.query(Asset).filter(Asset.id == asset_id).first()
-    if record is None or not assert_in_scope(record.org_node_id, resolve_org_scope(db, user)):
+    if record is None:
         raise HTTPException(status_code=404, detail="资产不存在")
 
     org_node_id = record.org_node_id
@@ -3018,7 +2998,7 @@ def delete_asset(
 ) -> dict:
     """删除资产（需资产清单删除权限）。记录 AssetChange(action='delete')。"""
     record = db.query(Asset).filter(Asset.id == asset_id).first()
-    if record is None or not assert_in_scope(record.org_node_id, resolve_org_scope(db, user)):
+    if record is None:
         raise HTTPException(status_code=404, detail="资产不存在")
     identifier = record.identifier
     agent_id = record.agent_id
@@ -3053,10 +3033,7 @@ def batch_delete_assets(
     if not ids:
         return {"ok": True, "deleted": 0}
     ip = get_client_ip(request) if request else None
-    ctx = get_scope_context(db, user)
-    records = apply_scope(
-        db.query(Asset).filter(Asset.id.in_(ids)), Asset, ctx
-    ).all()
+    records = db.query(Asset).filter(Asset.id.in_(ids)).all()
     for rec in records:
         _record_asset_change(
             db, rec.id, rec.agent_id, "delete",
