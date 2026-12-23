@@ -13,12 +13,13 @@ export default defineConfig({
     chunkSizeWarningLimit: 1200,
     rollupOptions: {
       output: {
-        manualChunks: {
-          react: ['react', 'react-dom', 'react-router-dom'],
-          echarts: ['echarts', 'echarts-for-react'],
-          reactflow: ['reactflow', '@tanstack/react-virtual'],
-          xlsx: ['xlsx', 'docx-preview'],
-          zustand: ['zustand'],
+        manualChunks(id) {
+          if (!id.includes('node_modules')) return
+          if (id.includes('react-router-dom') || id.includes('react-dom') || /[\\/]react[\\/]/.test(id)) return 'react'
+          if (id.includes('echarts')) return 'echarts'
+          if (id.includes('reactflow') || id.includes('react-virtual')) return 'reactflow'
+          if (id.includes('xlsx') || id.includes('docx-preview')) return 'xlsx'
+          if (id.includes('zustand')) return 'zustand'
         },
       },
     },

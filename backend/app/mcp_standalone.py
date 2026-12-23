@@ -130,7 +130,14 @@ async def _mcp_auth_middleware(request: Request, call_next):
 try:
     from app.mcp.server import server as mcp_server
 
-    app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/"))
+    from mcp.server.transport_security import TransportSecuritySettings
+
+    _allowed_hosts = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    if _allowed_hosts:
+        _ts = TransportSecuritySettings(allowed_hosts=_allowed_hosts, allowed_origins=["*"])
+    else:
+        _ts = TransportSecuritySettings(enable_dns_rebinding_protection=False)
+    app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/", transport_security=_ts))
     logger.info("MCP Server 已挂载: /mcp")
 except Exception as exc:  # noqa: BLE001
     logger.warning("MCP Server 挂载失败（跳过）: %s", exc)
