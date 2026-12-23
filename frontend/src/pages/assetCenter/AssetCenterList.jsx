@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { CheckCircle2, FilePlus2, RefreshCw, Tag, Undo2 } from 'lucide-react'
+import { CheckCircle2, FilePlus2, Pencil, RefreshCw, Tag } from 'lucide-react'
 import request from '../../api/client'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
@@ -15,14 +15,15 @@ const RISK_VARIANT = { HIGH: 'danger', MEDIUM: 'warning', LOW: 'success' }
 const STATUS_VARIANT = {
   UNCLAIMED: 'warning',
   CLAIMED: 'info',
+  MAC_PENDING: 'info',
   REGISTERED: 'success',
   OUT_OF_USE: 'neutral',
 }
+// 认领池只收清洗后有 IP+MAC 的主机、终端、测绘；综合运管、政务云不进认领池
 const SOURCE_OPTIONS = [
   { value: 'QT', label: '青藤万相' },
   { value: 'JT', label: '椒图云锁' },
   { value: 'TQ', label: '奇安信天擎' },
-  { value: 'GC', label: '综合运管' },
   { value: 'FY', label: '内网测绘' },
 ]
 
@@ -98,26 +99,6 @@ export default function AssetCenterList() {
     }
   }, [canEdit, load])
 
-  const unclaim = useCallback(async (row) => {
-    if (!canEdit || !row) return
-    const ok = await confirm({
-      title: '取消认领',
-      message: `确认取消「${row.host_name || row.ip}」的认领？`,
-      confirmText: '取消认领',
-    })
-    if (!ok) return
-    setBusyKey(row.discovery_key)
-    try {
-      await assetV7Api.unclaim(row.discovery_key)
-      toast.success('已取消认领')
-      load()
-    } catch (e) {
-      toast.error(e.message || '取消认领失败')
-    } finally {
-      setBusyKey('')
-    }
-  }, [canEdit, load])
-
   const register = useCallback(async (row) => {
     if (!canEdit || !row) return
     setBusyKey(row.discovery_key)
@@ -131,7 +112,11 @@ export default function AssetCenterList() {
         claim_key: row.discovery_key,
       })
       if (row.ip) params.set('ip', row.ip)
-      if (row.host_name) params.set('name', row.host_name)
+      // 资产名称先用清洗后的名称；之后有人导入或编辑时以人工填写的值为准
+      if (row.host_name) params.set('name', row.host_name.slice(0, 64))
+      // 终端按 IP+MAC 对应台账，登记时带上清洗记录里的 MAC 和终端类别
+      if (row.mac) params.set('mac', row.mac)
+      if (row.asset_type === 'terminal') params.set('category', 'TERMINAL')
       navigate(`/assets/center/entry-v7?${params.toString()}`)
     } catch (e) {
       toast.error(e.message || '操作失败')
@@ -200,6 +185,7 @@ export default function AssetCenterList() {
     const cols = [
       { key: 'host_name', header: '资产名称', width: '180px', render: (r) => r.host_name || '—' },
       { key: 'ip', header: 'IP', width: '130px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
+      { key: 'mac', header: 'MAC', width: '150px', className: 'font-mono tabular-nums', render: (r) => r.mac || '—' },
       { key: 'asset_type_label', header: '类型', width: '90px', render: (r) => r.asset_type_label || '—' },
       { key: 'owner_org_name', header: '归属单位', width: '160px', render: (r) => r.owner_org_name || '—' },
       { key: 'source_label', header: '来源', width: '110px', render: (r) => r.source_label || '—' },
@@ -240,27 +226,41 @@ export default function AssetCenterList() {
               </button>
             ) : '—'
           }
+          // 对应到台账里同一条 MAC 还空着的待补全记录：不另开一条认领，到台账详情里选定 MAC
+          if (r.pool_status === 'MAC_PENDING') {
+            return r.ledger_asset_code ? (
+              <button
+                type="button"
+                className="text-xs text-brand hover:underline"
+                onClick={() => navigate(`/assets/center/ledger?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
+              >
+                补全MAC
+              </button>
+            ) : '—'
+          }
+          // 已经登记过（在审批中或被退回）的记录不再提供「取消认领」「登记资产」：
+          // 被退回的去修改原资产，改完由原提交人在入库确认页重新提交；审批中的没有可做的操作
+          if (r.pool_status === 'CLAIMED') {
+            return r.ledger_review_status === 'REJECTED' && r.ledger_asset_code ? (
+              <button
+                type="button"
+                className="text-xs text-brand hover:underline"
+                onClick={() => navigate(`/assets/center/entry-v7?mode=edit&asset=${encodeURIComponent(r.ledger_asset_code)}`)}
+              >
+                <Pencil className="mr-0.5 inline h-3.5 w-3.5" />修改
+              </button>
+            ) : '—'
+          }
           return (
             <div className="flex flex-wrap gap-2">
-              {r.pool_status === 'CLAIMED' ? (
-                <button
-                  type="button"
-                  className="text-xs text-muted-foreground hover:underline"
-                  disabled={busy}
-                  onClick={() => unclaim(r)}
-                >
-                  <Undo2 className="mr-0.5 inline h-3.5 w-3.5" />取消认领
-                </button>
-              ) : (
-                <button
-                  type="button"
-                  className="text-xs text-brand hover:underline"
-                  disabled={busy}
-                  onClick={() => claim(r)}
-                >
-                  <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />认领
-                </button>
-              )}
+              <button
+                type="button"
+                className="text-xs text-brand hover:underline"
+                disabled={busy}
+                onClick={() => claim(r)}
+              >
+                <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />认领
+              </button>
               <button
                 type="button"
                 className="text-xs text-brand hover:underline"
@@ -275,7 +275,7 @@ export default function AssetCenterList() {
       })
     }
     return cols
-  }, [busyKey, canEdit, claim, unclaim, register, navigate])
+  }, [busyKey, canEdit, claim, register, navigate])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -285,7 +285,7 @@ export default function AssetCenterList() {
     <PageContainer>
       <PageHeader
         title="待认领清单"
-        extra={<span className="text-xs text-muted-foreground">发现池（5 张主机表 + 内网测绘）· 认领不等于入库，登记后生成待入库真资产</span>}
+        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 与台账对得上的显示已入库，对不上的认领后走入库审批</span>}
         actions={
           <>
             {canEdit && (
@@ -361,6 +361,7 @@ export default function AssetCenterList() {
             <option value="unclaimed">待认领</option>
             <option value="claimed">已认领</option>
             <option value="registered">已入库</option>
+            <option value="mac_pending">待补全MAC</option>
             <option value="out_of_use">已退库</option>
             <option value="all">全部状态</option>
           </CompactSelect>

@@ -104,10 +104,27 @@ export default function AssetLedger() {
       ),
     },
     { key: 'ip', header: 'IP', width: '130px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
+    {
+      key: 'mac',
+      header: 'MAC',
+      width: '170px',
+      className: 'font-mono tabular-nums',
+      // 多个候选、没有自动选定：只显示「MAC 待选定」和数量，候选在详情里看
+      // 待重选：原选定来源没了或又冲突，等人工重新选定，不自动改成另一个 MAC
+      render: (r) => {
+        if (r.mac_status === 'RESELECT') {
+          return <Badge variant="danger">MAC 待重选</Badge>
+        }
+        return r.mac || (r.mac_status === 'PENDING_SELECT'
+          ? <Badge variant="warning">MAC 待选定（{r.mac_candidate_count}）</Badge>
+          : <span className="text-muted-foreground">—</span>)
+      },
+    },
     { key: 'org_name', header: '所属单位/部门', width: '170px', render: (r) => r.org_name || '—' },
     { key: 'system_name', header: '关联信息系统', width: '170px', render: (r) => r.system_name || '—' },
     { key: 'category', header: '资产类别', width: '100px', render: (r) => r.category_l1_name || '—' },
     { key: 'category_l2', header: '二级分类', width: '100px', render: (r) => r.category_l2 || '—' },
+    { key: 'inbound_mode', header: '入库方式', width: '90px', render: (r) => r.inbound_mode_name || '—' },
     { key: 'deploy_env', header: '部署环境', width: '90px', render: (r) => r.deploy_env_name || '—' },
     {
       key: 'status',
@@ -139,7 +156,8 @@ export default function AssetLedger() {
           <button type="button" className="text-xs text-brand hover:underline" onClick={() => setDetailCode(r.asset_code)}>
             查看
           </button>
-          {canCreate && r.lifecycle_status === 'IN_USE' && r.status_code !== 'OUTBOUND_PENDING' && (
+          {canCreate && (r.lifecycle_status === 'IN_USE' || r.review_status === 'REJECTED')
+            && r.status_code !== 'OUTBOUND_PENDING' && (
             <button
               type="button"
               className="text-xs text-muted-foreground hover:underline"
@@ -176,7 +194,15 @@ export default function AssetLedger() {
         }
       />
 
-      {stats && (
+      {stats && status === 'REJECTED' && (
+        <Card className="mt-4">
+          <div className="text-sm text-foreground">
+            当前筛选：已退回 {total} 条
+            <span className="ml-2 text-xs text-muted-foreground">已退回的资产不在已入库台账里，改好后由原提交人在入库确认页重新提交</span>
+          </div>
+        </Card>
+      )}
+      {stats && status !== 'REJECTED' && (
         <Card className="mt-4">
           <div className="text-sm text-foreground">
             当前口径：已入库真资产 <span className="font-medium">{stats.total}</span> 条
@@ -270,7 +296,7 @@ export default function AssetLedger() {
       />
 
       {detailCode && (
-        <AssetDetailDrawer assetCode={detailCode} onClose={() => setDetailCode('')} />
+        <AssetDetailDrawer assetCode={detailCode} onClose={() => setDetailCode('')} onChanged={load} />
       )}
     </PageContainer>
   )

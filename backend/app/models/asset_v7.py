@@ -228,7 +228,8 @@ class AssetDiscoveryMark(Base):
     claimed_at = Column(DateTime, nullable=True)
     cancelled_by = Column(Integer, nullable=True)
     cancelled_at = Column(DateTime, nullable=True)
-    # 登记后回填，一条发现记录仅能登记一条真资产
+    # 对应的台账记录：一条发现记录只能对应一条台账记录；反过来一条台账记录可以对应多条来源记录
+    # （不同来源报到同一个匹配身份时都显示已入库），因此不限制本列唯一
     ledger_asset_id = Column(Integer, ForeignKey("department_assets.id"), nullable=True)
     registered_by = Column(Integer, nullable=True)
     registered_at = Column(DateTime, nullable=True)
@@ -236,15 +237,6 @@ class AssetDiscoveryMark(Base):
     version = Column(Integer, nullable=False, default=1)
     created_at = Column(DateTime, default=beijing_now)
     updated_at = Column(DateTime, default=beijing_now, onupdate=beijing_now)
-
-    __table_args__ = (
-        Index(
-            "ux_mark_ledger",
-            "ledger_asset_id",
-            unique=True,
-            postgresql_where="ledger_asset_id IS NOT NULL",
-        ),
-    )
 
 
 class AssetDiscoveryLink(Base):

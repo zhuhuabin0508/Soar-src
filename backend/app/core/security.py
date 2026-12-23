@@ -328,6 +328,18 @@ def validate_outbound_url(url: str, *, field: str = "URL") -> str:
 
 # ============ 轻量数据库迁移 ============
 
+def _index_definition_outdated(engine, index_name: str, expect: str) -> bool:
+    """索引已存在但定义里不含 ``expect``（生效条件是旧口径）时返回 True。"""
+    try:
+        with engine.connect() as conn:
+            row = conn.execute(text(
+                "SELECT indexdef FROM pg_indexes WHERE indexname = :name"
+            ), {"name": index_name}).first()
+    except Exception:  # noqa: BLE001
+        return False
+    return row is not None and expect not in " ".join(str(row[0]).split())
+
+
 def ensure_columns(engine, table_name: str, columns: dict[str, str]) -> None:
     """检查并补齐缺失列（轻量迁移，避免引入 Alembic）。
 
@@ -364,6 +376,7 @@ def _ensure_govcloud_search_indexes(engine) -> None:
         "jiaotu_asset_items",
     ):
         ensure_columns(engine, table, {"row_hash": "VARCHAR(40)"})
+
 
     btree_indexes = (
         ("ix_gch_ip", "govcloud_cloud_hosts", "ip_address"),
@@ -691,6 +704,8 @@ def _ensure_asset_v7_migrations(engine) -> None:
         "CREATE INDEX IF NOT EXISTS ix_asset_batch ON department_assets (batch_no)",
         "CREATE INDEX IF NOT EXISTS ix_asset_layer_biz ON department_assets (layer_business)",
         "CREATE INDEX IF NOT EXISTS ix_asset_layer_db ON department_assets (layer_database)",
+        # 清洗主机表按 IP+MAC 查询（判断已入库、按 IP 取 MAC 都走这个索引）
+        "CREATE INDEX IF NOT EXISTS ix_std_host_ip_mac ON std_asset_host (ip, mac)",
     )
     with engine.begin() as conn:
         for stmt in index_statements:
@@ -700,15 +715,48 @@ def _ensure_asset_v7_migrations(engine) -> None:
                 logger.warning("资产 V7 索引创建失败（忽略）: %s", exc)
 
     # 部分唯一索引单独处理：历史脏数据（重复 IP/序列号）会导致失败，
-    # 按 V7 §8.3 约定输出冲突清单，不自动改值。
+    # 按约定只输出冲突清单，不自动改值。
+    # 旧的「未退库资产一律按 IP 唯一」索引已废弃：终端允许同一 IP 不同 MAC 并存。
+    # 终端判断同时认编码和历史中文类别：TERMINAL / 终端资产 / 终端设备。
+    terminal_in = "btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备')"
+    terminal_not_in = "(category_l1 IS NULL OR btrim(category_l1) NOT IN ('TERMINAL', '终端资产', '终端设备'))"
+    # 用于判断已有索引的定义是否还是旧口径
+    outdated_marker = "'终端设备'"
+    with engine.begin() as conn:
+        conn.execute(text("DROP INDEX IF EXISTS ux_asset_ip_active"))
+        # 认领标记：一条台账记录允许对应多条来源记录（不同来源报到同一个匹配身份都算已入库）
+        conn.execute(text("DROP INDEX IF EXISTS ux_mark_ledger"))
     partial_unique = (
         (
-            "ux_asset_ip_active",
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_ip_active "
-            "ON department_assets (ip) WHERE lifecycle_status <> 'OUT_OF_USE'",
+            "ux_asset_ip_nonterminal",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_ip_nonterminal "
+            f"ON department_assets (ip) WHERE lifecycle_status <> 'OUT_OF_USE' AND {terminal_not_in}",
             "SELECT ip, COUNT(*) FROM department_assets "
-            "WHERE lifecycle_status <> 'OUT_OF_USE' AND ip IS NOT NULL "
+            f"WHERE lifecycle_status <> 'OUT_OF_USE' AND ip IS NOT NULL AND {terminal_not_in} "
             "GROUP BY ip HAVING COUNT(*) > 1 LIMIT 20",
+            outdated_marker,
+        ),
+        (
+            "ux_asset_terminal_ip_mac",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_terminal_ip_mac "
+            "ON department_assets (ip, mac) WHERE lifecycle_status <> 'OUT_OF_USE' "
+            f"AND {terminal_in} AND mac IS NOT NULL AND mac <> ''",
+            "SELECT ip, mac, COUNT(*) FROM department_assets "
+            f"WHERE lifecycle_status <> 'OUT_OF_USE' AND {terminal_in} "
+            "AND mac IS NOT NULL AND mac <> '' "
+            "GROUP BY ip, mac HAVING COUNT(*) > 1 LIMIT 20",
+            outdated_marker,
+        ),
+        (
+            "ux_asset_terminal_ip_nomac",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_terminal_ip_nomac "
+            "ON department_assets (ip) WHERE lifecycle_status <> 'OUT_OF_USE' "
+            f"AND {terminal_in} AND (mac IS NULL OR mac = '')",
+            "SELECT ip, COUNT(*) FROM department_assets "
+            f"WHERE lifecycle_status <> 'OUT_OF_USE' AND {terminal_in} "
+            "AND (mac IS NULL OR mac = '') "
+            "GROUP BY ip HAVING COUNT(*) > 1 LIMIT 20",
+            outdated_marker,
         ),
         (
             "ux_asset_serial",
@@ -716,10 +764,16 @@ def _ensure_asset_v7_migrations(engine) -> None:
             "ON department_assets (serial_no) WHERE serial_no IS NOT NULL",
             "SELECT serial_no FROM department_assets WHERE serial_no IS NOT NULL "
             "GROUP BY serial_no HAVING COUNT(*) > 1 LIMIT 20",
+            None,
         ),
     )
-    for name, ddl, conflict_sql in partial_unique:
+    for name, ddl, conflict_sql, expect in partial_unique:
         try:
+            # 索引已存在但生效条件是旧口径时（IF NOT EXISTS 不会更新定义），删掉重建
+            if expect and _index_definition_outdated(engine, name, expect):
+                with engine.begin() as conn:
+                    conn.execute(text(f"DROP INDEX {name}"))
+                logger.info("轻量迁移: 索引 %s 的生效条件已更新，重建", name)
             with engine.begin() as conn:
                 conn.execute(text(ddl))
         except Exception as exc:  # noqa: BLE001

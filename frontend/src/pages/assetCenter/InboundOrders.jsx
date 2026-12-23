@@ -1,7 +1,9 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CheckCircle2, RefreshCw, Undo2 } from 'lucide-react'
+import { useNavigate } from 'react-router-dom'
+import { CheckCircle2, Pencil, RefreshCw, Undo2 } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
+import { useAuthStore } from '../../store/authStore'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
 import {
@@ -24,6 +26,8 @@ const STATUS_VARIANT = {
 
 export default function InboundOrders() {
   const canConfirm = hasPermission('asset_list', 'edit')
+  const navigate = useNavigate()
+  const currentUserId = useAuthStore((s) => s.user?.id)
   const [tab, setTab] = useState('pending')
   const [rows, setRows] = useState([])
   const [total, setTotal] = useState(0)
@@ -113,6 +117,22 @@ export default function InboundOrders() {
     }
   }, [load])
 
+  const resubmit = useCallback(async (row) => {
+    const ok = await confirm({
+      title: '重新提交入库',
+      message: `「${row.asset_name}」（${row.asset_code}）改好后重新提交？这张入库单会回到待入库，由其他运维人员确认。`,
+      confirmText: '重新提交',
+    })
+    if (!ok) return
+    try {
+      await assetV7Api.resubmitInbound(row.order_no, { version: row.version })
+      toast.success('已重新提交，回到待入库')
+      load()
+    } catch (e) {
+      toast.error(e.message || '重新提交失败')
+    }
+  }, [load])
+
   const columns = useMemo(() => {
     const cols = [
       { key: 'order_no', header: '入库单号', width: '150px', className: 'font-mono text-xs', render: (r) => r.order_no },
@@ -154,11 +174,28 @@ export default function InboundOrders() {
               </button>
             </>
           )}
+          {canConfirm && r.status === 'REJECTED' && (
+            <>
+              <button
+                type="button"
+                className="text-xs text-muted-foreground hover:underline"
+                onClick={() => navigate(`/assets/center/entry-v7?mode=edit&asset=${encodeURIComponent(r.asset_code)}`)}
+              >
+                <Pencil className="mr-0.5 inline h-3.5 w-3.5" />修改
+              </button>
+              {/* 只有原提交人能重新提交；改完后回到本页点「重新提交」 */}
+              {r.applicant_id === currentUserId && (
+                <button type="button" className="text-xs text-brand hover:underline" onClick={() => resubmit(r)}>
+                  <RefreshCw className="mr-0.5 inline h-3.5 w-3.5" />重新提交
+                </button>
+              )}
+            </>
+          )}
         </div>
       ),
     })
     return cols
-  }, [tab, canConfirm, approve, reject])
+  }, [tab, canConfirm, approve, reject, resubmit, navigate, currentUserId])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -168,7 +205,7 @@ export default function InboundOrders() {
     <PageContainer>
       <PageHeader
         title="入库确认"
-        extra={<span className="text-xs text-muted-foreground">待入库 → 运维确认 → 已入库；提交人不能确认本人提交</span>}
+        extra={<span className="text-xs text-muted-foreground">待入库 → 运维确认 → 已入库；提交人不能确认本人提交；被退回的改好后可以重新提交</span>}
         actions={
           <>
             {canConfirm && tab === 'pending' && selected.length > 0 && (

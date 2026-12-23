@@ -48,7 +48,7 @@ class DepartmentAsset(Base):
     deploy_env = Column(String(32), nullable=True)
     # 资产名称
     asset_name = Column(String(255), nullable=True)
-    # 主 IP（IPv4，非退库记录内唯一）
+    # 主 IP（IPv4；未退库记录内：非终端唯一，终端按 IP+MAC，终端 MAC 为空时同一 IP 只留一条）
     ip = Column(String(2048), nullable=True)
     # 外网 IP / 云内 IP（多个逗号分隔）
     ip_external = Column(String(256), nullable=True)
@@ -158,12 +158,41 @@ class DepartmentAsset(Base):
         Index("ix_asset_layer_biz", "layer_business"),
         Index("ix_asset_layer_db", "layer_database"),
         Index("ix_asset_batch", "batch_no"),
-        # 非退库资产主 IP 唯一（部分唯一索引，由迁移创建以处理历史冲突）
+        # 未退库资产的唯一键按是否终端分开（部分唯一索引，由迁移创建以处理历史冲突）
+        # 终端判断同时认编码和历史中文类别：TERMINAL / 终端资产 / 终端设备（应用层 is_terminal_category 同口径）
+        # 非终端：IP 唯一
         Index(
-            "ux_asset_ip_active",
+            "ux_asset_ip_nonterminal",
             "ip",
             unique=True,
-            postgresql_where="lifecycle_status <> 'OUT_OF_USE'",
+            postgresql_where=(
+                "lifecycle_status <> 'OUT_OF_USE' "
+                "AND (category_l1 IS NULL OR btrim(category_l1) "
+                "NOT IN ('TERMINAL', '终端资产', '终端设备'))"
+            ),
+        ),
+        # 终端且 MAC 有值：IP+MAC 唯一
+        Index(
+            "ux_asset_terminal_ip_mac",
+            "ip",
+            "mac",
+            unique=True,
+            postgresql_where=(
+                "lifecycle_status <> 'OUT_OF_USE' "
+                "AND btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备') "
+                "AND mac IS NOT NULL AND mac <> ''"
+            ),
+        ),
+        # 终端且 MAC 为空：同一 IP 只留一条
+        Index(
+            "ux_asset_terminal_ip_nomac",
+            "ip",
+            unique=True,
+            postgresql_where=(
+                "lifecycle_status <> 'OUT_OF_USE' "
+                "AND btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备') "
+                "AND (mac IS NULL OR mac = '')"
+            ),
         ),
         Index(
             "ux_asset_serial",

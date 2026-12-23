@@ -33,6 +33,7 @@ class StdAssetHost(Base):
         UniqueConstraint("source_code", "source_id", name="uq_std_asset_host_source"),
         Index("ix_std_host_status", "status"),
         Index("ix_std_host_ip", "ip"),
+        Index("ix_std_host_ip_mac", "ip", "mac"),
         Index("ix_std_host_os", "os_family"),
         Index("ix_std_host_type", "asset_type"),
     )

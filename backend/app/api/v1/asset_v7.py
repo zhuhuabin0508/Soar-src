@@ -22,16 +22,22 @@
 """
 from __future__ import annotations
 
+import csv
+import io
 import ipaddress
 import re
 from datetime import datetime, timedelta
 from typing import Any, Iterable
 
 from fastapi import APIRouter, Depends, HTTPException, Query
+from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import and_, case, func, literal, or_, select, union_all
+from sqlalchemy import String, and_, case, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session, aliased
 
+from app.core.asset_cleaners import clean_mac
+from app.core.asset_mac import MacConflict, backfill_ledger_mac, mac_candidates, select_ledger_mac
+from app.core.asset_pool_status import sync_pool_inbound_status, sync_pool_inbound_status_safely
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context, resolve_write_org_node
 from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
@@ -41,16 +47,22 @@ from app.dependencies import get_current_user, require_permission
 from app.models.asset_v7 import (
     AssetDiscoveryLink,
     AssetDiscoveryMark,
+    AssetEntryDraft,
     AssetFieldChange,
     AssetLifecycleOrder,
+    AssetSourceSyncState,
     AssetSystemRel,
     AssetTagDict,
     AssetTagRel,
     BusinessSubsystem,
     BusinessSystem,
+    BusinessSystemAlias,
+    NetworkSegment,
+    ServerRoom,
 )
 from app.models.department_asset import DepartmentAsset
 from app.models.org_node import OrgNode
+from app.models.std_asset import StdAssetHost, StdAssetSurface
 from app.models.user import User
 
 router = APIRouter(
@@ -98,6 +110,39 @@ DEPLOY_ENV_LABELS: dict[str, str] = {
     "DR": "灾备",
     "RANGE": "靶场",
 }
+
+# 台账导出：单次上限与列定义（同步导出，超出上限要求缩小筛选）
+EXPORT_MAX_ROWS = 10000
+EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
+    ("asset_code", "资产编号"),
+    ("asset_name", "资产名称"),
+    ("ip", "IP"),
+    ("ip_external", "外网IP"),
+    ("ip_internal", "云内IP"),
+    ("mac", "MAC地址"),
+    ("org_name", "归属单位"),
+    ("system_name", "关联系统"),
+    ("subsystem_name", "子系统"),
+    ("category_name", "资产分类"),
+    ("category_l2", "二级分类"),
+    ("deploy_env_name", "部署环境"),
+    ("status_label", "状态"),
+    ("inbound_mode_name", "入库方式"),
+    ("inbound_at", "入库时间"),
+    ("owner", "负责人"),
+    ("net_sec_owner", "安全责任人"),
+    ("device_vendor", "设备厂商"),
+    ("device_model", "设备型号"),
+    ("room_name", "所属机房"),
+    ("cabinet", "机柜"),
+    ("u_position", "U位"),
+    ("os_name", "操作系统"),
+    ("remark", "备注"),
+    ("updated_at", "更新时间"),
+)
+
+# 录入草稿：有效期 30 天
+DRAFT_TTL_DAYS = 30
 REASON_TYPE_LABELS: dict[str, str] = {
     "OFFLINE": "下线",
     "RELOCATE": "迁移",
@@ -170,6 +215,67 @@ def _validate_ipv4(raw: str) -> str:
         return str(ipaddress.IPv4Address(raw.strip()))
     except ValueError as exc:
         raise _err(422, f"IP 格式不合法：{raw}") from exc
+
+
+def normalize_ledger_mac(raw: str | None) -> str | None:
+    """台账 MAC 统一成大写冒号格式；空值、全零、广播、组播 MAC 返回 None。"""
+    return clean_mac(raw) or None
+
+
+# 终端类别：新写入一律存编码 TERMINAL；历史记录的中文类别「终端资产」「终端设备」同样按终端处理。
+# 与数据库部分唯一索引的生效条件是同一套，改这里必须同步改 security.py 的迁移。
+TERMINAL_CATEGORY_VALUES = ("TERMINAL", "终端资产", "终端设备")
+
+
+def is_terminal_category(value: str | None) -> bool:
+    return (value or "").strip() in TERMINAL_CATEGORY_VALUES
+
+
+def _terminal_category_filter():
+    """台账里「终端记录」的查询条件（与 is_terminal_category 同一套口径）。"""
+    return func.trim(func.coalesce(DepartmentAsset.category_l1, "")).in_(TERMINAL_CATEGORY_VALUES)
+
+
+def find_ledger_conflict(
+    db: Session,
+    *,
+    ip: str,
+    category_l1: str | None,
+    mac: str | None = None,
+    exclude_id: int | None = None,
+) -> DepartmentAsset | None:
+    """按台账唯一键规则返回冲突的未退库记录，没有则返回 None。
+
+    与数据库部分唯一索引保持同一套规则：
+    - 非终端：未退库同一 IP 只能有一条。
+    - 终端且 MAC 有值：未退库同一 IP+MAC 只能有一条。
+    - 终端且 MAC 为空：未退库同一 IP 只能有一条 MAC 为空的记录。
+    """
+    query = db.query(DepartmentAsset).filter(
+        DepartmentAsset.ip == ip,
+        DepartmentAsset.lifecycle_status != "OUT_OF_USE",
+    )
+    if exclude_id:
+        query = query.filter(DepartmentAsset.id != exclude_id)
+    if not is_terminal_category(category_l1):
+        return query.filter(~_terminal_category_filter()).first()
+    query = query.filter(_terminal_category_filter())
+    mac_norm = normalize_ledger_mac(mac)
+    if mac_norm:
+        return query.filter(DepartmentAsset.mac == mac_norm).first()
+    return query.filter(or_(DepartmentAsset.mac.is_(None), DepartmentAsset.mac == "")).first()
+
+
+def ledger_conflict_message(
+    conflict: DepartmentAsset, *, category_l1: str | None, mac: str | None,
+) -> str:
+    """按唯一键规则给出冲突提示，``mac`` 传的是本次要写入的 MAC。"""
+    label = conflict.asset_code or conflict.id
+    if is_terminal_category(category_l1):
+        if normalize_ledger_mac(mac):
+            return f"该终端 IP+MAC 已在台账中存在（{label}）"
+        return f"该 IP 已有一条 MAC 为空的终端记录（{label}）"
+    return f"该 IP 已在台账中存在（{label}）"
 
 
 def _next_asset_code(db: Session) -> str:
@@ -378,6 +484,10 @@ def _serialize_asset(
         "ip_external": asset.ip_external,
         "ip_internal": asset.ip_internal,
         "mac": asset.mac,
+        # MAC 补全状态：AUTO_FILLED 按规则补上 / SELECTED 人工选定 / PENDING_SELECT 多个候选待选定
+        "mac_status": (asset.extra_fields or {}).get("mac_status"),
+        "mac_candidate_count": (asset.extra_fields or {}).get("mac_candidate_count"),
+        "mac_source": (asset.extra_fields or {}).get("mac_source"),
         "org_node_id": asset.org_node_id,
         "org_name": org_names.get(int(asset.org_node_id)) if asset.org_node_id else None,
         "system_id": asset.system_id,
@@ -821,6 +931,109 @@ def ledger_stats(
 
 
 @router.get(
+    "/ledger/export",
+    dependencies=[Depends(require_permission("asset_list", "export"))],
+)
+def export_ledger(
+    keyword: str = Query("", max_length=64),
+    lifecycle_status: str = Query("IN_USE"),
+    org_ids: list[int] | None = Query(None),
+    system_id: int | None = Query(None),
+    category: list[str] | None = Query(None),
+    category_group: str | None = Query(None),
+    risk: str | None = Query(None),
+    deploy_env: str | None = Query(None),
+    mlps_level: str | None = Query(None),
+    layer_business: str | None = Query(None),
+    layer_database: str | None = Query(None),
+    ip_range: str | None = Query(None),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> StreamingResponse:
+    """台账导出 CSV（V7 API-A37 的同步版本，单次最多 10000 行）。"""
+    query = _ledger_query(db, current)
+    query = _apply_ledger_filters(
+        db,
+        query,
+        keyword=keyword,
+        lifecycle_status=lifecycle_status,
+        org_ids=org_ids,
+        system_id=system_id,
+        category=category,
+        category_group=category_group,
+        risk=risk,
+        inbound_mode=None,
+        deploy_env=deploy_env,
+        host_protection=None,
+        terminal_protection=None,
+        mlps_level=mlps_level,
+        is_critical_infra=None,
+        layer_business=layer_business,
+        layer_database=layer_database,
+        updated_days=None,
+        ip_range=ip_range,
+    )
+    rows = (
+        query.order_by(DepartmentAsset.updated_at.desc(), DepartmentAsset.id.desc())
+        .limit(EXPORT_MAX_ROWS + 1)
+        .all()
+    )
+    if len(rows) > EXPORT_MAX_ROWS:
+        raise _err(400, f"导出行数超过 {EXPORT_MAX_ROWS} 行，请缩小筛选范围后重试")
+
+    org_names = org_name_map(db, [int(r.org_node_id) for r in rows if r.org_node_id])
+    room_ids = [int(r.room_id) for r in rows if r.room_id]
+    room_names: dict[int, str] = {}
+    if room_ids:
+        room_names = {
+            int(room.id): room.room_name
+            for room in db.query(ServerRoom).filter(ServerRoom.id.in_(room_ids)).all()
+        }
+
+    buffer = io.StringIO()
+    buffer.write("\ufeff")
+    writer = csv.writer(buffer)
+    writer.writerow([label for _, label in EXPORT_COLUMNS])
+    for asset in rows:
+        status_code, status_label = _display_status(asset, False)
+        values = {
+            "asset_code": asset.asset_code or "",
+            "asset_name": asset.asset_name or "",
+            "ip": asset.ip or "",
+            "ip_external": asset.ip_external or "",
+            "ip_internal": asset.ip_internal or "",
+            "mac": asset.mac or "",
+            "org_name": org_names.get(int(asset.org_node_id), "") if asset.org_node_id else "",
+            "system_name": asset.system_name or "",
+            "subsystem_name": asset.subsystem_name or "",
+            "category_name": _category_name(asset.category_l1) or "",
+            "category_l2": asset.category_l2 or "",
+            "deploy_env_name": DEPLOY_ENV_LABELS.get(asset.deploy_env or "", "") or "",
+            "status_label": status_label,
+            "inbound_mode_name": INBOUND_MODE_LABELS.get(asset.inbound_mode or "", "") or "",
+            "inbound_at": to_beijing_iso(asset.inbound_at) or "",
+            "owner": asset.app_ops_owner or "",
+            "net_sec_owner": asset.security_owner or "",
+            "device_vendor": asset.device_vendor or "",
+            "device_model": asset.device_model or "",
+            "room_name": room_names.get(int(asset.room_id), "") if asset.room_id else "",
+            "cabinet": asset.cabinet or "",
+            "u_position": asset.u_position or "",
+            "os_name": asset.os_name or "",
+            "remark": asset.remark or "",
+            "updated_at": to_beijing_iso(asset.updated_at) or "",
+        }
+        writer.writerow([values.get(key, "") for key, _ in EXPORT_COLUMNS])
+    buffer.seek(0)
+    filename = f"asset_ledger_{beijing_now().strftime('%Y%m%d_%H%M%S')}.csv"
+    return StreamingResponse(
+        iter([buffer.getvalue()]),
+        media_type="text/csv; charset=utf-8",
+        headers={"Content-Disposition": f"attachment; filename={filename}"},
+    )
+
+
+@router.get(
     "/ledger/{asset_code}",
     dependencies=[Depends(require_permission("asset_list", "view"))],
 )
@@ -1182,11 +1395,13 @@ def _validate_asset_payload(
     *,
     exclude_id: int | None = None,
     partial: bool = False,
+    existing: DepartmentAsset | None = None,
 ) -> dict:
     """校验并归一单资产入参，返回落库字段。
 
     ``partial=True`` 用于编辑：只返回请求体中显式提供的字段（必填四项除外），
     未提供的可选字段不参与落库，避免把调用方未覆盖的字段置空。
+    ``existing`` 是被编辑的资产，用于按编辑后的 IP / 类别 / MAC 判断唯一键冲突。
     """
     name = (body.asset_name or "").strip()
     if not (2 <= len(name) <= 64):
@@ -1202,19 +1417,13 @@ def _validate_asset_payload(
     if node is None or node.status != "active":
         raise _err(422, "所属单位已失效，请重新选择")
 
-    # IP 在非退库台账内唯一
-    dup = (
-        db.query(DepartmentAsset)
-        .filter(
-            DepartmentAsset.ip == ip,
-            DepartmentAsset.lifecycle_status != "OUT_OF_USE",
-        )
-    )
-    if exclude_id:
-        dup = dup.filter(DepartmentAsset.id != exclude_id)
-    exists = dup.first()
-    if exists:
-        raise _err(409, f"该 IP 已在台账中存在（{exists.asset_code or exists.id}）")
+    # 唯一键：非终端按 IP，终端按 IP+MAC（终端 MAC 为空时同一 IP 只留一条）
+    mac = normalize_ledger_mac(body.mac)
+    if partial and "mac" not in _provided_fields(body) and existing is not None:
+        mac = existing.mac
+    conflict = find_ledger_conflict(db, ip=ip, category_l1=code, mac=mac, exclude_id=exclude_id)
+    if conflict:
+        raise _err(409, ledger_conflict_message(conflict, category_l1=code, mac=mac))
 
     fields = {
         "asset_name": name,
@@ -1224,7 +1433,7 @@ def _validate_asset_payload(
         "category_l2": _clean(body.category_l2),
         "ip_external": _clean(body.ip_external),
         "ip_internal": _clean(body.ip_internal),
-        "mac": _clean(body.mac).upper().replace("-", ":") if _clean(body.mac) else None,
+        "mac": mac,
         "deploy_env": (body.deploy_env or "PROD").upper(),
         "app_name": _clean(body.app_name),
         "web_app": _clean(body.web_app),
@@ -1260,11 +1469,14 @@ def _validate_asset_payload(
         "remark": _clean(body.remark),
     }
     if partial:
-        # 兼容 pydantic v2（model_fields_set）与 v1（__fields_set__）
-        provided = set(getattr(body, "model_fields_set", None) or getattr(body, "__fields_set__", set()))
-        always = {"asset_name", "ip", "org_node_id", "category_l1"}
-        fields = {key: value for key, value in fields.items() if key in always or key in provided}
+        fields = {key: value for key, value in fields.items()
+                  if key in {"asset_name", "ip", "org_node_id", "category_l1"} or key in _provided_fields(body)}
     return fields
+
+
+def _provided_fields(body) -> set:
+    """请求体里显式提供的字段（兼容 pydantic v2 的 model_fields_set 与 v1 的 __fields_set__）。"""
+    return set(getattr(body, "model_fields_set", None) or getattr(body, "__fields_set__", set()))
 
 
 def _sync_relations(db: Session, asset: DepartmentAsset, rows: list[SystemRelationIn], current: User) -> None:
@@ -1434,41 +1646,27 @@ def _apply_claim(db: Session, asset: DepartmentAsset, body: AssetIn, current: Us
 
 
 def _auto_link_by_ip(db: Session, asset: DepartmentAsset, current: User) -> int:
-    """入库确认时按主 IP 自动建立弱关联（V7 §8.5 自动匹配规则）。
+    """入库确认后建立弱关联，匹配规则与认领池判断已入库的规则相同。
 
-    发现池五张主机表按 IP 精确匹配，命中则逐条写 ``IP_MATCH`` 链接。
-    返回新建链接数。
+    非终端按 IP；终端按 IP+MAC（终端 MAC 为空时对应到同一 IP 的终端记录）。
+    命中的清洗记录逐条写 ``IP_MATCH`` 链接，返回新建链接数。
     """
-    from app.models.govcloud_asset import GovCloudBareMetal, GovCloudCloudHost
-    from app.models.jiaotu_host import JiaotuHostAsset
-    from app.models.qingteng_host import QingtengHostAsset
-    from app.models.tianqing_endpoint import TianqingEndpointAsset
+    pool = _discovery_pool_subquery()
+    # 清洗表里各来源的 MAC 写法不一，比较前统一成不带分隔符的大写形式
+    pool_mac_digits = func.upper(func.replace(func.replace(func.coalesce(pool.c.mac, ""), "-", ""), ":", ""))
+    stmt = select(pool.c.source_code, pool.c.source_table, pool.c.source_id).where(pool.c.ip == asset.ip)
+    if is_terminal_category(asset.category_l1):
+        stmt = stmt.where(pool.c.asset_type == "terminal")
+        mac = normalize_ledger_mac(asset.mac)
+        if mac:
+            stmt = stmt.where(pool_mac_digits == mac.replace(":", ""))
+    else:
+        stmt = stmt.where(pool.c.asset_type != "terminal")
+    # 同一个 IP 下可能有成千上万条来源记录，单个资产最多关联这么多条
+    candidates = db.execute(stmt.order_by(pool.c.source_code, pool.c.source_id).limit(AUTO_LINK_LIMIT)).all()
 
     matched = 0
-    candidates: list[tuple[str, str, str, str]] = []
-    # (source_code, source_table, source_record_id, ip)
-    qt = db.query(QingtengHostAsset.source_id).filter(
-        QingtengHostAsset.display_ip == asset.ip
-    ).limit(20).all()
-    candidates += [("QT", "qingteng_hosts", str(r[0]), asset.ip) for r in qt]
-    jt = db.query(JiaotuHostAsset.source_id).filter(
-        JiaotuHostAsset.intranet_ip == asset.ip
-    ).limit(20).all()
-    candidates += [("JT", "jiaotu_hosts", str(r[0]), asset.ip) for r in jt]
-    tq = db.query(TianqingEndpointAsset.source_id).filter(
-        TianqingEndpointAsset.ip == asset.ip
-    ).limit(20).all()
-    candidates += [("TQ", "tianqing_endpoints", str(r[0]), asset.ip) for r in tq]
-    gc = db.query(GovCloudCloudHost.source_id).filter(
-        GovCloudCloudHost.ip_address == asset.ip
-    ).limit(20).all()
-    candidates += [("GC", "govcloud_cloud_hosts", str(r[0]), asset.ip) for r in gc]
-    gm = db.query(GovCloudBareMetal.source_id).filter(
-        GovCloudBareMetal.ip_address == asset.ip
-    ).limit(20).all()
-    candidates += [("GC", "govcloud_bare_metals", str(r[0]), asset.ip) for r in gm]
-
-    for source_code, table, record_id, ip in candidates:
+    for source_code, source_table, record_id in candidates:
         key = f"{source_code}:{record_id}"
         exists = (
             db.query(AssetDiscoveryLink)
@@ -1485,16 +1683,106 @@ def _auto_link_by_ip(db: Session, asset: DepartmentAsset, current: User) -> int:
                 asset_id=asset.id,
                 discovery_key=key,
                 source_code=source_code,
-                source_table=table,
+                source_table=source_table,
                 source_record_id=record_id,
                 match_type="IP_MATCH",
-                matched_ip=ip,
+                matched_ip=asset.ip,
                 is_active=True,
                 created_by=current.id,
             )
         )
         matched += 1
     return matched
+
+
+def _get_scoped_asset(db: Session, asset_code: str, current: User) -> DepartmentAsset:
+    asset = (
+        db.query(DepartmentAsset)
+        .filter(DepartmentAsset.asset_code == asset_code)
+        .first()
+    )
+    if asset is None or not assert_in_scope(asset.org_node_id, resolve_org_scope(db, current)):
+        raise _err(404, "资产不存在或无权查看")
+    return asset
+
+
+@router.get(
+    "/ledger/{asset_code}/mac-candidates",
+    dependencies=[Depends(require_permission("asset_list", "view"))],
+)
+def ledger_mac_candidates(
+    asset_code: str,
+    page: int = Query(1, ge=1),
+    page_size: int = Query(10, ge=1, le=100),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """资产 MAC 候选（只查清洗主机表，分页返回；来源、机器名称、MAC、在线状态、来源编号）。"""
+    asset = _get_scoped_asset(db, asset_code, current)
+    candidates = mac_candidates(db, asset.ip)
+    start = (page - 1) * page_size
+    return {
+        "asset_code": asset.asset_code,
+        "ip": asset.ip,
+        "mac": asset.mac,
+        "mac_status": (asset.extra_fields or {}).get("mac_status"),
+        "total": len(candidates),
+        "page": page,
+        "page_size": page_size,
+        "items": candidates[start:start + page_size],
+    }
+
+
+class MacSelectIn(BaseModel):
+    mac: str = Field(..., max_length=32)
+    reason: str | None = Field(None, max_length=200)
+
+
+@router.post(
+    "/ledger/{asset_code}/mac/select",
+    status_code=200,
+    dependencies=[Depends(require_permission("asset_list", "edit"))],
+)
+def ledger_select_mac(
+    asset_code: str,
+    body: MacSelectIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """人工选定 MAC：候选必须来自清洗主机表里同一 IP 的记录；终端的 IP+MAC 不能与台账里已有的重复。"""
+    asset = _get_scoped_asset(db, asset_code, current)
+    if asset.lifecycle_status == "OUT_OF_USE":
+        raise _err(409, "已退库资产不可修改 MAC")
+    before = asset.mac
+    try:
+        source = select_ledger_mac(db, asset, body.mac)
+    except MacConflict as exc:
+        raise _err(409, str(exc)) from exc
+    except ValueError as exc:
+        raise _err(422, str(exc)) from exc
+    _write_change(
+        db,
+        entity_type="ASSET",
+        entity_id=asset.id,
+        asset_id=asset.id,
+        change_type="UPDATE",
+        field_name="mac",
+        before_value=before,
+        after_value=asset.mac,
+        current=current,
+        reason=body.reason or "人工选定 MAC",
+    )
+    asset.version = int(asset.version or 1) + 1
+    asset.updated_by = current.id
+    _audit(db, current, "mac_select", "department_asset", asset_code, {"mac": asset.mac, "source": source})
+    # MAC 补全后，认领池里对应的来源记录按 IP+MAC 对上台账，回写为已入库
+    pool_status = sync_pool_inbound_status(db)
+    db.commit()
+    db.refresh(asset)
+    return {
+        "asset_code": asset.asset_code, "ip": asset.ip, "mac": asset.mac,
+        "mac_source": source, "pool_status": pool_status,
+    }
 
 
 @router.post("/ledger", status_code=201, dependencies=[Depends(require_permission("asset_list", "edit"))])
@@ -1615,8 +1903,8 @@ def update_asset(
     if body.version is not None and int(body.version) != int(asset.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
 
-    fields = _validate_asset_payload(db, body, current, exclude_id=asset.id, partial=True)
-    provided = set(getattr(body, "model_fields_set", None) or getattr(body, "__fields_set__", set()))
+    fields = _validate_asset_payload(db, body, current, exclude_id=asset.id, partial=True, existing=asset)
+    provided = _provided_fields(body)
     changed: list[tuple[str, Any, Any]] = []
     for key, value in fields.items():
         before = getattr(asset, key)
@@ -2135,12 +2423,14 @@ DISCOVERY_ASSET_TYPE_LABELS: dict[str, str] = {
 DISCOVERY_CLAIM_LABELS: dict[str, str] = {
     "UNCLAIMED": "待认领",
     "CLAIMED": "已认领",
+    "MAC_PENDING": "待补全MAC",
     "REGISTERED": "已入库",
     "OUT_OF_USE": "已退库",
 }
 DISCOVERY_CLAIM_FILTERS: dict[str, str] = {
     "unclaimed": "UNCLAIMED",
     "claimed": "CLAIMED",
+    "mac_pending": "MAC_PENDING",
     "registered": "REGISTERED",
     "out_of_use": "OUT_OF_USE",
     "all": "",
@@ -2154,10 +2444,15 @@ DISCOVERY_SOURCE_ALIASES: dict[str, str] = {
     "FY": "FY", "INTRANET_MAPPING": "FY",
 }
 _DISCOVERY_KEY_RE = re.compile(r"^([A-Za-z_]+):(.+)$")
+# 入库确认后，一条资产最多自动关联的清洗来源记录数（同一个 IP 下可能有成千上万条）
+AUTO_LINK_LIMIT = 100
 
 
 def _resolve_discovery_record(db: Session, discovery_key: str) -> dict | None:
-    """解析发现键 ``{来源编码}:{来源记录ID}`` 并核验来源记录存在。"""
+    """解析发现键 ``{来源编码}:{来源编号}``，到清洗表里核验来源记录存在。
+
+    主机、终端在清洗主机表，测绘在测绘表；清洗表里的一行可以再回到原始表。
+    """
     text = (discovery_key or "").strip()
     matched = _DISCOVERY_KEY_RE.match(text)
     if not matched:
@@ -2167,53 +2462,24 @@ def _resolve_discovery_record(db: Session, discovery_key: str) -> dict | None:
     code = DISCOVERY_SOURCE_ALIASES.get(prefix)
     if code is None or not record_id:
         return None
-    from app.models.foeye3_host import Foeye3HostAsset
-    from app.models.govcloud_asset import GovCloudBareMetal, GovCloudCloudHost
-    from app.models.jiaotu_host import JiaotuHostAsset
-    from app.models.qingteng_host import QingtengHostAsset
-    from app.models.tianqing_endpoint import TianqingEndpointAsset
-
-    record = None
-    table = ""
-    if code == "QT":
-        record = db.query(QingtengHostAsset).filter(QingtengHostAsset.source_id == record_id).first()
-        table = "qingteng_hosts"
-    elif code == "JT":
-        record = db.query(JiaotuHostAsset).filter(JiaotuHostAsset.source_id == record_id).first()
-        table = "jiaotu_hosts"
-    elif code == "TQ":
-        record = (
-            db.query(TianqingEndpointAsset)
-            .filter(TianqingEndpointAsset.source_id == record_id)
+    if code in ("QT", "JT", "TQ"):
+        exists = (
+            db.query(StdAssetHost.id)
+            .filter(StdAssetHost.source_code == code, StdAssetHost.source_id == record_id)
             .first()
         )
-        table = "tianqing_endpoints"
+        table = "std_asset_host"
     elif code == "FY":
-        record = db.query(Foeye3HostAsset).filter(Foeye3HostAsset.source_id == record_id).first()
-        table = "foeye3_hosts"
-    else:  # GC：云主机 / 裸金属（与 _auto_link_by_ip 的键空间保持一致）
-        if prefix == "BARE_METAL":
-            record = (
-                db.query(GovCloudBareMetal)
-                .filter(GovCloudBareMetal.source_id == record_id)
-                .first()
-            )
-            table = "govcloud_bare_metals"
-        if record is None:
-            record = (
-                db.query(GovCloudCloudHost)
-                .filter(GovCloudCloudHost.source_id == record_id)
-                .first()
-            )
-            table = "govcloud_cloud_hosts"
-        if record is None:
-            record = (
-                db.query(GovCloudBareMetal)
-                .filter(GovCloudBareMetal.source_id == record_id)
-                .first()
-            )
-            table = "govcloud_bare_metals"
-    if record is None:
+        exists = (
+            db.query(StdAssetSurface.id)
+            .filter(StdAssetSurface.source_code == code, StdAssetSurface.source_id == record_id)
+            .first()
+        )
+        table = "std_asset_surface"
+    else:
+        # 综合运管、政务云不进认领池，不能再按这些来源认领
+        return None
+    if exists is None:
         return None
     return {"source_code": code, "source_table": table, "source_record_id": record_id}
 
@@ -2243,94 +2509,83 @@ def _upsert_discovery_mark(db: Session, discovery_key: str) -> AssetDiscoveryMar
     return mark
 
 
+def _mac_digits_sql(column):
+    """MAC 去掉分隔符、转成大写，只剩十六进制字符（与 ``clean_mac`` 比较前的归一一致）。"""
+    expr = func.coalesce(column, "")
+    for sep in (":", "-", ".", " "):
+        expr = func.replace(expr, sep, "")
+    return func.upper(expr)
+
+
+def _valid_mac_sql(column):
+    """「有真实 MAC」的 SQL 判断，与台账补 MAC 的规则（``asset_cleaners.clean_mac``）一致：
+    去掉分隔符后共 12 位、不是全零或广播地址、不是组播地址（首字节为奇数）。
+    写不成单个地址的（例如多个 MAC 拼在一起）同样不算。"""
+    digits = _mac_digits_sql(column)
+    return and_(
+        func.length(digits) == 12,
+        digits.notin_(("000000000000", "FFFFFFFFFFFF")),
+        func.substr(digits, 2, 1).notin_(tuple("13579BDF")),
+    )
+
+
+def _single_ipv4_sql(column):
+    """IP 是单个 IPv4 地址：只含数字和点，恰好 3 个点，没有空段。"""
+    value = func.coalesce(column, "")
+    stripped = func.replace(func.replace(func.replace(func.replace(func.replace(func.replace(
+        func.replace(func.replace(func.replace(func.replace(value, "0", ""), "1", ""), "2", ""), "3", ""),
+        "4", ""), "5", ""), "6", ""), "7", ""), "8", ""), "9", "")
+    return and_(
+        func.length(stripped) == 3,
+        value.notlike("%..%"),
+        value.notlike(".%"),
+        value.notlike("%."),
+    )
+
+
 def _discovery_pool_subquery():
-    """发现池统一视图：5 张主机表 + foeye3_hosts（不合并 IP，V7 §4.5）。"""
-    from app.models.foeye3_host import Foeye3HostAsset
-    from app.models.govcloud_asset import GovCloudBareMetal, GovCloudCloudHost
-    from app.models.jiaotu_host import JiaotuHostAsset
-    from app.models.qingteng_host import QingtengHostAsset
-    from app.models.tianqing_endpoint import TianqingEndpointAsset
+    """认领池视图：清洗后有 IP 和真实 MAC 的主机、终端、测绘 IP 行。
 
-    def _bool_online(column):
-        return case((column.is_(True), "online"), (column.is_(False), "offline"), else_="unknown")
+    MAC 是全零 / 广播 / 组播这类无效地址的，按没有 MAC 处理；测绘 IP 不是单个 IPv4 的也不进。
+    判断「有真实 MAC」用 ``_valid_mac_sql``，与台账补 MAC 是同一套规则。
 
-    parts = [
-        select(
-            literal("QT").label("source_code"),
-            literal("qingteng_hosts").label("source_table"),
-            QingtengHostAsset.source_id.label("source_id"),
-            QingtengHostAsset.hostname.label("host_name"),
-            QingtengHostAsset.display_ip.label("ip"),
-            QingtengHostAsset.platform.label("os_name"),
-            case(
-                (QingtengHostAsset.agent_status == 0, "online"),
-                (QingtengHostAsset.agent_status.in_([1, 2]), "offline"),
-                else_="unknown",
-            ).label("online_status"),
-            literal("host").label("asset_type"),
-            QingtengHostAsset.updated_at.label("last_seen_at"),
-        ).select_from(QingtengHostAsset),
-        select(
-            literal("JT").label("source_code"),
-            literal("jiaotu_hosts").label("source_table"),
-            JiaotuHostAsset.source_id.label("source_id"),
-            JiaotuHostAsset.machine_name.label("host_name"),
-            JiaotuHostAsset.intranet_ip.label("ip"),
-            JiaotuHostAsset.os_name.label("os_name"),
-            _bool_online(JiaotuHostAsset.online_status).label("online_status"),
-            literal("host").label("asset_type"),
-            JiaotuHostAsset.updated_at.label("last_seen_at"),
-        ).select_from(JiaotuHostAsset),
-        select(
-            literal("TQ").label("source_code"),
-            literal("tianqing_endpoints").label("source_table"),
-            TianqingEndpointAsset.source_id.label("source_id"),
-            TianqingEndpointAsset.computer_name.label("host_name"),
-            TianqingEndpointAsset.ip.label("ip"),
-            TianqingEndpointAsset.os_name.label("os_name"),
-            _bool_online(TianqingEndpointAsset.online_status).label("online_status"),
-            literal("terminal").label("asset_type"),
-            TianqingEndpointAsset.updated_at.label("last_seen_at"),
-        ).select_from(TianqingEndpointAsset),
-        select(
-            literal("GC").label("source_code"),
-            literal("govcloud_cloud_hosts").label("source_table"),
-            GovCloudCloudHost.source_id.label("source_id"),
-            GovCloudCloudHost.instance_name.label("host_name"),
-            GovCloudCloudHost.ip_address.label("ip"),
-            GovCloudCloudHost.operating_system.label("os_name"),
-            literal("unknown").label("online_status"),
-            literal("host").label("asset_type"),
-            GovCloudCloudHost.updated_at.label("last_seen_at"),
-        ).select_from(GovCloudCloudHost),
-        select(
-            literal("GC").label("source_code"),
-            literal("govcloud_bare_metals").label("source_table"),
-            GovCloudBareMetal.source_id.label("source_id"),
-            GovCloudBareMetal.instance_name.label("host_name"),
-            GovCloudBareMetal.ip_address.label("ip"),
-            GovCloudBareMetal.operating_system.label("os_name"),
-            literal("unknown").label("online_status"),
-            literal("host").label("asset_type"),
-            GovCloudBareMetal.updated_at.label("last_seen_at"),
-        ).select_from(GovCloudBareMetal),
-        select(
-            literal("FY").label("source_code"),
-            literal("foeye3_hosts").label("source_table"),
-            Foeye3HostAsset.source_id.label("source_id"),
-            Foeye3HostAsset.hostname.label("host_name"),
-            Foeye3HostAsset.ip.label("ip"),
-            literal("").label("os_name"),
-            case(
-                (Foeye3HostAsset.state == 1, "online"),
-                (Foeye3HostAsset.state == 0, "offline"),
-                else_="unknown",
-            ).label("online_status"),
-            literal("ip").label("asset_type"),
-            Foeye3HostAsset.updated_at.label("last_seen_at"),
-        ).select_from(Foeye3HostAsset),
-    ]
-    return union_all(*parts).subquery("discovery_pool")
+    - 主机、终端来自清洗主机表 ``std_asset_host``；测绘来自 ``std_asset_surface`` 的 IP 行，MAC 取 ``extra.mac``。
+    - 一行一个来源，不按 IP 合并；发现键仍是 ``来源编码:来源编号``，可以回到清洗表，再回到原始表。
+    - 缺 MAC 的记录、测绘端口行、组件表、明细表、综合运管、政务云都不进认领池。
+    """
+    # extra["mac"]：PostgreSQL 下是 jsonb -> 'mac'，SQLite 测试里是 JSON_EXTRACT；转成文本并去掉 JSON 引号。
+    # SQLite 对缺失的键会取出文本 'null'，一并按空值处理。
+    raw_mac = StdAssetSurface.extra["mac"].cast(String)
+    surface_mac = func.trim(func.coalesce(func.nullif(raw_mac, "null"), ""), '"')
+    host = select(
+        StdAssetHost.source_code.label("source_code"),
+        literal("std_asset_host").label("source_table"),
+        StdAssetHost.source_id.label("source_id"),
+        StdAssetHost.asset_name.label("host_name"),
+        StdAssetHost.ip.label("ip"),
+        StdAssetHost.os_raw.label("os_name"),
+        StdAssetHost.status.label("online_status"),
+        StdAssetHost.asset_type.label("asset_type"),
+        StdAssetHost.updated_at.label("last_seen_at"),
+        StdAssetHost.mac.label("mac"),
+    ).where(StdAssetHost.ip != "", _valid_mac_sql(StdAssetHost.mac))
+    surface = select(
+        StdAssetSurface.source_code.label("source_code"),
+        literal("std_asset_surface").label("source_table"),
+        StdAssetSurface.source_id.label("source_id"),
+        StdAssetSurface.hostname.label("host_name"),
+        StdAssetSurface.ip.label("ip"),
+        literal("").label("os_name"),
+        StdAssetSurface.state.label("online_status"),
+        literal("ip").label("asset_type"),
+        StdAssetSurface.updated_at.label("last_seen_at"),
+        surface_mac.label("mac"),
+    ).where(
+        StdAssetSurface.surface_kind == "ip",
+        _single_ipv4_sql(StdAssetSurface.ip),
+        _valid_mac_sql(surface_mac),
+    )
+    return union_all(host, surface).subquery("discovery_pool")
 
 
 @router.get("/discovery/pool", dependencies=[Depends(require_permission("asset_list", "view"))])
@@ -2352,18 +2607,29 @@ def list_discovery_pool(
     mark_alias = aliased(AssetDiscoveryMark)
     asset_alias = aliased(DepartmentAsset)
     ledger_lifecycle = asset_alias.lifecycle_status
+    ledger_active = or_(ledger_lifecycle.is_(None), ledger_lifecycle != "OUT_OF_USE")
     status_expr = case(
+        # 终端对应到台账里同一条 MAC 还空着的待补全记录：不另开一条认领，MAC 补全后变为已入库
         (
             and_(
                 mark_alias.ledger_asset_id.is_not(None),
-                or_(ledger_lifecycle.is_(None), ledger_lifecycle != "OUT_OF_USE"),
+                ledger_active,
+                ledger_lifecycle == "IN_USE",
+                pool.c.asset_type == "terminal",
+                func.coalesce(asset_alias.mac, "") == "",
             ),
+            "MAC_PENDING",
+        ),
+        (
+            and_(mark_alias.ledger_asset_id.is_not(None), ledger_active, ledger_lifecycle == "IN_USE"),
             "REGISTERED",
         ),
         (
             and_(mark_alias.ledger_asset_id.is_not(None), ledger_lifecycle == "OUT_OF_USE"),
             "OUT_OF_USE",
         ),
+        # 对应到还在审批中的台账记录：已认领，尚未入库
+        (mark_alias.ledger_asset_id.is_not(None), "CLAIMED"),
         (mark_alias.claim_status == "CLAIMED", "CLAIMED"),
         else_="UNCLAIMED",
     )
@@ -2380,11 +2646,13 @@ def list_discovery_pool(
         pool.c.online_status,
         pool.c.asset_type,
         pool.c.last_seen_at,
+        pool.c.mac,
         mark_alias.risk_level.label("risk_level"),
         mark_alias.owner_org_id.label("owner_org_id"),
         mark_alias.ledger_asset_id.label("ledger_asset_id"),
         asset_alias.asset_code.label("ledger_asset_code"),
         ledger_lifecycle.label("ledger_lifecycle_status"),
+        asset_alias.review_status.label("ledger_review_status"),
         status_expr.label("pool_status"),
     ).select_from(joined)
 
@@ -2421,6 +2689,8 @@ def list_discovery_pool(
     items = []
     for r in rows:
         pool_status = r["pool_status"] or "UNCLAIMED"
+        # 对应的资产被审批退回：仍是「已认领」，但页面上要和还在审批中的区分开
+        rejected = r["ledger_asset_id"] is not None and r["ledger_review_status"] == "REJECTED"
         items.append({
             "discovery_key": f"{r['source_code']}:{r['source_id']}",
             "source_code": r["source_code"],
@@ -2430,6 +2700,8 @@ def list_discovery_pool(
             "host_name": r["host_name"] or "",
             "ip": r["ip"] or "",
             "os_name": r["os_name"] or "",
+            # 清洗表里各来源的 MAC 写法不一（大小写、分隔符），显示时统一成大写冒号格式
+            "mac": clean_mac(r["mac"] or "") or r["mac"] or "",
             "asset_type": r["asset_type"],
             "asset_type_label": DISCOVERY_ASSET_TYPE_LABELS.get(r["asset_type"], "未知"),
             "online_status": r["online_status"] or "unknown",
@@ -2442,10 +2714,11 @@ def list_discovery_pool(
                 org_names.get(int(r["owner_org_id"])) if r["owner_org_id"] else None
             ),
             "pool_status": pool_status,
-            "claim_status_label": DISCOVERY_CLAIM_LABELS.get(pool_status, pool_status),
+            "claim_status_label": "已退回" if rejected else DISCOVERY_CLAIM_LABELS.get(pool_status, pool_status),
             "ledger_asset_id": r["ledger_asset_id"],
             "ledger_asset_code": r["ledger_asset_code"],
             "ledger_lifecycle_status": r["ledger_lifecycle_status"],
+            "ledger_review_status": r["ledger_review_status"],
             "last_seen_at": to_beijing_iso(r["last_seen_at"]) if r["last_seen_at"] else None,
         })
     return {"items": items, "total": total, "page": page, "size": page_size}
@@ -2770,6 +3043,10 @@ def approve_inbound(
         asset.review_status = "APPROVED"
         asset.inbound_at = beijing_now()
         asset.version = int(asset.version or 1) + 1
+        # 资产名称以人工登记的值为准，这里不改名称
+        # 按导入补 MAC 的同一套规则补 MAC（台账里没有 MAC 时）；非终端多 MAC 冲突时不自动挑
+        db.flush()
+        mac_stats = backfill_ledger_mac(db, [asset])
         _write_change(
             db,
             entity_type="ASSET",
@@ -2782,9 +3059,15 @@ def approve_inbound(
             current=current,
         )
         linked = _auto_link_by_ip(db, asset, current)
+        # 台账新增了一条已入库记录：按批回写认领池的已入库状态
+        pool_status, pool_status_error = sync_pool_inbound_status_safely(db)
         _audit(db, current, "update", "asset_lifecycle_order", order_no, {"action": "approve"})
         db.commit()
-        return {"order_no": order_no, "asset_code": asset.asset_code, "linked": linked}
+        return {
+            "order_no": order_no, "asset_code": asset.asset_code, "linked": linked,
+            "mac": asset.mac, "mac_backfill": mac_stats,
+            "pool_status": pool_status, "pool_status_error": pool_status_error,
+        }
     except ApiError:
         db.rollback()
         raise
@@ -2837,6 +3120,68 @@ def reject_inbound(
     _audit(db, current, "update", "asset_lifecycle_order", order_no, {"action": "reject"})
     db.commit()
     return {"order_no": order_no, "status": order.status}
+
+
+@router.post(
+    "/inbound/orders/{order_no}/resubmit",
+    dependencies=[Depends(require_permission("asset_list", "edit"))],
+)
+def resubmit_inbound(
+    order_no: str,
+    body: OrderActionIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """退回后重新提交：重开同一张入库单（每条资产只有一张入库单）。
+
+    只有原提交人可以重新提交。提交人先在台账里改好这条资产，再从这里重新提交。
+    重开后提交人不变，仍按这张单的提交人判断，提交人不能确认本人提交的入库。
+    认领登记的对应关系保持不变，这条发现记录在认领池里仍是「已认领」，
+    重开的单确认入库后显示「已入库」。
+    """
+    order = _get_order(db, order_no, "INBOUND")
+    if order.status != "REJECTED":
+        raise _err(409, "只有已退回的入库单可以重新提交")
+    if int(order.applicant_id) != int(current.id):
+        raise _err(403, "只有原提交人可以重新提交这张入库单")
+    if body.version is not None and int(body.version) != int(order.version or 1):
+        raise _err(409, "数据已被其他操作修改，请刷新")
+    asset = db.query(DepartmentAsset).filter(DepartmentAsset.id == order.asset_id).first()
+    if asset is None:
+        raise _err(404, "资产不存在")
+    if asset.lifecycle_status != "PENDING_INBOUND" or asset.review_status != "REJECTED":
+        raise _err(409, "这条资产已经重新提交或不在待入库状态，请刷新")
+    now = beijing_now()
+    # applicant_id 不改：重开后提交人仍是原来那位
+    order.status = "PENDING"
+    order.applied_at = now
+    order.resubmitted_at = now
+    order.resubmit_count = int(order.resubmit_count or 0) + 1
+    # 上一次的审批结论清掉；退回原因留在字段流水和审计日志里
+    order.reviewer_id = None
+    order.reviewed_at = None
+    order.review_comment = None
+    order.version = int(order.version or 1) + 1
+    asset.review_status = "PENDING"
+    asset.version = int(asset.version or 1) + 1
+    _write_change(
+        db,
+        entity_type="ASSET",
+        entity_id=asset.id,
+        asset_id=asset.id,
+        change_type="STATUS",
+        field_name="review_status",
+        before_value="REJECTED",
+        after_value="PENDING",
+        current=current,
+        reason=_clean(body.comment) or None,
+    )
+    _audit(db, current, "update", "asset_lifecycle_order", order_no, {"action": "resubmit"})
+    db.commit()
+    return {
+        "order_no": order_no, "asset_code": asset.asset_code, "status": "PENDING",
+        "resubmit_count": order.resubmit_count,
+    }
 
 
 @router.post(
@@ -3082,3 +3427,352 @@ def cancel_outbound(
     _audit(db, current, "update", "asset_lifecycle_order", order_no, {"action": "cancel"})
     db.commit()
     return {"order_no": order_no, "status": order.status}
+
+
+# ============ 发现来源同步状态（V7 API-A33 的数据侧接口） ============
+
+@router.get("/discovery/sources", dependencies=[Depends(require_permission("asset_list", "view"))])
+def list_discovery_sources(db: Session = Depends(get_db)) -> dict:
+    """发现来源的记录数与同步健康状态。
+
+    记录数取认领池视图实时统计（只有进了认领池的来源）；同步状态取 ``asset_source_sync_state``，
+    没有状态行时返回 ``UNKNOWN``，前端据此标注「数据可能不全」。
+    """
+    pool = _discovery_pool_subquery()
+    count_rows = db.execute(
+        select(pool.c.source_code, func.count()).group_by(pool.c.source_code)
+    ).all()
+    counts = {str(code): int(total) for code, total in count_rows}
+    states = {str(item.source_code): item for item in db.query(AssetSourceSyncState).all()}
+
+    items = []
+    # 综合运管、政务云等不进认领池的来源不再列出
+    for code in sorted(counts):
+        state = states.get(code)
+        items.append({
+            "source_code": code,
+            "source_label": DISCOVERY_SOURCE_LABELS.get(code, code),
+            "record_count": counts.get(code, 0),
+            "last_run_at": to_beijing_iso(state.last_run_at) if state else None,
+            "last_success_at": to_beijing_iso(state.last_success_at) if state else None,
+            "last_status": state.last_status if state else "UNKNOWN",
+            "completeness": float(state.completeness) if state and state.completeness is not None else None,
+            "affected_entity": state.affected_entity if state else None,
+        })
+    return {"items": items, "total": len(items)}
+
+
+# ============ 录入草稿（V7 API-A08） ============
+
+class DraftIn(BaseModel):
+    """草稿内容：表单类型 + 当前步骤 + 任意表单快照。"""
+
+    form_type: str = Field("SINGLE", pattern="^(SINGLE|SYSTEM)$")
+    current_step: int = Field(1, ge=1, le=20)
+    payload: dict = Field(default_factory=dict)
+
+
+def _draft_expires_at(now: datetime | None = None) -> datetime:
+    """草稿过期时间：默认 30 天。"""
+    return (now or beijing_now()) + timedelta(days=DRAFT_TTL_DAYS)
+
+
+def _serialize_draft(draft: AssetEntryDraft) -> dict:
+    return {
+        "id": draft.id,
+        "draft_key": draft.draft_key,
+        "form_type": draft.form_type,
+        "current_step": draft.current_step,
+        "payload": draft.payload or {},
+        "status": draft.status,
+        "expires_at": to_beijing_iso(draft.expires_at),
+        "updated_at": to_beijing_iso(draft.updated_at),
+        "version": draft.version,
+    }
+
+
+@router.get("/drafts", dependencies=[Depends(require_permission("asset_list", "view"))])
+def list_drafts(
+    form_type: str | None = Query(None),
+    include_expired: bool = Query(False),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """当前用户的录入草稿（默认不含已过期）。"""
+    query = db.query(AssetEntryDraft).filter(
+        AssetEntryDraft.owner_id == current.id,
+        AssetEntryDraft.status == "ACTIVE",
+    )
+    if form_type:
+        query = query.filter(AssetEntryDraft.form_type == form_type.upper())
+    rows = query.order_by(AssetEntryDraft.updated_at.desc()).limit(100).all()
+    now = beijing_now()
+    if not include_expired:
+        rows = [row for row in rows if row.expires_at is None or row.expires_at > now]
+    return {"items": [_serialize_draft(row) for row in rows], "total": len(rows)}
+
+
+@router.put("/drafts/{draft_key}", dependencies=[Depends(require_permission("asset_list", "edit"))])
+def save_draft(
+    draft_key: str,
+    body: DraftIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """保存草稿（同一用户 + 表单类型 + 草稿键唯一，存在则覆盖）。"""
+    key = (draft_key or "").strip()
+    if not key:
+        raise _err(422, "草稿键不能为空")
+    draft = (
+        db.query(AssetEntryDraft)
+        .filter(
+            AssetEntryDraft.owner_id == current.id,
+            AssetEntryDraft.form_type == body.form_type,
+            AssetEntryDraft.draft_key == key,
+        )
+        .first()
+    )
+    if draft is None:
+        draft = AssetEntryDraft(
+            owner_id=current.id,
+            form_type=body.form_type,
+            draft_key=key,
+            current_step=body.current_step,
+            payload=body.payload,
+            status="ACTIVE",
+            expires_at=_draft_expires_at(),
+            version=1,
+        )
+        db.add(draft)
+    else:
+        draft.current_step = body.current_step
+        draft.payload = body.payload
+        draft.status = "ACTIVE"
+        draft.expires_at = _draft_expires_at()
+        draft.version = int(draft.version or 1) + 1
+    db.commit()
+    db.refresh(draft)
+    return _serialize_draft(draft)
+
+
+@router.delete("/drafts/{draft_key}", dependencies=[Depends(require_permission("asset_list", "edit"))])
+def delete_draft(
+    draft_key: str,
+    form_type: str = Query("SINGLE", pattern="^(SINGLE|SYSTEM)$"),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """删除草稿（提交或放弃时调用）。"""
+    deleted = (
+        db.query(AssetEntryDraft)
+        .filter(
+            AssetEntryDraft.owner_id == current.id,
+            AssetEntryDraft.form_type == form_type,
+            AssetEntryDraft.draft_key == draft_key.strip(),
+        )
+        .delete(synchronize_session=False)
+    )
+    db.commit()
+    return {"deleted": bool(deleted)}
+
+
+# ============ 信息系统别名与合并（V7 API-A12） ============
+
+class AliasIn(BaseModel):
+    alias_name: str = Field(..., min_length=1, max_length=128)
+
+
+class MergeIn(BaseModel):
+    target_system_id: int
+    reason: str | None = Field(None, max_length=200)
+
+
+def _normalize_alias(name: str) -> str:
+    """别名归一：去空白、统一大小写，作为唯一键。"""
+    return re.sub(r"\s+", "", name or "").strip().lower()
+
+
+def _merge_blockers(source: BusinessSystem | None, target: BusinessSystem | None) -> list[str]:
+    """合并前置校验，返回阻断原因（空列表表示可合并）。"""
+    if source is None or target is None:
+        return ["系统不存在"]
+    if int(source.id) == int(target.id):
+        return ["不能合并到自身"]
+    if source.status == "MERGED":
+        return ["源系统已合并"]
+    if target.status != "ACTIVE":
+        return ["目标系统不是有效状态"]
+    return []
+
+
+@router.get(
+    "/systems/{system_id}/aliases",
+    dependencies=[Depends(require_permission("asset_list", "view"))],
+)
+def list_system_aliases(system_id: int, db: Session = Depends(get_db)) -> dict:
+    """系统的别名列表。"""
+    system = db.query(BusinessSystem).filter(BusinessSystem.id == system_id).first()
+    if system is None:
+        raise _err(404, "信息系统不存在")
+    rows = (
+        db.query(BusinessSystemAlias)
+        .filter(BusinessSystemAlias.system_id == system_id)
+        .order_by(BusinessSystemAlias.id)
+        .all()
+    )
+    return {
+        "items": [
+            {"id": row.id, "alias_name": row.alias_name, "normalized_alias": row.normalized_alias,
+             "source": row.source, "created_at": to_beijing_iso(row.created_at)}
+            for row in rows
+        ],
+        "total": len(rows),
+    }
+
+
+@router.post(
+    "/systems/{system_id}/aliases",
+    status_code=201,
+    dependencies=[Depends(require_permission("asset_list", "edit"))],
+)
+def create_system_alias(
+    system_id: int,
+    body: AliasIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """新增系统别名（导入匹配时按别名识别）。"""
+    system = db.query(BusinessSystem).filter(BusinessSystem.id == system_id).first()
+    if system is None:
+        raise _err(404, "信息系统不存在")
+    name = body.alias_name.strip()
+    normalized = _normalize_alias(name)
+    if not normalized:
+        raise _err(422, "别名不能为空")
+    if normalized == _normalize_alias(system.system_name):
+        raise _err(409, "别名不能与系统名称相同")
+    duplicate = (
+        db.query(BusinessSystemAlias)
+        .filter(BusinessSystemAlias.normalized_alias == normalized)
+        .first()
+    )
+    if duplicate is not None:
+        raise _err(409, f"该别名已被系统 #{duplicate.system_id} 使用")
+    alias = BusinessSystemAlias(
+        system_id=system_id,
+        alias_name=name,
+        normalized_alias=normalized,
+        source="MANUAL",
+    )
+    db.add(alias)
+    _audit(db, current, "create", "business_system_alias", name, {"system_id": system_id})
+    db.commit()
+    db.refresh(alias)
+    return {"id": alias.id, "alias_name": alias.alias_name}
+
+
+@router.delete("/aliases/{alias_id}", dependencies=[Depends(require_permission("asset_list", "edit"))])
+def delete_system_alias(
+    alias_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """删除系统别名。"""
+    alias = db.query(BusinessSystemAlias).filter(BusinessSystemAlias.id == alias_id).first()
+    if alias is None:
+        raise _err(404, "别名不存在")
+    db.delete(alias)
+    _audit(db, current, "delete", "business_system_alias", str(alias_id), {})
+    db.commit()
+    return {"deleted": True}
+
+
+@router.post(
+    "/systems/{system_id}/merge",
+    dependencies=[Depends(require_permission("asset_list", "edit"))],
+)
+def merge_system(
+    system_id: int,
+    body: MergeIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """把源系统合并到目标系统：资产关联、子系统、别名整体迁移，源系统标记 MERGED。"""
+    source = db.query(BusinessSystem).filter(BusinessSystem.id == system_id).first()
+    target = db.query(BusinessSystem).filter(BusinessSystem.id == body.target_system_id).first()
+    blockers = _merge_blockers(source, target)
+    if blockers:
+        raise _err(409, "；".join(blockers))
+    assert source is not None and target is not None
+
+    # 1) 资产↔系统关联迁移：目标已有同资产关联时删除重复，主系统标记保留到目标
+    target_rels = {
+        int(rel.asset_id): rel
+        for rel in db.query(AssetSystemRel).filter(AssetSystemRel.system_id == target.id).all()
+    }
+    moved = 0
+    for rel in db.query(AssetSystemRel).filter(AssetSystemRel.system_id == source.id).all():
+        existing = target_rels.get(int(rel.asset_id))
+        if existing is not None:
+            if rel.is_primary and not existing.is_primary:
+                existing.is_primary = True
+            db.delete(rel)
+            continue
+        rel.system_id = target.id
+        moved += 1
+
+    # 2) 子系统迁移：同名子系统合并到目标
+    target_subs = {
+        sub.subsystem_name: sub
+        for sub in db.query(BusinessSubsystem).filter(BusinessSubsystem.system_id == target.id).all()
+    }
+    for sub in db.query(BusinessSubsystem).filter(BusinessSubsystem.system_id == source.id).all():
+        if sub.subsystem_name in target_subs:
+            db.delete(sub)
+        else:
+            sub.system_id = target.id
+
+    # 3) 台账主系统回写（子系统清空，避免指向已删除的子系统）
+    db.query(DepartmentAsset).filter(DepartmentAsset.system_id == source.id).update(
+        {
+            "system_id": target.id,
+            "system_name": target.system_name,
+            "subsystem_id": None,
+            "subsystem_name": None,
+        },
+        synchronize_session=False,
+    )
+
+    # 4) 别名迁移
+    db.query(BusinessSystemAlias).filter(BusinessSystemAlias.system_id == source.id).update(
+        {"system_id": target.id}, synchronize_session=False
+    )
+
+    # 5) 源系统标记合并
+    source.status = "MERGED"
+    source.merged_into_id = target.id
+    source.version = int(source.version or 1) + 1
+    source.updated_by = current.id
+    _write_change(
+        db,
+        entity_type="SYSTEM",
+        entity_id=source.id,
+        asset_id=None,
+        change_type="STATUS",
+        field_name="merge",
+        before_value="ACTIVE",
+        after_value=f"MERGED->{target.id}",
+        current=current,
+        reason=body.reason,
+    )
+    _audit(
+        db, current, "update", "business_system", str(source.id),
+        {"action": "merge", "target": target.id, "moved_relations": moved},
+    )
+    db.commit()
+    return {
+        "source_system_id": source.id,
+        "target_system_id": target.id,
+        "moved_relations": moved,
+        "status": source.status,
+    }

@@ -42,8 +42,12 @@ export default function AssetEntryV7() {
   const claimKey = params.get('claim_key') || ''
   const prefillIp = params.get('ip') || ''
   const prefillName = params.get('name') || ''
+  const prefillMac = params.get('mac') || ''
+  const prefillCategory = params.get('category') || ''
 
-  const [form, setForm] = useState({ ...EMPTY_FORM, ip: prefillIp, asset_name: prefillName })
+  const [form, setForm] = useState({
+    ...EMPTY_FORM, ip: prefillIp, asset_name: prefillName, mac: prefillMac, category_l1: prefillCategory,
+  })
   const [orgOptions, setOrgOptions] = useState([])
   const [systems, setSystems] = useState([])
   const [tags, setTags] = useState([])

@@ -40,9 +40,13 @@ from sqlalchemy.orm import Session
 from app.api.v1.asset_v7 import (
     CATEGORY_LABELS,
     _next_asset_code,
-    _next_order_no,
     _next_system_code,
+    find_ledger_conflict,
+    is_terminal_category,
+    ledger_conflict_message,
 )
+from app.core.asset_mac import backfill_ledger_mac_safely
+from app.core.asset_pool_status import sync_pool_inbound_status_safely
 from app.core.audit import log_audit
 from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
@@ -54,7 +58,6 @@ from app.models.asset_v7 import (
     AssetImportRow,
     AssetTagDict,
     AssetTagRel,
-    AssetLifecycleOrder,
     AssetSystemRel,
     BusinessSubsystem,
     BusinessSystem,
@@ -73,31 +76,183 @@ router = APIRouter(
     dependencies=[Depends(get_current_user)],
 )
 
-TEMPLATE_VERSION = "v1.0"
+TEMPLATE_VERSION = "v2.0"
 MAX_FILE_BYTES = 10 * 1024 * 1024
 
-# ============ 模板定义（V7 第 7 章） ============
+# ============ 模板定义 ============
+#
+# 三份业务模板按 2026-12-21 版原件：第 1 行表头，第 2 行格式要求，第 3 行示例，第 4 行说明，
+# 正式数据从第 5 行开始；首列「序号」是行号，不导入。列名以原件表头为准。
 
-TPL01_EXAMPLE = [
-    "深圳市统一身份认证平台", "SYS-2026-9001", "公众平台类", "公共支撑",
-    "统一认证;统一门户", "https://pass.sz.gov.cn", "三级", "44030010001", "2025",
-    "是", "深圳市政务服务和数据管理局", "100001", "张三", "13800138000",
-    "0755-12345678", "zhangsan@sz.gov.cn", "深圳市政务服务和数据管理局", "李四",
-    "13900139000", "深圳市政务云服务商", "王五", "13700137000", "深圳市信息中心",
-    "赵六", "某某科技公司", "孙七", "13600136000", "生产", "2024", "统建", "示例行",
+# 信息系统列表：信息系统信息
+SYS_SHEET1_COLUMNS = [
+    "系统名称", "立项年份", "系统分类", "系统二级分类", "部署环境", "部署位置", "系统状态",
+    "系统类型", "等保级别", "等保名称", "是否关基", "等保备案编号", "等保测评情况",
+    "访问地址/域名", "所属单位/部门", "业务负责人", "运维单位/部门", "运维负责人",
+    "网络资产安全责任单位/部门", "安全责任人", "备注",
+]
+SYS_SHEET1_REQUIRED = [
+    "系统名称", "立项年份", "系统分类", "系统二级分类", "部署环境", "系统状态", "系统类型",
+    "等保级别", "等保名称", "等保备案编号", "等保测评情况", "访问地址/域名", "所属单位/部门",
+    "业务负责人", "运维单位/部门", "运维负责人", "网络资产安全责任单位/部门", "安全责任人",
+]
+SYS_SHEET1_NOTES = {
+    "系统名称": "必填，不可重复填写",
+    "立项年份": "必填，选择立项年份，默认为CLXT",
+    "系统分类": "必选，选择公众平台类, 办公系统类, 基础设施及网络安全类, 生产系统类, 经营管理类",
+    "系统二级分类": "必填，系统二级分类，没有可填暂无",
+    "部署环境": "必选，多选，可选项包括生产、靶场、测试、灾备，中间用“、”隔开",
+    "部署位置": "非必填单选，可选项包括 政务网、互联网、公有云、教育网、卫健网、自建机房、其他",
+    "系统状态": "必填 系统状态：生产，测试，关停，下线",
+    "系统类型": "必选，单选，可选项包括统建、自建",
+    "等保级别": "必选，单选，可选项包括等保三级、等保二级、等保一级、未定级、无需定级",
+    "等保名称": "必填，等保名称",
+    "是否关基": "非必填",
+    "等保备案编号": "必填，等保备案编号",
+    "等保测评情况": "必填，等保测评情况",
+    "访问地址/域名": "必填，添加多个访问地址/域名时换行输入",
+    "所属单位/部门": "必填，需精准匹配现有部门名称",
+    "业务负责人": "必填，填写姓名，不对应平台账号",
+    "运维单位/部门": "必填，需精准匹配现有部门名称",
+    "运维负责人": "必填，填写姓名，不对应平台账号",
+    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "安全责任人": "必填，填写姓名，不对应平台账号",
+    "备注": "非必填",
+}
+SYS_SHEET1_EXAMPLE = [
+    "ERP系统", "CLXT", "公众平台类", "其他", "生产、测试", "政务网", "生产", "统建", "等保三级",
+    "ERP信息系统", "是", "44000-00-00", "已测评", "http://mh.com.cn", "区政务服务和数据管理局",
+    "张三", "区政务服务和数据管理局", "李四", "区政务服务和数据管理局", "王五", "",
 ]
 
-TPL01_COLUMNS = [
-    "系统名称", "系统编码", "系统分类", "系统二级分类", "子系统", "访问地址/域名",
-    "等保级别", "等保备案编号", "测评年份", "是否关基", "网络安全责任单位",
-    "网络安全责任单位编码", "网络安全责任人", "责任人手机号", "责任人座机",
-    "责任人邮箱", "所属单位/部门（业务归属）", "业务负责人", "业务负责人联系方式",
-    "运维单位", "运维负责人", "运维负责人联系方式", "资产信息维护单位",
-    "资产信息维护人", "开发商单位", "开发商联系人", "开发商联系电话", "部署环境",
-    "立项年份", "系统类型", "备注",
-    # 业务方维护口径的可选字段
-    "系统状态", "部署位置", "等保名称", "等保测评情况",
-    "资产信息维护单位2", "资产信息维护人2", "资产信息维护单位3", "资产信息维护人3",
+# 信息系统列表：子系统信息
+SYS_SHEET2_COLUMNS = [
+    "系统名称", "子系统名称", "系统二级分类", "部署环境", "子系统状态", "访问地址/域名",
+    "所属单位/部门", "业务负责人", "运维单位/部门", "运维负责人",
+    "网络资产安全责任单位/部门", "安全责任人", "备注",
+]
+SYS_SHEET2_REQUIRED = [
+    "系统名称", "子系统名称", "系统二级分类", "部署环境", "子系统状态", "访问地址/域名",
+    "所属单位/部门", "业务负责人", "运维单位/部门", "运维负责人",
+    "网络资产安全责任单位/部门", "安全责任人",
+]
+SYS_SHEET2_NOTES = {
+    "系统名称": "必填，填写“信息系统信息”sheet中已有的系统名称，或平台已有的系统名称",
+    "子系统名称": "必填，不可重复填写",
+    "系统二级分类": "必填，系统二级分类，没有可填暂无",
+    "部署环境": "必选，多选，只能选择该系统已填的部署环境，中间用“、”隔开",
+    "子系统状态": "必填：生产在用、未上线、测试",
+    "访问地址/域名": "必填，添加多个访问地址/域名时换行输入",
+    "所属单位/部门": "必填，需精准匹配现有部门名称",
+    "业务负责人": "必填，填写姓名，不对应平台账号",
+    "运维单位/部门": "必填，需精准匹配现有部门名称",
+    "运维负责人": "必填，填写姓名，不对应平台账号",
+    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "安全责任人": "必填，填写姓名，不对应平台账号",
+    "备注": "非必填",
+}
+SYS_SHEET2_EXAMPLE = [
+    "ERP系统", "ERP子系统", "其他", "生产、测试", "生产在用", "http://mh.com.cn",
+    "区政务服务和数据管理局", "张三", "区政务服务和数据管理局", "李四",
+    "区政务服务和数据管理局", "王五", "",
+]
+
+# 信息系统列表：关联IP资产信息
+SYS_SHEET3_COLUMNS = [
+    "系统名称", "子系统名称", "部署环境", "资产名称", "内网IP", "资产一级分类", "资产二级分类",
+    "互联网出口IP", "EIP", "机柜", "U位", "MAC地址", "标签", "域名",
+    "系统运维单位/部门", "系统运维单位运维负责人",
+    "网络资产安全责任单位/部门", "安全责任人", "设备厂商", "设备型号", "所属机房", "备注", "所属云",
+]
+SYS_SHEET3_REQUIRED = [
+    "系统名称", "部署环境", "资产名称", "内网IP", "资产一级分类", "资产二级分类", "互联网出口IP",
+    "网络资产安全责任单位/部门", "安全责任人", "所属云",
+]
+SYS_SHEET3_NOTES = {
+    "系统名称": "必填，填写“信息系统信息”sheet中已有的系统名称，或平台已有的系统名称",
+    "子系统名称": "该系统在“子系统信息”中填了子系统的必填，且须是已有的子系统名称；没有填子系统的可以空",
+    "部署环境": "必选，单选，只能选该子系统的部署环境；没有子系统时选该系统的部署环境",
+    "资产名称": "必填，建议清晰标明资产类型和用途，不可重复",
+    "内网IP": "必填，内网IP地址，不可重复填写",
+    "资产一级分类": "必选，参考“资产分类”中的一级分类",
+    "资产二级分类": "必选，选择一级分类对应的二级分类",
+    "互联网出口IP": "必填，互联网出口IP地址",
+    "EIP": "非必填",
+    "机柜": "非必填",
+    "U位": "非必填",
+    "MAC地址": "非必填，该资产的MAC地址",
+    "标签": "非必选，APP/Web应用",
+    "域名": "非必填，该资产的域名信息，仅当标签为Web应用时填写",
+    "系统运维单位/部门": "非必填，需精准匹配现有部门名称",
+    "系统运维单位运维负责人": "非必填，填写姓名，不对应平台账号",
+    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "安全责任人": "必填，填写姓名，不对应平台账号",
+    "设备厂商": "非必填，该资产的设备厂商名称",
+    "设备型号": "非必填，该资产的设备型号",
+    "所属机房": "非必填，须是平台机房设置里已有的名称",
+    "备注": "非必填",
+    "所属云": "必填，按实际填写，不校验可选值",
+}
+SYS_SHEET3_EXAMPLE = [
+    "ERP系统", "", "生产", "ERP系统服务器1", "192.168.11.12", "虚拟服务器", "应用服务器",
+    "192.166.11.11", "192.166.11.12", "A01", "12U", "5A:FB:36:29:18:E1", "Web应用",
+    "http://10.66.10.2/web/", "区政务服务和数据管理局", "张三", "区政务服务和数据管理局", "王五",
+    "中枢", "1011.5.13", "方大城", "", "云下",
+]
+
+# 终端资产模板：IP资产信息
+TERMINAL_COLUMNS = [
+    "资产一级分类", "资产二级分类", "资产名称", "内网IP", "所属单位/部门", "MAC地址", "终端分组", "终端使用人",
+]
+TERMINAL_REQUIRED = ["资产一级分类", "资产二级分类", "资产名称", "内网IP", "所属单位/部门", "终端分组"]
+TERMINAL_NOTES = {
+    "资产一级分类": "必填，填终端资产",
+    "资产二级分类": "必填，可选信创、非信创",
+    "资产名称": "必填，建议写终端品牌+终端类型+IP",
+    "内网IP": "必填，政务云内网IP地址",
+    "所属单位/部门": "必填，需精准匹配现有部门名称",
+    "MAC地址": "非必填，该资产的MAC地址",
+    "终端分组": "必填",
+    "终端使用人": "非必填，填写姓名，不对应平台账号",
+}
+TERMINAL_EXAMPLE = [
+    "终端资产", "信创", "华为台式电脑10.200.111.11", "10.200.111.11", "总部-运营中心",
+    "5A:FB:36:29:18:E1", "运营中心", "李响",
+]
+
+# 设备资产模板：IP资产信息
+DEVICE_COLUMNS = [
+    "资产一级分类", "资产二级分类", "资产名称", "内网IP", "互联网出口IP", "EIP", "机柜", "U位",
+    "MAC地址", "应用运维单位/部门", "应用运维单位运维负责人",
+    "网络资产安全责任单位/部门", "安全责任人", "设备厂商", "设备型号", "所属机房", "备注",
+]
+DEVICE_REQUIRED = [
+    "资产一级分类", "资产二级分类", "资产名称", "内网IP", "互联网出口IP",
+    "应用运维单位/部门", "应用运维单位运维负责人",
+    "网络资产安全责任单位/部门", "安全责任人",
+]
+DEVICE_NOTES = {
+    "资产一级分类": "必填，从“资产分类”中选择",
+    "资产二级分类": "必填，从“资产分类”中选择",
+    "资产名称": "必填，建议清晰标明资产类型和用途，不可重复",
+    "内网IP": "必填，政务云内网IP地址，不可重复填写",
+    "互联网出口IP": "必填，互联网出口IP地址",
+    "EIP": "非必填",
+    "机柜": "非必填",
+    "U位": "非必填",
+    "MAC地址": "非必填，该资产的MAC地址",
+    "应用运维单位/部门": "必填，需精准匹配现有部门名称",
+    "应用运维单位运维负责人": "必填，填写姓名，不对应平台账号",
+    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "安全责任人": "必填，填写姓名，不对应平台账号",
+    "设备厂商": "非必填，该资产的设备厂商名称",
+    "设备型号": "非必填，该资产的设备型号",
+    "所属机房": "非必填，须是平台机房设置里已有的名称",
+    "备注": "非必填",
+}
+DEVICE_EXAMPLE = [
+    "安全设备", "防火墙", "ERP系统服务器1", "192.168.11.12", "192.166.11.11", "", "A01", "12U",
+    "5A:FB:36:29:18:E1", "运营中心", "李响", "运营中心", "李响", "北信源", "1011.5.13", "", "",
 ]
 
 # 资产导入：服务器 / 安全 / 网络 / 存储 / 终端等全部资产类别通用
@@ -127,28 +282,10 @@ TPL08_EXAMPLE = [
     "CentOS 7.9", "", "", "", "", "中",
 ]
 
-# 三张表：系统信息与 TPL-01 使用相同的字段，另外两张是子系统与关联资产
-TPL02_SHEET1_COLUMNS = TPL01_COLUMNS
-TPL02_SHEET2_COLUMNS = ["系统名称", "子系统名称", "子系统编码", "负责人", "联系电话", "说明"]
-# 关联资产既可以是「已入台账的资产」（IP + 端口），也可以是「随文件一起建档的资产」（TPL-08 的资产字段）
-TPL02_SHEET3_COLUMNS = [
-    "系统名称", "子系统名称", "IP", "端口", "部署环境", "是否主系统", "说明",
-    *(c for c in TPL08_COLUMNS if c not in ("系统名称", "子系统名称", "IP", "部署环境")),
-]
+# 三张表：信息系统列表（TPL-01、TPL-02 共用同一组列）
+TPL03_COLUMNS = TERMINAL_COLUMNS
 
-TPL03_COLUMNS = [
-    "资产名称", "IP", "MAC地址", "所属单位", "终端子类", "操作系统", "使用人",
-    "责任人", "风险标签", "设备厂商", "设备型号", "所属机房", "机柜", "U位",
-    "部署环境", "备注",
-    # 业务方终端维护口径的可选字段
-    "终端分组", "使用人手机号", "地理位置",
-]
-
-TPL04_COLUMNS = [
-    "资产名称", "IP", "设备类型", "设备厂商", "设备型号", "序列号", "MAC地址",
-    "所属单位", "所属机房", "机柜", "U位", "部署环境", "安全责任单位",
-    "安全责任人", "风险标签", "备注",
-]
+TPL04_COLUMNS = DEVICE_COLUMNS
 
 TPL05_COLUMNS = ["网段名称", "CIDR", "所属单位", "部门", "关联业务系统", "VLAN", "网关", "状态", "备注"]
 
@@ -161,63 +298,64 @@ TPL07_COLUMNS = [
     "责任人", "电话", "备注",
 ]
 
+SYSTEM_TEMPLATE = {
+    "name": "信息系统列表",
+    "page": "PG-A04",
+    "target": "business_systems、business_subsystems、department_assets",
+    "max_rows": 5000,
+    "sheets": {
+        "信息系统信息": SYS_SHEET1_COLUMNS,
+        "子系统信息": SYS_SHEET2_COLUMNS,
+        "关联IP资产信息": SYS_SHEET3_COLUMNS,
+    },
+    "example": {
+        "信息系统信息": SYS_SHEET1_EXAMPLE,
+        "子系统信息": SYS_SHEET2_EXAMPLE,
+        "关联IP资产信息": SYS_SHEET3_EXAMPLE,
+    },
+    "notes": {
+        "信息系统信息": SYS_SHEET1_NOTES,
+        "子系统信息": SYS_SHEET2_NOTES,
+        "关联IP资产信息": SYS_SHEET3_NOTES,
+    },
+    "row_required": {
+        "信息系统信息": SYS_SHEET1_REQUIRED,
+        "子系统信息": SYS_SHEET2_REQUIRED,
+        "关联IP资产信息": SYS_SHEET3_REQUIRED,
+    },
+    # 后两张表可以没有；「子系统信息」需含系统名称与子系统名称，「关联IP资产信息」需含资产名称与内网IP
+    "sheet_required": {"子系统信息": ["系统名称", "子系统名称"], "关联IP资产信息": ["系统名称", "资产名称", "内网IP"]},
+    "required": SYS_SHEET1_REQUIRED,
+    "hint": "三张表的正式数据从第 5 行开始；系统名称不可重复，部门名称需与现有部门名称精确一致，负责人只填姓名",
+}
+
 TEMPLATES: dict[str, dict] = {
-    "TPL-01": {
-        "name": "信息系统主数据导入",
-        "page": "PG-A09 / PG-A04",
-        "target": "business_systems、business_subsystems",
-        "max_rows": 5000,
-        "sheets": {"Sheet1": TPL01_COLUMNS},
-        "example": TPL01_EXAMPLE,
-        "required": ["系统名称", "系统分类", "网络安全责任单位"],
-        "hint": "业务方维护的《信息系统列表》可直接上传：自动识别列名，「格式要求 / 示例 / 提示说明」行自动跳过",
-    },
-    "TPL-02": {
-        "name": "信息系统相关批量导入",
-        "page": "PG-A04",
-        "target": "business_systems、business_subsystems、asset_system_rel",
-        "max_rows": 5000,
-        "sheets": {
-            "信息系统信息": TPL02_SHEET1_COLUMNS,
-            "子系统信息": TPL02_SHEET2_COLUMNS,
-            "关联IP资产信息": TPL02_SHEET3_COLUMNS,
-        },
-        "example": {
-            "信息系统信息": TPL01_EXAMPLE,
-            "子系统信息": ["深圳市统一身份认证平台", "统一门户", "SUB-001", "李四", "13900139000", "示例行"],
-            "关联IP资产信息": ["深圳市统一身份认证平台", "统一门户", "10.134.86.10", "443", "生产", "是", "示例行"],
-        },
-        # 后两张表可以没有；「子系统信息」需含子系统名称，「关联IP资产信息」需含 IP
-        "sheet_required": {"子系统信息": ["子系统名称"], "关联IP资产信息": ["IP"]},
-        "required": ["系统名称", "系统分类", "网络安全责任单位"],
-        "hint": "一个文件同时导入信息系统、子系统，以及挂在系统下的 IP 资产（资产随文件一起建档）",
-    },
+    "TPL-01": SYSTEM_TEMPLATE,
+    # TPL-02 是 TPL-01 的历史编码：已上传的旧批次仍按它确认写入，导入中心不再单独列出
+    "TPL-02": {**SYSTEM_TEMPLATE, "legacy": True},
     "TPL-03": {
-        "name": "终端资产导入",
+        "name": "终端资产",
         "page": "PG-A04",
-        "target": "department_assets、asset_tag_rel、入库单",
+        "target": "department_assets",
         "max_rows": 10000,
-        "sheets": {"Sheet1": TPL03_COLUMNS},
-        "example": [
-            "办公室台式机-示例", "10.134.88.10", "00:11:22:33:44:55", "深圳市政务服务和数据管理局",
-            "台式机", "Windows 11", "张三", "李四", "中", "联想", "ThinkCentre M760", "深业上城机房",
-            "A01", "12U", "生产", "示例行",
-        ],
-        "required": ["资产名称", "IP", "所属单位", "终端子类"],
-        "hint": "业务方维护的《终端资产模板》可直接上传；二级分类（如 信创 / 非信创）按原样保存",
+        "sheets": {"IP资产信息": TPL03_COLUMNS},
+        "example": TERMINAL_EXAMPLE,
+        "notes": {"IP资产信息": TERMINAL_NOTES},
+        "row_required": {"IP资产信息": TERMINAL_REQUIRED},
+        "required": TERMINAL_REQUIRED,
+        "hint": "二级分类只能填信创、非信创；MAC 可以不填，不填的按 IP 只保留一条待补全记录",
     },
     "TPL-04": {
-        "name": "网络设备导入",
+        "name": "设备资产",
         "page": "PG-A04",
-        "target": "department_assets、asset_tag_rel、入库单",
+        "target": "department_assets",
         "max_rows": 10000,
-        "sheets": {"Sheet1": TPL04_COLUMNS},
-        "example": [
-            "核心交换机-示例", "10.134.1.1", "交换机", "华为", "S5735-L48T4X", "SN20260001",
-            "00:11:22:33:44:66", "深圳市政务服务和数据管理局", "深业上城机房", "A02", "03U",
-            "生产", "深圳市政务服务和数据管理局", "王五", "高", "示例行",
-        ],
-        "required": ["资产名称", "IP", "设备类型", "所属单位"],
+        "sheets": {"IP资产信息": TPL04_COLUMNS},
+        "example": DEVICE_EXAMPLE,
+        "notes": {"IP资产信息": DEVICE_NOTES},
+        "row_required": {"IP资产信息": DEVICE_REQUIRED},
+        "required": DEVICE_REQUIRED,
+        "hint": "分类只能是安全设备、网络设备、存储设备、办公外设、物联网设备及其二级分类",
     },
     "TPL-05": {
         "name": "部门业务网段导入",
@@ -259,16 +397,16 @@ TEMPLATES: dict[str, dict] = {
         "required": ["API名称", "业务系统", "URL", "请求方式"],
     },
     "TPL-08": {
-        "name": "资产导入（服务器 / 设备 / 终端）",
+        "name": "通用资产导入（旧版列）",
         "page": "PG-A04",
-        "target": "department_assets、asset_system_rel、入库单",
+        "target": "department_assets、asset_system_rel",
         "max_rows": 10000,
         "sheets": {"Sheet1": TPL08_COLUMNS},
         "example": TPL08_EXAMPLE,
         # 必填列：资产名称 / IP / 资产一级分类，以及「所属单位」或其替代列之一
         "required": ["资产名称", "IP", "资产一级分类"],
         "required_any": [["所属单位", "应用运维单位/部门", "系统运维单位/部门", "网络安全责任单位"]],
-        "hint": "业务方维护的《设备资产模板》《终端资产模板》可直接上传；所属单位依次取「所属单位 → 应用运维单位 → 系统运维单位 → 网络安全责任单位」",
+        "hint": "按旧版列名导入服务器 / 设备 / 终端；信息系统、终端、设备请分别使用对应的三份模板",
     },
 }
 
@@ -298,7 +436,35 @@ DEPLOY_ENV_MAP = {
     "生产": "PROD", "测试": "TEST", "灾备": "DR", "靶场": "RANGE",
     "PROD": "PROD", "TEST": "TEST", "DR": "DR", "RANGE": "RANGE",
 }
+_DEPLOY_ENV_OPTIONS = ["生产", "靶场", "测试", "灾备"]
 SYSTEM_TYPE_MAP = {"统建": "CENTRAL", "自建": "SELF", "CENTRAL": "CENTRAL", "SELF": "SELF"}
+_SYSTEM_CATEGORY_OPTIONS = [k for k in SYSTEM_CATEGORY_MAP if not k.isascii()]
+SYSTEM_STATUS_OPTIONS = ["生产", "测试", "关停", "下线"]
+SUBSYSTEM_STATUS_OPTIONS = ["生产在用", "未上线", "测试"]
+DEPLOY_LOCATION_MAP = {name: name for name in ("政务网", "互联网", "公有云", "教育网", "卫健网", "自建机房", "其他")}
+MLPS_LEVEL_MAP = {"等保三级": "3", "等保二级": "2", "等保一级": "1"}
+MLPS_UNRATED = ("未定级", "无需定级")
+# 资产分类：一级分类 → 可选的二级分类（业务方模板「资产分类」参考页）
+ASSET_CATEGORY_L2 = {
+    "虚拟服务器": ["应用服务器", "数据库服务器", "中间件服务器", "其他"],
+    "实体服务器": ["存储备份服务器", "数据库服务器", "中间件服务器", "其他"],
+    "安全设备": [
+        "防火墙", "数据库审计", "IDS/IPS", "上网行为管理（AC）", "VPN", "防病毒", "WAF", "安全网关",
+        "数据脱敏", "网闸", "网页防篡改", "流量采集分析", "终端准入", "零信任", "探针", "资产发现",
+        "漏洞扫描", "其他",
+    ],
+    "网络设备": ["交换机", "路由设备", "网关", "其他"],
+    "终端资产": ["信创", "非信创", "其他"],
+    "存储设备": ["视频存储", "业务存储", "云存储", "其他"],
+    "办公外设": ["多功能一体机", "打印机", "复印机", "扫描仪", "传真机", "其他"],
+    "物联网设备": ["视频监控", "智能家居", "语音视频", "门禁系统", "工业控制", "防盗报警", "其他"],
+    "未知": ["未知"],
+}
+# 设备资产模板只覆盖这五类
+DEVICE_CATEGORIES = ("安全设备", "网络设备", "存储设备", "办公外设", "物联网设备")
+# 终端二级分类只接受信创、非信创
+TERMINAL_L2 = ("信创", "非信创")
+ASSET_TAG_OPTIONS = ("APP", "Web应用")
 TERMINAL_SUBTYPE_MAP = {
     "台式机": "TERM_DESKTOP",
     "笔记本": "TERM_LAPTOP",
@@ -753,16 +919,6 @@ def _parse_ipv4(value: str, col: str) -> str:
         raise RowError("E-VAL-002", f"{col}不是合法 IPv4：{text}") from exc
 
 
-def _parse_mac(value: str) -> str | None:
-    """MAC 统一成大写冒号格式（支持 ``5A-FB-36-29-18-E1``、``5a.fb...``、``5AFB362918E1``）；无法识别返回 None。"""
-    text = re.sub(r"[\s:.\-]", "", value or "").strip().upper()
-    if not text:
-        return None
-    if not re.fullmatch(r"[0-9A-F]{12}", text):
-        return None
-    return ":".join(text[i:i + 2] for i in range(0, 12, 2))
-
-
 def _map_enum(value: str, col: str, mapping: dict, optional: bool = True) -> str | None:
     text = (value or "").strip()
     if not text:
@@ -786,9 +942,10 @@ def _map_enum(value: str, col: str, mapping: dict, optional: bool = True) -> str
 
 # 取值是部门名称、需要对应到组织节点的列
 ORG_COLUMNS = frozenset({
-    "所属单位", "所属单位/部门（业务归属）", "网络安全责任单位", "安全责任单位", "运维单位",
-    "资产信息维护单位", "资产信息维护单位2", "资产信息维护单位3", "部门",
-    "应用运维单位/部门", "中间件运维单位/部门", "数据库运维单位/部门", "系统运维单位/部门",
+    "所属单位", "所属单位/部门", "所属单位/部门（业务归属）", "网络安全责任单位", "安全责任单位", "运维单位",
+    "运维单位/部门", "网络资产安全责任单位/部门", "资产信息维护单位", "资产信息维护单位2",
+    "资产信息维护单位3", "部门", "应用运维单位/部门", "系统运维单位/部门",
+    "中间件运维单位/部门", "数据库运维单位/部门",
 })
 
 
@@ -950,191 +1107,165 @@ def _next_batch_no(db: Session) -> str:
 
 # ============ 各模板行校验 ============
 
-def _validate_common_fields(db: Session, values: dict) -> dict:
-    """系统信息表（TPL-01，以及 TPL-02 的「信息系统信息」）共用的系统字段校验。"""
+def _norm_text(value: str) -> str:
+    """比较用的归一：去掉空白，全角括号转半角，不区分大小写。"""
+    return re.sub(r"\s+", "", value or "").replace("（", "(").replace("）", ")").lower()
+
+
+def _pick_option(value: str | None, col: str, options, *, required: bool = True) -> str | None:
+    """在可选值里精确选一个（归一后比较），返回规范写法；选填且未填返回 None。"""
+    text = (value or "").strip()
+    if not text:
+        if required:
+            raise RowError("E-VAL-001", f"{col}不能为空")
+        return None
+    wanted = _norm_text(text)
+    for option in options:
+        if _norm_text(option) == wanted:
+            return option
+    raise RowError("E-VAL-003", f"{col}不在可选范围内：{text}（可选：{'、'.join(options)}）")
+
+
+def _pick_multi(value: str | None, col: str, options) -> list[str]:
+    """一格里的多个值（顿号、逗号、换行分隔）逐个在可选值里选，返回去重后的规范写法。"""
+    items = [item for item in _split_multi(value or "") if item.strip()]
+    if not items:
+        raise RowError("E-VAL-001", f"{col}不能为空")
+    picked: list[str] = []
+    for item in items:
+        found = _pick_option(item, col, options)
+        if found not in picked:
+            picked.append(found)
+    return picked
+
+
+def _dept_id(db: Session, values: dict, col: str, *, required: bool = True) -> int | None:
+    """部门列：名称对上且只有一条时自动绑定；重名或找不到时这一行失败，等人处理。"""
+    name = (values.get(col) or "").strip()
+    if not name:
+        if required:
+            raise RowError("E-VAL-001", f"{col}不能为空")
+        return None
+    return _match_org(db, name=name)
+
+
+def _person_name(values: dict, col: str, *, required: bool = True, limit: int = 32) -> str | None:
+    """负责人列只填姓名，不对平台账号。"""
+    name = (values.get(col) or "").strip()
+    if not name:
+        if required:
+            raise RowError("E-VAL-001", f"{col}不能为空")
+        return None
+    return name[:limit]
+
+
+def _text_field(out: dict, values: dict, col: str, key: str, limit: int, *, required: bool = False) -> None:
+    raw = (values.get(col) or "").strip()
+    if not raw:
+        if required:
+            raise RowError("E-VAL-001", f"{col}不能为空")
+        return
+    if len(raw) > limit:
+        _warn(out, f"{col}超过 {limit} 字，已截断")
+        raw = raw[:limit]
+    out[key] = raw
+
+
+def _system_envs(db: Session, system_name: str, file_envs: dict) -> set[str] | None:
+    """系统已填的部署环境（编码）：优先取同一文件「信息系统信息」里的，没有则取平台里的。"""
+    envs = file_envs.get(system_name.lower())
+    if envs:
+        return set(envs)
+    system = _match_system(db, name=system_name)
+    if system is not None and system.deploy_env:
+        return {system.deploy_env}
+    return None
+
+
+def _require_envs_within(col: str, picked: list[str], allowed: set[str] | None) -> None:
+    if allowed is None:
+        return
+    if any(item not in allowed for item in picked):
+        names = {code: name for name, code in DEPLOY_ENV_MAP.items() if not code.isascii()}
+        raise RowError(
+            "E-VAL-003",
+            f"{col}只能在该系统已填的部署环境里选择（已填：{'、'.join(names.get(c, c) for c in sorted(allowed))}）",
+        )
+
+
+def _validate_system_row(db: Session, values: dict) -> dict:
+    """「信息系统信息」一行。"""
     out: dict = {}
     name = _req(values, "系统名称")
     _check_len(name, "系统名称", 128)
     out["system_name"] = name
-    code = (values.get("系统编码") or "").strip()
-    if code:
-        if not _SYS_CODE_RE.match(code):
-            raise RowError("E-VAL-002", f"系统编码格式非法：{code}")
-        out["system_code"] = code
-    out["category_l1"] = _map_enum(values.get("系统分类"), "系统分类", SYSTEM_CATEGORY_MAP, optional=False)
-    category_l2 = (values.get("系统二级分类") or "").strip()
-    if category_l2:
-        _check_len(category_l2, "系统二级分类", 64)
-        out["category_l2"] = category_l2
-    mlps = _enum_or_warn(out, values.get("等保级别"), "等保级别", MLPS_MAP)
-    if mlps:
-        out["mlps_level"] = mlps
-    record_no = (values.get("等保备案编号") or "").strip()
-    if record_no:
-        if len(record_no) > 64:
-            _warn(out, f"等保备案编号超过 64 字，已截断")
-            record_no = record_no[:64]
-        out["mlps_record_no"] = record_no
+    # 立项年份：四位年份写入年份；CLXT 也放行
+    year_raw = _req(values, "立项年份")
+    if _norm_text(year_raw) == "clxt":
+        out["project_year_text"] = "CLXT"
+    elif re.fullmatch(r"(?:19|20)\d{2}", year_raw):
+        out["project_year"] = _parse_year(year_raw, "立项年份", 1990)
+    else:
+        raise RowError("E-VAL-005", f"立项年份需填四位年份或 CLXT（当前：{year_raw}）")
+    out["category_l1"] = SYSTEM_CATEGORY_MAP[
+        _pick_option(values.get("系统分类"), "系统分类", _SYSTEM_CATEGORY_OPTIONS)
+    ]
+    _text_field(out, values, "系统二级分类", "category_l2", 64, required=True)
+    env_names = _pick_multi(values.get("部署环境"), "部署环境", _DEPLOY_ENV_OPTIONS)
+    out["deploy_envs"] = [DEPLOY_ENV_MAP[item] for item in env_names]
+    out["deploy_env"] = out["deploy_envs"][0]
+    location = (values.get("部署位置") or "").strip()
+    if location:
+        out["deploy_location"] = _pick_option(location, "部署位置", list(DEPLOY_LOCATION_MAP))
+    out["system_status"] = _pick_option(values.get("系统状态"), "系统状态", SYSTEM_STATUS_OPTIONS)
+    out["system_type"] = SYSTEM_TYPE_MAP[_pick_option(values.get("系统类型"), "系统类型", list(SYSTEM_TYPE_MAP))]
+    mlps = _pick_option(values.get("等保级别"), "等保级别", list(MLPS_LEVEL_MAP) + list(MLPS_UNRATED))
+    if mlps in MLPS_LEVEL_MAP:
+        out["mlps_level"] = MLPS_LEVEL_MAP[mlps]
+    else:
+        out["mlps_level_text"] = mlps
+    _text_field(out, values, "等保名称", "mlps_name", 128, required=True)
     is_critical = _bool_or_warn(out, values.get("是否关基", ""), "是否关基")
     if is_critical is not None:
         out["is_critical_infra"] = is_critical
-    deploy_env = _enum_or_warn(out, values.get("部署环境"), "部署环境", DEPLOY_ENV_MAP)
-    if deploy_env:
-        out["deploy_env"] = deploy_env
-    year = _parse_year(values.get("立项年份"), "立项年份", 1990)
-    if year:
-        out["project_year"] = year
-    remark = (values.get("备注") or "").strip()
-    if remark:
-        _check_len(remark, "备注", 500)
-        out["remark"] = remark
-    sys_type = _enum_or_warn(out, values.get("系统类型"), "系统类型", SYSTEM_TYPE_MAP)
-    if sys_type:
-        out["system_type"] = sys_type
-    eval_year = _parse_year(values.get("测评年份"), "测评年份", 2000)
-    if eval_year:
-        out["mlps_eval_year"] = eval_year
-    # 业务方维护口径的字段：按填写的文字保存
-    for key, col, limit in (
-        ("system_status", "系统状态", 16),
-        ("deploy_location", "部署位置", 64),
-        ("mlps_name", "等保名称", 128),
-        ("mlps_evaluated", "等保测评情况", 16),
-    ):
-        raw = (values.get(col) or "").strip()
-        if raw:
-            out[key] = raw[:limit]
-    # 负责人按姓名保存，联系方式格式无法识别时只提示
-    owner = (values.get("网络安全责任人") or "").strip()
-    if owner:
-        out["net_sec_owner"] = owner[:32]
-    mobile = _contact_or_warn(out, values.get("责任人手机号", ""), "责任人手机号")
-    if mobile:
-        out["net_sec_mobile"] = mobile
-    phone = _contact_or_warn(out, values.get("责任人座机", ""), "责任人座机")
-    if phone:
-        out["net_sec_phone"] = phone
-    email_raw = (values.get("责任人邮箱") or "").strip()
-    email = _parse_email(email_raw)
-    if email_raw and not email:
-        _warn(out, f"责任人邮箱「{email_raw}」格式无法识别，已忽略")
-    if email:
-        out["net_sec_email"] = email
+    _text_field(out, values, "等保备案编号", "mlps_record_no", 64, required=True)
+    _text_field(out, values, "等保测评情况", "mlps_evaluated", 16, required=True)
+    urls = [u.strip().lower() for u in _split_multi(_req(values, "访问地址/域名")) if u.strip()]
+    out["access_urls"] = list(dict.fromkeys(urls))
+    out["biz_org_id"] = _dept_id(db, values, "所属单位/部门")
+    out["biz_owner"] = _person_name(values, "业务负责人")
+    out["ops_org_id"] = _dept_id(db, values, "运维单位/部门")
+    out["ops_owner"] = _person_name(values, "运维负责人")
+    out["net_sec_org_id"] = _dept_id(db, values, "网络资产安全责任单位/部门")
+    out["net_sec_owner"] = _person_name(values, "安全责任人")
+    _text_field(out, values, "备注", "remark", 500)
     return out
 
 
-def _validate_tpl01(db: Session, values: dict) -> dict:
-    out = _validate_common_fields(db, values)
-    # 网络安全责任单位（必填，名称或编码）
-    org_name = (values.get("网络安全责任单位") or "").strip()
-    org_code = (values.get("网络安全责任单位编码") or "").strip()
-    if not org_name and not org_code:
-        raise RowError("E-VAL-001", "网络安全责任单位或编码至少填一个")
-    out["net_sec_org_id"] = _match_org(db, name=org_name, code=org_code)
-    # 子系统
-    subsystems = list(dict.fromkeys(_split_multi(values.get("子系统") or "")))
-    for sub in subsystems:
-        if len(sub) > 64:
-            raise RowError("E-VAL-002", f"子系统名称超过 64 字：{sub}")
-    if subsystems:
-        out["subsystems"] = subsystems
-    # 访问地址/域名（多个地址用换行或分号分隔）
-    urls = [u.strip().lower() for u in _split_multi(values.get("访问地址/域名") or "")]
-    if urls:
-        out["access_urls"] = list(dict.fromkeys(urls))
-    # 业务归属单位
-    biz_org = (values.get("所属单位/部门（业务归属）") or "").strip()
-    if biz_org:
-        out["biz_org_id"] = _match_org(db, name=biz_org)
-    for key, col, limit in (
-        ("biz_owner", "业务负责人", 32),
-        ("developer_name", "开发商单位", 128),
-        ("developer_contact", "开发商联系人", 32),
-        ("maintain_owner", "资产信息维护人", 32),
-        ("ops_owner", "运维负责人", 32),
-    ):
-        raw = (values.get(col) or "").strip()
-        if raw:
-            _check_len(raw, col, limit)
-            out[key] = raw[:limit]
-    for key, col in (
-        ("biz_owner_contact", "业务负责人联系方式"),
-        ("ops_owner_contact", "运维负责人联系方式"),
-        ("developer_phone", "开发商联系电话"),
-    ):
-        contact = _contact_or_warn(out, values.get(col, ""), col)
-        if contact:
-            out[key] = contact
-    # 运维单位：内部匹配不到则记外部名称
-    ops_org = (values.get("运维单位") or "").strip()
-    if ops_org:
-        node, _reason = _find_org(db, name=ops_org)
-        if node is not None:
-            out["ops_org_id"] = node.id
-            out["ops_org_ext"] = None
-        else:
-            out["ops_org_ext"] = ops_org[:128]
-    # 资产信息维护单位仅限内部
-    maintain = (values.get("资产信息维护单位") or "").strip()
-    if maintain:
-        out["maintain_org_id"] = _match_org(db, name=maintain)
-    # 第 2、3 组维护单位 / 维护人：按填写的文字整组保存
-    extra_groups = []
-    for suffix in ("2", "3"):
-        org = (values.get(f"资产信息维护单位{suffix}") or "").strip()
-        owner = (values.get(f"资产信息维护人{suffix}") or "").strip()
-        if org or owner:
-            extra_groups.append({"org": org[:128], "owner": owner[:32]})
-    if extra_groups:
-        out["maintain_groups"] = extra_groups
-    return out
-
-
-def _validate_tpl02_sheet2(db: Session, values: dict) -> dict:
+def _validate_subsystem_row(db: Session, values: dict, file_envs: dict) -> dict:
+    """「子系统信息」一行。部署环境只能在该系统已填的范围内选。"""
+    out: dict = {}
     system_name = _req(values, "系统名称")
+    _check_len(system_name, "系统名称", 128)
+    out["system_name"] = system_name
     sub_name = _req(values, "子系统名称")
-    if len(sub_name) < 1 or len(sub_name) > 64:
-        raise RowError("E-VAL-002", "子系统名称需 1–64 字")
-    out = {"system_name": system_name, "subsystem_name": sub_name}
-    code = (values.get("子系统编码") or "").strip()
-    if code:
-        _check_len(code, "子系统编码", 32)
-        out["subsystem_code"] = code
-    owner = (values.get("负责人") or "").strip()
-    if owner:
-        out["owner_name"] = owner[:32]
-    phone = _contact_or_warn(out, values.get("联系电话", ""), "联系电话")
-    if phone:
-        out["owner_phone"] = phone
-    remark = (values.get("说明") or "").strip()
-    if remark:
-        _check_len(remark, "说明", 200)
-        out["remark"] = remark
-    return out
-
-
-def _validate_tpl02_sheet3(db: Session, values: dict) -> dict:
-    system_name = _req(values, "系统名称")
-    ip_raw = (values.get("IP") or "").strip()
-    if not ip_raw:
-        raise RowError("E-VAL-001", "IP不能为空")
-    ip = _parse_ipv4(ip_raw, "IP")
-    out = {"system_name": system_name, "ip": ip}
-    sub_name = (values.get("子系统名称") or "").strip()
-    if sub_name:
-        out["subsystem_name"] = sub_name
-    port = _parse_int(values.get("端口"), "端口", 1, 65535)
-    if port:
-        out["port"] = port
-    env = _map_enum(values.get("部署环境"), "部署环境", DEPLOY_ENV_MAP)
-    if env:
-        out["deploy_env"] = env
-    primary = _parse_bool(values.get("是否主系统", ""), "是否主系统")
-    out["is_primary"] = bool(primary)
-    remark = (values.get("说明") or "").strip()
-    if remark:
-        _check_len(remark, "说明", 200)
-        out["remark"] = remark
+    _check_len(sub_name, "子系统名称", 64)
+    out["subsystem_name"] = sub_name
+    _text_field(out, values, "系统二级分类", "category_l2", 64, required=True)
+    env_names = _pick_multi(values.get("部署环境"), "部署环境", _DEPLOY_ENV_OPTIONS)
+    out["deploy_envs"] = [DEPLOY_ENV_MAP[item] for item in env_names]
+    out["deploy_env"] = out["deploy_envs"][0]
+    _require_envs_within("部署环境", out["deploy_envs"], _system_envs(db, system_name, file_envs))
+    out["subsystem_status"] = _pick_option(values.get("子系统状态"), "子系统状态", SUBSYSTEM_STATUS_OPTIONS)
+    urls = [u.strip().lower() for u in _split_multi(_req(values, "访问地址/域名")) if u.strip()]
+    out["access_urls"] = list(dict.fromkeys(urls))
+    out["org_node_id"] = _dept_id(db, values, "所属单位/部门")
+    out["biz_owner"] = _person_name(values, "业务负责人")
+    out["ops_org_id"] = _dept_id(db, values, "运维单位/部门")
+    out["ops_owner"] = _person_name(values, "运维负责人")
+    out["net_sec_org_id"] = _dept_id(db, values, "网络资产安全责任单位/部门")
+    out["net_sec_owner"] = _person_name(values, "安全责任人")
+    _text_field(out, values, "备注", "remark", 500)
     return out
 
 
@@ -1168,120 +1299,176 @@ def _asset_room(db: Session, out: dict, values: dict) -> None:
 
 
 def _asset_mac(out: dict, values: dict) -> None:
+    """MAC 的判断与台账用同一套规则（``clean_mac``）：全零、广播、组播地址不算 MAC。
+
+    填了但不是有效地址的拒收这一行，不按「没填」放行；否则这里写进台账的值
+    和台账自己的判断不一致，查重会得出不同结论。
+    """
+    from app.core.asset_cleaners import clean_mac
+
     raw = (values.get("MAC地址") or "").strip()
-    mac = _parse_mac(raw)
-    if raw and not mac:
-        _warn(out, f"MAC地址「{raw}」无法识别，已忽略")
-    if mac:
-        out["mac"] = mac
+    if not raw:
+        return
+    mac = clean_mac(raw)
+    # clean_mac 对写不成 12 位十六进制的值原样返回，所以这里再看一次位数
+    if len(mac.replace(":", "")) != 12:
+        raise RowError("E-VAL-002", f"MAC地址不是有效的网卡地址（全零、广播、组播或写法不对）：{raw}")
+    out["mac"] = mac
 
 
-def _validate_tpl03(db: Session, values: dict) -> dict:
+def _validate_category(values: dict, allowed_l1) -> tuple[str, str]:
+    """资产一级、二级分类必须对得上：一级在给定范围内，二级是该一级下的可选值。
+
+    终端的二级分类只接受信创、非信创（参考页里的「其他」不放行）。
+    """
+    l1 = _pick_option(values.get("资产一级分类"), "资产一级分类", list(allowed_l1))
+    l2_options = TERMINAL_L2 if l1 == "终端资产" else ASSET_CATEGORY_L2[l1]
+    l2 = _pick_option(values.get("资产二级分类"), "资产二级分类", l2_options)
+    return l1, l2
+
+
+def _validate_ip_asset_fields(
+    db: Session, values: dict, out: dict, *, allowed_l1, require_external_ip: bool,
+) -> None:
+    """关联IP资产信息、设备资产共用的资产字段：名称、内网IP、分类、互联网出口IP及选填硬件信息。"""
+    name = _req(values, "资产名称")
+    _check_len(name, "资产名称", 255)
+    out["asset_name"] = name
+    out["ip"] = _parse_ipv4((values.get("内网IP") or "").strip(), "内网IP")
+    l1, l2 = _validate_category(values, allowed_l1)
+    out["category_l1"] = ASSET_CATEGORY_MAP[l1]
+    out["category_l2"] = l2
+    if require_external_ip:
+        raw = _req(values, "互联网出口IP")
+        if len(raw) > 256:
+            _warn(out, "互联网出口IP超过 256 字，已截断")
+        out["ip_external"] = re.sub(r"\s+", "", raw)[:256]
+    eip = (values.get("EIP") or "").strip()
+    if eip:
+        out.setdefault("extra_fields", {})["eip"] = re.sub(r"\s+", "", eip)[:256]
+    for key, col, limit in (
+        ("cabinet", "机柜", 32),
+        ("u_position", "U位", 32),
+        ("device_vendor", "设备厂商", 64),
+        ("device_model", "设备型号", 64),
+    ):
+        _text_field(out, values, col, key, limit)
+    _asset_mac(out, values)
+    # 所属机房若填，必须是平台机房设置里已有的名称
+    room_name = (values.get("所属机房") or "").strip()
+    if room_name:
+        room = _find_room(db, room_name)
+        if room is None:
+            raise RowError("E-ROOM-404", f"所属机房「{room_name}」在机房设置中不存在")
+        out["room_id"] = room.id
+
+
+def _validate_security_owner(db: Session, values: dict, out: dict) -> None:
+    """网络资产安全责任单位/部门、安全责任人（两列都必填）。"""
+    out["net_sec_org_id"] = _dept_id(db, values, "网络资产安全责任单位/部门")
+    _text_field(out, values, "网络资产安全责任单位/部门", "network_security_dept", 128)
+    out["security_owner"] = _person_name(values, "安全责任人")
+
+
+def _validate_link_ip_row(
+    db: Session, values: dict, file_systems: set[str], file_subsystems: set[tuple[str, str]],
+    file_sub_envs: dict, file_envs: dict,
+) -> dict:
+    """「关联IP资产信息」一行：资产随文件一起建档，并挂到系统 / 子系统。"""
+    out: dict = {}
+    system_name = _req(values, "系统名称")
+    _require_system_in_file(db, system_name, file_systems)
+    out["system_name"] = system_name
+    system = _match_system(db, name=system_name)
+    if system is not None:
+        out["system_id"] = system.id
+    # 该系统填了子系统时这一列必填，且必须是已有的子系统名称
+    sub_name = (values.get("子系统名称") or "").strip()
+    key = (system_name.lower(), sub_name.lower())
+    system_has_subs = any(item[0] == system_name.lower() for item in file_subsystems) or (
+        system is not None
+        and db.query(BusinessSubsystem.id).filter(BusinessSubsystem.system_id == system.id).first() is not None
+    )
+    if not sub_name:
+        if system_has_subs:
+            raise RowError("E-VAL-001", "该系统已填写子系统，子系统名称不能为空")
+    else:
+        in_file = key in file_subsystems
+        if not in_file and system is not None:
+            sub = (
+                db.query(BusinessSubsystem)
+                .filter(BusinessSubsystem.system_id == system.id, BusinessSubsystem.subsystem_name == sub_name)
+                .first()
+            )
+            if sub is not None:
+                in_file = True
+                out["subsystem_id"] = sub.id
+        if not in_file:
+            raise RowError("E-SUB-404", f"子系统不存在：{sub_name}")
+        out["subsystem_name"] = sub_name
+    env = DEPLOY_ENV_MAP[_pick_option(values.get("部署环境"), "部署环境", _DEPLOY_ENV_OPTIONS)]
+    out["deploy_env"] = env
+    allowed = file_sub_envs.get(key) if sub_name else None
+    _require_envs_within("部署环境", [env], allowed or _system_envs(db, system_name, file_envs))
+    _validate_ip_asset_fields(db, values, out, allowed_l1=ASSET_CATEGORY_L2, require_external_ip=True)
+    tag = _pick_option(values.get("标签"), "标签", ASSET_TAG_OPTIONS, required=False)
+    domains = [d.strip().lower() for d in _split_multi(values.get("域名") or "") if d.strip()]
+    if domains and tag != "Web应用":
+        raise RowError("E-VAL-002", "域名只能在标签为 Web应用 时填写")
+    if tag:
+        out.setdefault("extra_fields", {})["tags"] = [tag]
+    if domains:
+        out["domains"] = list(dict.fromkeys(domains))
+    ops_org_id = _dept_id(db, values, "系统运维单位/部门", required=False)
+    if ops_org_id is not None:
+        out["system_ops_org_id"] = ops_org_id
+        _text_field(out, values, "系统运维单位/部门", "system_ops_dept", 128)
+    out["system_ops_owner"] = _person_name(values, "系统运维单位运维负责人", required=False, limit=64)
+    _validate_security_owner(db, values, out)
+    # 所属云必填，不校验可选值，用户填写什么就是什么
+    _text_field(out, values, "所属云", "cloud", 64, required=True)
+    _text_field(out, values, "备注", "remark", 2000)
+    # 这张表没有单独的所属单位：台账归属取系统运维单位，没填时取网络资产安全责任单位
+    out["org_node_id"] = ops_org_id if ops_org_id is not None else out["net_sec_org_id"]
+    # 系统必须能关联上（写入时系统已随同一个文件入库）
+    out["require_system"] = True
+    return out
+
+
+def _validate_device_row(db: Session, values: dict) -> dict:
+    """设备资产模板一行。设备表没有单独的所属单位，归属取应用运维单位/部门。"""
+    out: dict = {}
+    _validate_ip_asset_fields(db, values, out, allowed_l1=DEVICE_CATEGORIES, require_external_ip=True)
+    org_id = _dept_id(db, values, "应用运维单位/部门")
+    out["org_node_id"] = org_id
+    out["app_ops_org_id"] = org_id
+    _text_field(out, values, "应用运维单位/部门", "app_ops_dept", 128)
+    out["app_ops_owner"] = _person_name(values, "应用运维单位运维负责人", limit=64)
+    out.setdefault("net_sec_org_id", org_id)
+    _validate_security_owner(db, values, out)
+    _text_field(out, values, "备注", "remark", 2000)
+    return out
+
+
+def _validate_terminal_row(db: Session, values: dict) -> dict:
+    """终端资产模板一行。一级分类必须是终端资产，二级分类只能是信创、非信创；MAC 可以不填。"""
     out: dict = {}
     name = _req(values, "资产名称")
     _check_len(name, "资产名称", 255)
     out["asset_name"] = name
-    out["ip"] = _parse_ipv4(values.get("IP", ""), "IP")
-    _asset_mac(out, values)
-    org_name = _req(values, "所属单位")
-    out["org_node_id"] = _match_org(db, name=org_name)
-    subtype = (values.get("终端子类") or "").strip()
-    if not subtype:
-        raise RowError("E-VAL-001", "终端子类不能为空")
+    out["ip"] = _parse_ipv4((values.get("内网IP") or "").strip(), "内网IP")
+    _, l2 = _validate_category(values, ("终端资产",))
     out["category_l1"] = "TERMINAL"
-    out["category_l2"] = subtype[:64]
-    if subtype in TERMINAL_SUBTYPE_MAP:
-        out["subtype_tag"] = TERMINAL_SUBTYPE_MAP[subtype]
-    else:
-        # 业务方按「信创 / 非信创」等口径填写的，按原样保存，不打标准子类标签
-        _warn(out, f"终端子类「{subtype}」不是标准分类（{'/'.join(TERMINAL_SUBTYPE_MAP)}），已按原样保存")
-    os_name = (values.get("操作系统") or "").strip()
-    if os_name:
-        _check_len(os_name, "操作系统", 128)
-        out["os_name"] = os_name
-    terminal_user = (values.get("使用人") or "").strip()
-    if terminal_user:
-        out["terminal_user"] = terminal_user[:32]
-    owner = (values.get("责任人") or "").strip()
-    if owner:
-        out["app_ops_owner"] = owner[:32]
-    risk = _enum_or_warn(out, values.get("风险标签"), "风险标签", RISK_MAP)
-    if risk:
-        out["risk_tag"] = risk
-    for key, col, limit in (
-        ("device_vendor", "设备厂商", 64),
-        ("device_model", "设备型号", 64),
-        ("cabinet", "机柜", 32),
-        ("u_position", "U位", 32),
-        ("terminal_group", "终端分组", 128),
-        ("location", "地理位置", 255),
-    ):
-        raw = (values.get(col) or "").strip()
-        if raw:
-            _check_len(raw, col, limit)
-            out[key] = raw
-    phone = _contact_or_warn(out, values.get("使用人手机号", ""), "使用人手机号")
-    if phone:
-        out["terminal_user_phone"] = phone
-    _asset_room(db, out, values)
-    env = _enum_or_warn(out, values.get("部署环境"), "部署环境", DEPLOY_ENV_MAP)
-    out["deploy_env"] = env or "PROD"
-    remark = (values.get("备注") or "").strip()
-    if remark:
-        _check_len(remark, "备注", 500)
-        out["remark"] = remark
-    return out
-
-
-def _validate_tpl04(db: Session, values: dict) -> dict:
-    out: dict = {}
-    name = _req(values, "资产名称")
-    _check_len(name, "资产名称", 255)
-    out["asset_name"] = name
-    out["ip"] = _parse_ipv4(values.get("IP", ""), "IP")
-    device_type = (values.get("设备类型") or "").strip()
-    if not device_type:
-        raise RowError("E-VAL-001", "设备类型不能为空")
-    if device_type not in DEVICE_TYPE_ENUM:
-        raise RowError("E-VAL-003", f"设备类型不在枚举内：{device_type}")
-    out["category_l1"] = "NETWORK"
-    out["category_l2"] = device_type
+    out["category_l2"] = l2
+    out["org_node_id"] = _dept_id(db, values, "所属单位/部门")
     _asset_mac(out, values)
-    org_name = _req(values, "所属单位")
-    out["org_node_id"] = _match_org(db, name=org_name)
-    for key, col, limit in (
-        ("device_vendor", "设备厂商", 64),
-        ("device_model", "设备型号", 64),
-        ("serial_no", "序列号", 64),
-        ("cabinet", "机柜", 32),
-        ("u_position", "U位", 32),
-    ):
-        raw = (values.get(col) or "").strip()
-        if raw:
-            _check_len(raw, col, limit)
-            out[key] = raw
-    _asset_room(db, out, values)
-    env = _enum_or_warn(out, values.get("部署环境"), "部署环境", DEPLOY_ENV_MAP)
-    out["deploy_env"] = env or "PROD"
-    net_org = (values.get("安全责任单位") or "").strip()
-    if net_org:
-        out["net_sec_org_id"] = _match_org(db, name=net_org)
-    else:
-        out["net_sec_org_id"] = out["org_node_id"]
-    owner = (values.get("安全责任人") or "").strip()
-    if owner:
-        out["security_owner"] = owner[:32]
-    risk = _enum_or_warn(out, values.get("风险标签"), "风险标签", RISK_MAP)
-    if risk:
-        out["risk_tag"] = risk
-    remark = (values.get("备注") or "").strip()
-    if remark:
-        _check_len(remark, "备注", 500)
-        out["remark"] = remark
+    _text_field(out, values, "终端分组", "terminal_group", 128, required=True)
+    user = _person_name(values, "终端使用人", required=False)
+    if user:
+        out["terminal_user"] = user
     return out
 
 
-# 资产的归属单位依次取这些列中第一个填了内容的列
 _OWNER_UNIT_COLUMNS = ("所属单位", "应用运维单位/部门", "系统运维单位/部门", "网络安全责任单位")
 
 
@@ -1315,7 +1502,9 @@ def _validate_tpl08(db: Session, values: dict) -> dict:
         if node is not None:
             out[key] = node.id
     out.setdefault("net_sec_org_id", out["org_node_id"])
-    env = _enum_or_warn(out, values.get("部署环境"), "部署环境", DEPLOY_ENV_MAP)
+    # 旧版模板的部署环境可以一格多选，取第一个值
+    env_items = [item for item in _split_multi(values.get("部署环境") or "") if item.strip()]
+    env = _enum_or_warn(out, env_items[0] if env_items else "", "部署环境", DEPLOY_ENV_MAP)
     out["deploy_env"] = env or "PROD"
     # 系统 / 子系统：对得上就建立关联，对不上只保存名称
     system_name = (values.get("系统名称") or "").strip()
@@ -1403,7 +1592,7 @@ def _validate_tpl08(db: Session, values: dict) -> dict:
         if alert_tags:
             extra["alert_tags"] = alert_tags
     _asset_room(db, out, values)
-    # 经「信息系统相关批量导入」上传时，「备注」列会被识别成「说明」
+    # 旧版模板里「备注」列可能被识别成「说明」
     remark = (values.get("备注") or values.get("说明") or "").strip()
     if remark:
         out["remark"] = remark[:2000]
@@ -1415,33 +1604,6 @@ def _normalize_values(values: dict) -> tuple[dict, list[str]]:
     out = dict(values)
     notes: list[str] = []
 
-    def enum_first(text: str, mapping: dict) -> tuple[str, str] | None:
-        for item in _split_multi(text):
-            try:
-                return _map_enum(item, "", mapping), item
-            except RowError:
-                continue
-        return None
-
-    raw_env = (out.get("部署环境") or "").strip()
-    if raw_env:
-        found = enum_first(raw_env, DEPLOY_ENV_MAP)
-        if found and found[1] != raw_env:
-            out["部署环境"] = found[1]
-            notes.append(f"部署环境「{raw_env}」取第一个值「{found[1]}」")
-
-    raw_mlps = (out.get("等保级别") or "").strip()
-    if raw_mlps:
-        mlps = re.sub(r"^(等保|等级保护)+", "", raw_mlps).strip()
-        out["等保级别"] = "" if mlps in ("未定级", "无需定级", "不定级", "无") else mlps
-
-    for col in ("立项年份", "测评年份"):
-        raw_year = (out.get(col) or "").strip()
-        if raw_year and not re.fullmatch(r"\d{4}", raw_year):
-            # 「CLXT」这类非年份的取值视为未填
-            found = re.search(r"(?:19|20)\d{2}", raw_year)
-            out[col] = found.group(0) if found else ""
-
     urls = _split_multi(out.get("访问地址/域名") or "")
     if urls:
         out["访问地址/域名"] = ";".join(urls)
@@ -1450,7 +1612,7 @@ def _normalize_values(values: dict) -> tuple[dict, list[str]]:
     if record_no:
         out["等保备案编号"] = record_no
 
-    for col in ("IP", "外网IP", "云内IP"):
+    for col in ("内网IP", "互联网出口IP", "EIP", "IP", "外网IP", "云内IP"):
         if out.get(col):
             out[col] = re.sub(r"\s+", "", out[col])
     return out, notes
@@ -1646,76 +1808,34 @@ def _require_system_in_file(db: Session, system_name: str, file_systems: set[str
         raise RowError("E-SYS-404", f"系统不存在：{system_name}")
 
 
-def _is_linked_asset_row(values: dict) -> bool:
-    """「关联IP资产信息」表里带资产字段（资产名称 / 资产分类）的行：资产随文件一起建档。"""
-    return bool((values.get("资产名称") or "").strip() or (values.get("资产一级分类") or "").strip())
-
-
-def _validate_linked_asset(
-    db: Session, values: dict, file_systems: set[str], file_subsystems: set[tuple[str, str]]
-) -> tuple[dict, str]:
-    normalized = _validate_tpl08(db, values)
-    system_name = (values.get("系统名称") or "").strip()
-    if not system_name:
-        raise RowError("E-VAL-001", "系统名称不能为空")
-    if normalized.get("system_id") is None:
-        _require_system_in_file(db, system_name, file_systems)
-    sub_name = (values.get("子系统名称") or "").strip()
-    if sub_name and normalized.get("subsystem_id") is None:
-        if (system_name.lower(), sub_name.lower()) not in file_subsystems:
-            raise RowError("E-SUB-404", f"子系统不存在：{sub_name}")
-    # 这类行的系统必须能关联上（写入时系统已随同一个文件入库）
-    normalized["require_system"] = True
-    return normalized, normalized["ip"]
-
-
 def _validate_row(
     db: Session, template_code: str, sheet_name: str, values: dict,
     file_systems: set[str], file_subsystems: set[tuple[str, str]],
+    file_envs: dict | None = None, file_sub_envs: dict | None = None,
 ) -> tuple[dict, str]:
     """校验一行，返回 ``(归一后的数据, 文件内去重用的键)``。"""
-    if template_code in ("TPL-01", "TPL-02") and sheet_name in ("Sheet1", "信息系统信息"):
-        normalized = _validate_tpl01(db, values)
-        return normalized, normalized.get("system_code") or normalized["system_name"].lower()
-    if template_code == "TPL-02" and sheet_name == "子系统信息":
-        normalized = _validate_tpl02_sheet2(db, values)
-        _require_system_in_file(db, normalized["system_name"], file_systems)
-        file_subsystems.add((normalized["system_name"].lower(), normalized["subsystem_name"].lower()))
-        return normalized, f"{normalized['system_name'].lower()}|{normalized['subsystem_name'].lower()}"
-    if template_code == "TPL-02" and sheet_name == "关联IP资产信息":
-        if _is_linked_asset_row(values):
-            return _validate_linked_asset(db, values, file_systems, file_subsystems)
-        normalized = _validate_tpl02_sheet3(db, values)
-        _require_system_in_file(db, normalized["system_name"], file_systems)
-        sub_name = normalized.get("subsystem_name")
-        if sub_name:
-            sub_ok = (normalized["system_name"].lower(), sub_name.lower()) in file_subsystems
-            if not sub_ok:
-                system = _match_system(db, name=normalized["system_name"])
-                sub_ok = system is not None and (
-                    db.query(BusinessSubsystem.id)
-                    .filter(
-                        BusinessSubsystem.system_id == system.id,
-                        BusinessSubsystem.subsystem_name == sub_name,
-                    )
-                    .first()
-                    is not None
-                )
-            if not sub_ok:
-                raise RowError("E-SUB-404", f"子系统不存在：{sub_name}")
-        asset = db.query(DepartmentAsset).filter(DepartmentAsset.ip == normalized["ip"]).first()
-        if asset is None:
-            raise RowError("E-ASSET-404", f"IP 未入台账：{normalized['ip']}")
-        if asset.lifecycle_status == "OUT_OF_USE":
-            raise RowError("E-ASSET-405", f"资产已退库：{normalized['ip']}")
-        if asset.lifecycle_status != "IN_USE":
-            raise RowError("E-ASSET-404", f"资产未入库：{normalized['ip']}")
-        return normalized, f"{normalized['system_name'].lower()}|{normalized['ip']}"
-    if template_code == "TPL-03":
-        normalized = _validate_tpl03(db, values)
+    file_envs = file_envs if file_envs is not None else {}
+    file_sub_envs = file_sub_envs if file_sub_envs is not None else {}
+    if template_code in ("TPL-01", "TPL-02"):
+        if sheet_name == "信息系统信息":
+            normalized = _validate_system_row(db, values)
+            return normalized, normalized["system_name"].lower()
+        if sheet_name == "子系统信息":
+            normalized = _validate_subsystem_row(db, values, file_envs)
+            _require_system_in_file(db, normalized["system_name"], file_systems)
+            file_subsystems.add((normalized["system_name"].lower(), normalized["subsystem_name"].lower()))
+            file_sub_envs[(normalized["system_name"].lower(), normalized["subsystem_name"].lower())] = set(
+                normalized["deploy_envs"]
+            )
+            return normalized, f"{normalized['system_name'].lower()}|{normalized['subsystem_name'].lower()}"
+        normalized = _validate_link_ip_row(db, values, file_systems, file_subsystems, file_sub_envs, file_envs)
         return normalized, normalized["ip"]
+    if template_code == "TPL-03":
+        normalized = _validate_terminal_row(db, values)
+        # 终端按 IP+MAC 区分：同一 IP 不同 MAC 是两条不同资产，不能按同文件重复处理
+        return normalized, f"{normalized['ip']}|{normalized.get('mac') or ''}"
     if template_code == "TPL-04":
-        normalized = _validate_tpl04(db, values)
+        normalized = _validate_device_row(db, values)
         return normalized, normalized["ip"]
     if template_code == "TPL-05":
         normalized = _validate_tpl05(db, values)
@@ -1743,9 +1863,11 @@ def _build_rows(db: Session, template_code: str, template: dict, parsed: dict[st
     seen: dict[str, dict] = {}
     # 主 IP → 该 IP 第一条有效资产行（同一 IP 挂多个系统时合并）
     asset_rows: dict[str, dict] = {}
-    # TPL-02 跨 sheet 校验用：同文件内已出现的系统与子系统
+    # 信息系统列表跨 sheet 校验用：同文件内已出现的系统、子系统，以及各自填写的部署环境
     file_systems: set[str] = set()
     file_subsystems: set[tuple[str, str]] = set()
+    file_envs: dict[str, set[str]] = {}
+    file_sub_envs: dict[tuple[str, str], set[str]] = {}
 
     def add_result(sheet: str, row_no: int, values: dict, normalized: dict | None,
                    status: str, code: str | None = None, message: str | None = None,
@@ -1768,10 +1890,12 @@ def _build_rows(db: Session, template_code: str, template: dict, parsed: dict[st
             values, notes = _normalize_values(item["values"])
             try:
                 normalized, key = _validate_row(
-                    db, template_code, sheet_name, values, file_systems, file_subsystems
+                    db, template_code, sheet_name, values, file_systems, file_subsystems,
+                    file_envs, file_sub_envs,
                 )
-                if template_code in ("TPL-01", "TPL-02") and sheet_name in ("Sheet1", "信息系统信息"):
+                if template_code in ("TPL-01", "TPL-02") and sheet_name == "信息系统信息":
                     file_systems.add(normalized["system_name"].lower())
+                    file_envs[normalized["system_name"].lower()] = set(normalized["deploy_envs"])
             except RowError as exc:
                 add_result(sheet_name, row_no, values, None, "ERROR", exc.code, exc.message)
                 continue
@@ -1819,7 +1943,7 @@ def _build_rows(db: Session, template_code: str, template: dict, parsed: dict[st
             dup_code = _check_db_duplicate(db, template_code, sheet_name, normalized)
             if dup_code:
                 add_result(sheet_name, row_no, values, normalized, "DUPLICATE", dup_code,
-                           _dup_message(dup_code), row_key=key)
+                           _dup_message(dup_code, normalized), row_key=key)
                 continue
 
             warnings_text = "；".join(warnings)[:500] if warnings else None
@@ -1852,13 +1976,12 @@ def _apply_duplicate_strategy(row_results: list[dict], strategy: str) -> dict[st
 
 def _check_db_duplicate(db: Session, template_code: str, sheet_name: str, normalized: dict) -> str | None:
     if template_code in ("TPL-03", "TPL-04", "TPL-08") or "asset_name" in normalized:
-        ip = normalized["ip"]
-        exists = (
-            db.query(DepartmentAsset.id)
-            .filter(DepartmentAsset.ip == ip, DepartmentAsset.lifecycle_status != "OUT_OF_USE")
-            .first()
-        )
-        if exists:
+        if find_ledger_conflict(
+            db,
+            ip=normalized["ip"],
+            category_l1=normalized.get("category_l1"),
+            mac=normalized.get("mac"),
+        ):
             return "E-ASSET-IP-DUP"
         if normalized.get("serial_no"):
             serial = (
@@ -1900,7 +2023,7 @@ def _check_db_duplicate(db: Session, template_code: str, sheet_name: str, normal
         )
         if existing:
             return "E-API-DUP"
-    if template_code == "TPL-01" and normalized.get("mlps_record_no"):
+    if template_code in ("TPL-01", "TPL-02") and normalized.get("mlps_record_no"):
         dup = (
             db.query(BusinessSystem.id)
             .filter(
@@ -1914,7 +2037,14 @@ def _check_db_duplicate(db: Session, template_code: str, sheet_name: str, normal
     return None
 
 
-def _dup_message(code: str) -> str:
+def _dup_message(code: str, normalized: dict | None = None) -> str:
+    if code == "E-ASSET-IP-DUP" and normalized is not None:
+        # 与台账唯一键同一套规则：非终端按 IP，终端按 IP+MAC
+        if is_terminal_category(normalized.get("category_l1")):
+            if normalized.get("mac"):
+                return "该终端 IP+MAC 在台账中已存在（非退库记录）"
+            return "该 IP 已有一条 MAC 为空的终端记录（非退库记录）"
+        return "该 IP 在台账中已存在（非退库记录）"
     return {
         "E-ASSET-IP-DUP": "该 IP 在台账中已存在（非退库记录）",
         "E-ASSET-MERGE": "同一个 IP 合并为一项资产",
@@ -1944,10 +2074,13 @@ def list_templates() -> dict:
                 "sheets": list(spec["sheets"].keys()),
                 "columns": spec["sheets"],
                 "required": spec["required"],
+                # 各工作表逐行校验的必填列
+                "row_required": spec.get("row_required", {}),
                 "required_any": spec.get("required_any", []),
                 "hint": spec.get("hint", ""),
             }
             for code, spec in TEMPLATES.items()
+            if not spec.get("legacy")
         ]
     }
 
@@ -1972,15 +2105,25 @@ def download_template(template_code: str):
 
     for sheet_name, columns in spec["sheets"].items():
         ws = wb.create_sheet(sheet_name)
-        ws.append(columns)
+        example = spec["example"][sheet_name] if isinstance(spec["example"], dict) else spec["example"]
+        notes = spec.get("notes", {}).get(sheet_name)
+        if notes is not None:
+            # 业务模板：与业务方原件同构——第 1 行表头、第 2 行格式要求、第 3 行示例、第 4 行说明
+            ws.append(["序号", *columns])
+            # 每列的格式要求里已经写明必填 / 非必填
+            ws.append(["格式要求", *[notes[col] for col in columns]])
+            ws.append(["示例", *example])
+            ws.append(["提示说明", "前4行表头不可删除(包括此行),正式数据从第5行开始填写"])
+        else:
+            ws.append(columns)
+            if example:
+                ws.append(example)
         for index, cell in enumerate(ws[1], start=1):
             cell.font = header_font
             cell.fill = header_fill
             cell.alignment = Alignment(horizontal="center")
-            ws.column_dimensions[ws.cell(row=1, column=index).column_letter].width = max(14, len(columns[index - 1]) * 2.2)
-        example = spec["example"][sheet_name] if isinstance(spec["example"], dict) else spec["example"]
-        if example:
-            ws.append(example)
+            header = ws.cell(row=1, column=index).value or ""
+            ws.column_dimensions[cell.column_letter].width = max(14, len(str(header)) * 2.2)
 
     info = wb.create_sheet("说明")
     info.append(["模板编码", code])
@@ -2408,6 +2551,7 @@ def confirm_import(
     db.commit()
 
     imported, failed = 0, 0
+    written_asset_ids: list[int] = []
     writer_fn = _confirm_writers[batch.template_code]
     for row in rows:
         normalized = row.normalized_data or {}
@@ -2416,6 +2560,8 @@ def confirm_import(
                 target_table, target_id = writer_fn(db, normalized, batch, current)
             row.target_table = target_table
             row.target_id = target_id
+            if target_table == "department_assets":
+                written_asset_ids.append(target_id)
             imported += 1
         except RowError as exc:
             row.validation_status = "ERROR"
@@ -2427,14 +2573,27 @@ def confirm_import(
             row.error_code = "E-WRITE-001"
             row.error_message = f"写入失败：{exc}"[:500]
             failed += 1
+    # 这一批资产写完后统一补 MAC：只查清洗主机表；能确定的直接补上，有冲突的标成待选定
+    # 同样在保存点里执行：补 MAC 出错只回滚补 MAC 这一步，已经写入的资产照常导入
+    mac_stats, mac_error = backfill_ledger_mac_safely(
+        db, db.query(DepartmentAsset).filter(DepartmentAsset.id.in_(written_asset_ids)).all()
+    ) if written_asset_ids else ({"auto_filled": 0, "pending_select": 0, "no_candidate": 0}, "")
+    # 台账有变化：按批回写认领池的已入库状态，页面打开时不再逐条现算；
+    # 回写在保存点里执行，失败不影响已经写入的资产
+    pool_status, pool_status_error = sync_pool_inbound_status_safely(db)
     batch.imported_rows = imported
     batch.error_rows = batch.error_rows + failed
     batch.status = "COMPLETED" if failed == 0 else "COMPLETED_WITH_ERRORS"
     batch.finished_at = beijing_now()
-    _audit(db, current, "import_confirm", batch_no, {"imported": imported, "failed": failed})
+    _audit(db, current, "import_confirm", batch_no,
+           {"imported": imported, "failed": failed, "mac": mac_stats, "mac_error": mac_error,
+            "pool_status": pool_status})
     db.commit()
     db.refresh(batch)
-    return _serialize_batch(batch)
+    return {
+        **_serialize_batch(batch), "mac_backfill": mac_stats, "mac_backfill_error": mac_error,
+        "pool_status": pool_status, "pool_status_error": pool_status_error,
+    }
 
 
 # ============ 确认写入器（逐模板） ============
@@ -2476,28 +2635,9 @@ def _write_system_fields(db: Session, system: BusinessSystem, normalized: dict) 
             db.add(BusinessSubsystem(system_id=system.id, subsystem_name=sub_name))
 
 
-def _confirm_tpl01(db: Session, normalized: dict, batch: AssetImportBatch, current: User):
-    system = _match_system(db, name=normalized["system_name"], code=normalized.get("system_code", ""))
-    if system is None:
-        code = normalized.get("system_code") or _next_system_code(db)
-        system = BusinessSystem(
-            system_code=code,
-            system_name=normalized["system_name"],
-            source_type="IMPORT",
-            status="ACTIVE",
-            version=1,
-            created_by=current.id,
-            updated_by=current.id,
-        )
-        db.add(system)
-        db.flush()
-    _write_system_fields(db, system, normalized)
-    db.flush()
-    return "business_systems", system.id
-
-
 def _confirm_tpl02(db: Session, normalized: dict, batch: AssetImportBatch, current: User):
-    # 「关联IP资产信息」里带资产字段的行：资产随文件一起建档（与 TPL-08 相同）
+    """信息系统列表的一行：按内容分发到关联 IP 资产、子系统、系统三种写入。"""
+    # 「关联IP资产信息」的行：资产随文件一起入库
     if "asset_name" in normalized:
         return _confirm_asset_import(db, normalized, batch, current)
     # 通过 row 所在 sheet 判断目标，normalized 内含特征字段
@@ -2529,9 +2669,10 @@ def _confirm_tpl02(db: Session, normalized: dict, batch: AssetImportBatch, curre
             if duplicate:
                 raise RowError("E-SUB-DUP", f"子系统编码已存在：{normalized['subsystem_code']}")
             sub.subsystem_code = normalized["subsystem_code"]
-        for key in ("owner_name", "owner_phone", "remark"):
-            if normalized.get(key):
-                setattr(sub, key, normalized[key])
+        # 子系统表只有负责人、备注几个字段：负责人取运维负责人，没有时取业务负责人
+        sub.owner_name = normalized.get("ops_owner") or normalized.get("biz_owner") or sub.owner_name
+        if normalized.get("remark"):
+            sub.remark = normalized["remark"]
         db.flush()
         return "business_subsystems", sub.id
 
@@ -2632,15 +2773,26 @@ _ASSET_OPTIONAL_FIELDS = (
 
 
 def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch, current: User):
-    """TPL-03 / TPL-04 / TPL-08 共用：创建待入库资产 + 入库单 + 标签，并挂载到业务系统。"""
-    # 入库前再次校验 IP（保存点内，捕获并发写入）
-    exists = (
-        db.query(DepartmentAsset.id)
-        .filter(DepartmentAsset.ip == normalized["ip"], DepartmentAsset.lifecycle_status != "OUT_OF_USE")
-        .first()
+    """关联IP资产信息 / 终端 / 设备（以及旧版 TPL-08）共用：导入即入库。
+
+    资产直接写成已入库（``IN_USE`` / ``APPROVED``），不生成入库审批单，并挂载到业务系统。
+    """
+    # 写入前再按唯一键校验一次（保存点内，捕获并发写入）
+    conflict = find_ledger_conflict(
+        db,
+        ip=normalized["ip"],
+        category_l1=normalized.get("category_l1"),
+        mac=normalized.get("mac"),
     )
-    if exists:
-        raise RowError("E-ASSET-IP-DUP", f"该 IP 已存在于台账：{normalized['ip']}")
+    if conflict:
+        raise RowError(
+            "E-ASSET-IP-DUP",
+            ledger_conflict_message(
+                conflict,
+                category_l1=normalized.get("category_l1"),
+                mac=normalized.get("mac"),
+            ),
+        )
     code = None
     for _ in range(5):
         candidate = _next_asset_code(db)
@@ -2652,7 +2804,11 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
     extra = {"import_source": batch.template_code}
     if normalized.get("terminal_user"):
         extra["terminal_user"] = normalized["terminal_user"]
+    if is_terminal_category(normalized.get("category_l1")) and not normalized.get("mac"):
+        # 终端没带 MAC：按 IP 写入一条待补全记录，之后由补 MAC 或人工选定
+        extra["mac_pending"] = True
     extra.update(normalized.get("extra_fields") or {})
+    now = beijing_now()
     asset = DepartmentAsset(
         asset_code=code,
         asset_name=normalized["asset_name"],
@@ -2661,9 +2817,10 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
         ip_internal=None,
         category_l1=normalized["category_l1"],
         deploy_env=normalized.get("deploy_env") or "PROD",
-        lifecycle_status="PENDING_INBOUND",
-        review_status="PENDING",
+        lifecycle_status="IN_USE",
+        review_status="APPROVED",
         inbound_mode="BATCH_IMPORT",
+        inbound_at=now,
         batch_no=batch.batch_no,
         org_node_id=normalized["org_node_id"],
         extra_fields=extra,
@@ -2677,17 +2834,6 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
             setattr(asset, key, normalized[key])
     db.add(asset)
     db.flush()
-    order = AssetLifecycleOrder(
-        order_no=_next_order_no(db, "INBOUND"),
-        order_type="INBOUND",
-        asset_id=asset.id,
-        batch_no=batch.batch_no,
-        status="PENDING",
-        applicant_id=current.id,
-        applied_at=beijing_now(),
-        version=1,
-    )
-    db.add(order)
     # 标签：风险 + 终端子类
     tag_codes = []
     if normalized.get("risk_tag"):
@@ -2966,8 +3112,10 @@ def _next_api_code(db: Session) -> str:
     return f"{prefix}{seq:05d}"
 
 
+# 信息系统列表（TPL-01，以及历史编码 TPL-02）一个文件里有系统、子系统、关联 IP 三种行，
+# 由 _confirm_tpl02 按每行的内容分发
 _confirm_writers = {
-    "TPL-01": _confirm_tpl01,
+    "TPL-01": _confirm_tpl02,
     "TPL-02": _confirm_tpl02,
     "TPL-03": _confirm_asset_import,
     "TPL-04": _confirm_asset_import,

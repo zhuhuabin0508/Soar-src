@@ -49,6 +49,11 @@ export const assetV7Api = {
   createAsset: (body) => request('/asset/v7/ledger', { method: 'POST', body }),
   updateAsset: (assetCode, body) =>
     request(`/asset/v7/ledger/${encodeURIComponent(assetCode)}`, { method: 'PUT', body }),
+  // MAC 候选（来自清洗主机表，分页）与人工选定
+  macCandidates: (assetCode, params) =>
+    request(`/asset/v7/ledger/${encodeURIComponent(assetCode)}/mac-candidates${buildQuery(params)}`),
+  selectMac: (assetCode, body) =>
+    request(`/asset/v7/ledger/${encodeURIComponent(assetCode)}/mac/select`, { method: 'POST', body }),
 
   // 信息系统
   systems: (params) => request(`/asset/v7/systems${buildQuery(params)}`),
@@ -79,6 +84,8 @@ export const assetV7Api = {
     request(`/asset/v7/inbound/orders/${orderNo}/approve`, { method: 'POST', body }),
   rejectInbound: (orderNo, body) =>
     request(`/asset/v7/inbound/orders/${orderNo}/reject`, { method: 'POST', body }),
+  resubmitInbound: (orderNo, body = {}) =>
+    request(`/asset/v7/inbound/orders/${orderNo}/resubmit`, { method: 'POST', body }),
   batchApproveInbound: (orders) =>
     request('/asset/v7/inbound/orders/batch-approve', {
       method: 'POST',

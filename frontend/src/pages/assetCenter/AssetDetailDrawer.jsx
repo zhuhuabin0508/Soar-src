@@ -2,6 +2,7 @@ import { useCallback, useEffect, useState } from 'react'
 import { X } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { Badge, SegmentedTabs, Skeleton } from '../../components/ui'
+import MacCandidatesPanel from './MacCandidatesPanel'
 
 const TABS = [
   { key: 'overview', label: '概览' },
@@ -27,7 +28,7 @@ function Field({ label, value }) {
   )
 }
 
-export default function AssetDetailDrawer({ assetCode, onClose }) {
+export default function AssetDetailDrawer({ assetCode, onClose, onChanged }) {
   const [tab, setTab] = useState('overview')
   const [data, setData] = useState(null)
   const [loading, setLoading] = useState(true)
@@ -106,6 +107,15 @@ export default function AssetDetailDrawer({ assetCode, onClose }) {
               <Field label="资产等级" value={asset.asset_level} />
               <Field label="更新时间" value={asset.updated_at} />
             </div>
+          )}
+          {!loading && !error && tab === 'overview' && (
+            <MacCandidatesPanel
+              key={`${assetCode}:${asset.mac || ''}`}
+              assetCode={assetCode}
+              mac={asset.mac}
+              macStatus={asset.mac_status}
+              onChanged={onChanged}
+            />
           )}
 
           {!loading && !error && tab === 'systems' && (

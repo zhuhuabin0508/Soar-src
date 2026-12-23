@@ -5,7 +5,109 @@ import {
   Activity, Boxes, HelpCircle, Layers, Network, RefreshCw, WifiOff,
 } from 'lucide-react'
 import { assetCenterApi } from '../../api/assetCenter'
-import { PageContainer, PageHeader, Card, ErrorState } from '../../components/ui'
+import { assetV7Api } from '../../api/assetV7'
+import { PageContainer, PageHeader, Card, ErrorState, SearchInput } from '../../components/ui'
+
+const LEDGER_COLUMNS = [
+  { key: 'asset_name', label: '资产名称' },
+  { key: 'ip', label: 'IP' },
+  { key: 'mac', label: 'MAC' },
+  { key: 'category', label: '资产类别' },
+  { key: 'category_l2', label: '二级分类' },
+  { key: 'org_name', label: '所属单位' },
+  { key: 'inbound_mode_name', label: '入库方式' },
+  { key: 'updated_at', label: '更新时间' },
+]
+
+function cellText(row, key) {
+  if (key === 'category') return row.category_l1_name || '—'
+  if (key === 'mac') {
+    if (row.mac_status === 'RESELECT') return 'MAC 待重选'
+    if (row.mac) return row.mac
+    return row.mac_status === 'PENDING_SELECT' ? `MAC 待选定（${row.mac_candidate_count}）` : '—'
+  }
+  return row[key] || '—'
+}
+
+// 总览里的已入库台账：导入或审批通过后的资产在这里能看到，点行进入台账详情
+function LedgerSnapshot() {
+  const navigate = useNavigate()
+  const [rows, setRows] = useState([])
+  const [total, setTotal] = useState(0)
+  const [keyword, setKeyword] = useState('')
+  const [loading, setLoading] = useState(true)
+  const [error, setError] = useState('')
+
+  const load = useCallback(async () => {
+    setLoading(true)
+    setError('')
+    try {
+      const list = await assetV7Api.ledger({ keyword, lifecycle_status: 'IN_USE', page: 1, page_size: 10 })
+      setRows(list.items || [])
+      setTotal(list.total || 0)
+    } catch (e) {
+      setError(e.message || '加载失败')
+    } finally {
+      setLoading(false)
+    }
+  }, [keyword])
+
+  useEffect(() => { load() }, [load])
+
+  return (
+    <Card className="mt-4">
+      <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">
+        <h3 className="text-sm font-semibold text-foreground">已入库台账</h3>
+        <span className="text-xs text-muted-foreground">共 {total} 条</span>
+        <SearchInput
+          className="ml-auto min-w-[220px]"
+          value={keyword}
+          onChange={setKeyword}
+          onClear={() => setKeyword('')}
+          placeholder="搜索资产编号 / 名称 / IP / MAC"
+        />
+        <button type="button" className="btn-secondary btn-sm" onClick={() => navigate('/assets/center/ledger')}>
+          查看全部台账
+        </button>
+      </div>
+      {error && <div className="px-5 py-6 text-sm text-muted-foreground">{error}</div>}
+      {!error && (
+        <div className="overflow-x-auto">
+          <table className="w-full text-sm">
+            <thead>
+              <tr className="text-left text-xs text-muted-foreground">
+                {LEDGER_COLUMNS.map((column) => (
+                  <th key={column.key} className="whitespace-nowrap px-5 py-2 font-normal">{column.label}</th>
+                ))}
+              </tr>
+            </thead>
+            <tbody>
+              {loading && (
+                <tr><td colSpan={LEDGER_COLUMNS.length} className="px-5 py-6 text-xs text-muted-foreground">加载中…</td></tr>
+              )}
+              {!loading && rows.length === 0 && (
+                <tr><td colSpan={LEDGER_COLUMNS.length} className="px-5 py-6 text-xs text-muted-foreground">暂无已入库资产</td></tr>
+              )}
+              {!loading && rows.map((row) => (
+                <tr
+                  key={row.id}
+                  className="cursor-pointer border-t border-border hover:bg-muted/40"
+                  onClick={() => navigate(`/assets/center/ledger?asset=${encodeURIComponent(row.asset_code)}`)}
+                >
+                  {LEDGER_COLUMNS.map((column) => (
+                    <td key={column.key} className="whitespace-nowrap px-5 py-2 text-xs">
+                      {cellText(row, column.key)}
+                    </td>
+                  ))}
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </Card>
+  )
+}
 
 const CHART_COLORS = ['#6366f1', '#10b981', '#f59e0b', '#ef4444', '#8b5cf6', '#06b6d4']
 
@@ -118,8 +220,8 @@ export default function AssetCenterOverview() {
   return (
     <PageContainer>
       <PageHeader
-        title="资产发现总览"
-        extra={<span className="text-xs text-muted-foreground">资产发现口径 · 按同步来源分门别类</span>}
+        title="资产信息总览"
+        extra={<span className="text-xs text-muted-foreground">已入库台账 · 资产发现口径按同步来源分门别类</span>}
         actions={
           <>
             <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
@@ -132,7 +234,10 @@ export default function AssetCenterOverview() {
         }
       />
 
-      <div className="mt-4 grid grid-cols-2 gap-3 xl:grid-cols-3">
+      <LedgerSnapshot />
+
+      <h2 className="mt-6 text-sm font-semibold text-foreground">资产发现看板</h2>
+      <div className="mt-3 grid grid-cols-2 gap-3 xl:grid-cols-3">
         <KpiCard icon={Boxes} label="资产发现总数" value={total} sub={`${sources.length} 个同步来源`} color="#6366f1" />
         <KpiCard icon={Activity} label="在线" value={statusMap.online} sub="各来源在线状态归一后" color="#10b981" />
         <KpiCard icon={WifiOff} label="离线" value={statusMap.offline} sub="各来源离线状态归一后" color="#f59e0b" />
