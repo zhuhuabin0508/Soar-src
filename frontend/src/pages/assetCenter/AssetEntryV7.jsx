@@ -59,6 +59,7 @@ export default function AssetEntryV7() {
   const prefillMac = params.get('mac') || ''
   const prefillCategory = params.get('category') || ''
 
+  const [displayIpv6, setDisplayIpv6] = useState('')
   const [form, setForm] = useState({
     ...EMPTY_FORM, ip: prefillIp, asset_name: prefillName, mac: prefillMac, category_l1: prefillCategory,
   })
@@ -86,6 +87,7 @@ export default function AssetEntryV7() {
       if (mode === 'edit' && assetCode) {
         const detail = await assetV7Api.ledgerDetail(assetCode)
         const asset = detail.asset || {}
+        setDisplayIpv6(asset.ipv6 || '')
         setForm({
           ...EMPTY_FORM,
           asset_name: asset.asset_name || '',
@@ -248,6 +250,9 @@ export default function AssetEntryV7() {
           </Field>
           <Field label="IP" required>
             <input className={`${INPUT_CLS} font-mono`} value={form.ip} onChange={(e) => setField('ip', e.target.value)} placeholder="IPv4" />
+          </Field>
+          <Field label="IPv6">
+            <input className={`${INPUT_CLS} font-mono`} value={displayIpv6} readOnly placeholder="清洗数据有值时显示，不参与匹配" />
           </Field>
           <Field label="所属单位/部门" required>
             <CompactSelect

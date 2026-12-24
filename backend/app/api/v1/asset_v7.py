@@ -36,6 +36,7 @@ from sqlalchemy import String, and_, case, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session, aliased
 
 from app.core.asset_cleaners import clean_mac
+from app.core.asset_ipv6_display import ledger_ipv6_map
 from app.core.asset_mac import MacConflict, backfill_ledger_mac, mac_candidates, select_ledger_mac
 from app.core.asset_pool_status import sync_pool_inbound_status, sync_pool_inbound_status_safely
 from app.core.audit import log_audit
@@ -117,6 +118,7 @@ EXPORT_COLUMNS: tuple[tuple[str, str], ...] = (
     ("asset_code", "资产编号"),
     ("asset_name", "资产名称"),
     ("ip", "IP"),
+    ("ipv6", "IPv6"),
     ("ip_external", "外网IP"),
     ("ip_internal", "云内IP"),
     ("mac", "MAC地址"),
@@ -469,6 +471,7 @@ def _serialize_asset(
     risks: dict[int, tuple[str, str]],
     sources: dict[int, set[str]],
     pending_outbound: dict[int, int],
+    ipv6: str = "",
 ) -> dict:
     """台账列表行序列化（默认 16 列 + 可选列）。"""
     status_code, status_label = _display_status(asset, int(asset.id) in pending_outbound)
@@ -481,6 +484,7 @@ def _serialize_asset(
         "asset_code": asset.asset_code,
         "asset_name": asset.asset_name,
         "ip": asset.ip,
+        "ipv6": ipv6 or "",
         "ip_external": asset.ip_external,
         "ip_internal": asset.ip_internal,
         "mac": asset.mac,
@@ -829,6 +833,7 @@ def list_ledger(
     risks = _risk_map(db, ids)
     sources = _link_source_map(db, ids)
     pending = _pending_outbound_map(db, ids)
+    ipv6s = ledger_ipv6_map(db, rows)
     return {
         "items": [
             _serialize_asset(
@@ -837,6 +842,7 @@ def list_ledger(
                 risks=risks,
                 sources=sources,
                 pending_outbound=pending,
+                ipv6=ipv6s.get(int(r.id), ""),
             )
             for r in rows
         ],
@@ -990,6 +996,7 @@ def export_ledger(
             for room in db.query(ServerRoom).filter(ServerRoom.id.in_(room_ids)).all()
         }
 
+    ipv6s = ledger_ipv6_map(db, rows)
     buffer = io.StringIO()
     buffer.write("\ufeff")
     writer = csv.writer(buffer)
@@ -1000,6 +1007,7 @@ def export_ledger(
             "asset_code": asset.asset_code or "",
             "asset_name": asset.asset_name or "",
             "ip": asset.ip or "",
+            "ipv6": ipv6s.get(int(asset.id), ""),
             "ip_external": asset.ip_external or "",
             "ip_internal": asset.ip_internal or "",
             "mac": asset.mac or "",
@@ -1058,7 +1066,8 @@ def ledger_detail(
     sources = _link_source_map(db, [asset.id])
     pending = _pending_outbound_map(db, [asset.id])
     data = _serialize_asset(
-        asset, org_names=org_names, risks=risks, sources=sources, pending_outbound=pending
+        asset, org_names=org_names, risks=risks, sources=sources, pending_outbound=pending,
+        ipv6=ledger_ipv6_map(db, [asset]).get(int(asset.id), ""),
     )
     # 概览补充完整字段
     data.update({

@@ -105,6 +105,13 @@ export default function AssetLedger() {
     },
     { key: 'ip', header: 'IP', width: '130px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
     {
+      key: 'ipv6',
+      header: 'IPv6',
+      width: '220px',
+      className: 'font-mono tabular-nums',
+      render: (r) => <span title={r.ipv6 || ''}>{r.ipv6 || '—'}</span>,
+    },
+    {
       key: 'mac',
       header: 'MAC',
       width: '170px',

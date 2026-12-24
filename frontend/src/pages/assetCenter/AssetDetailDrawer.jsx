@@ -83,6 +83,7 @@ export default function AssetDetailDrawer({ assetCode, onClose, onChanged }) {
           {!loading && !error && tab === 'overview' && (
             <div className="grid grid-cols-2 gap-x-6 gap-y-4">
               <Field label="IP" value={asset.ip} />
+              <Field label="IPv6" value={asset.ipv6} />
               <Field label="外网 IP" value={asset.ip_external} />
               <Field label="云内 IP" value={asset.ip_internal} />
               <Field label="MAC" value={asset.mac} />
