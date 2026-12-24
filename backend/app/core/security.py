@@ -1235,7 +1235,18 @@ def run_lightweight_migrations(engine) -> None:
                 "source_ip": "VARCHAR(64)",
                 "user_id": "INTEGER",
                 "session_id": "VARCHAR(64)",
+                # 耗时与重试诊断：首 token 延迟 / 结束原因 / 尝试次数 / 输入 token 估算
+                "first_token_ms": "INTEGER",
+                "finish_reason": "VARCHAR(32)",
+                "attempt": "INTEGER",
+                "context_tokens_est": "INTEGER",
             },
+        )
+        # 告警综合分析记录新增运行指标（排队/预取/上下文构成/调用次数等 JSON）
+        ensure_columns(
+            engine,
+            "alert_agent_analyses",
+            {"metrics": "JSON"},
         )
         # skills 表新增 tags / priority 列（多标签 + 注入顺序，老库补齐）
         ensure_columns(

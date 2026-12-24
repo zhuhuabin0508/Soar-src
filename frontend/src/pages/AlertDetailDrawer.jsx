@@ -998,6 +998,50 @@ function GptCorrectionSection({ corrections = [], canCorrect, onCorrect }) {
   )
 }
 
+const METRIC_SECTION_LABELS = {
+  system_prompt: '提示词',
+  alert: '告警字段',
+  related_logs: '关联日志',
+  prefetched: '代查取证',
+  related_alerts: '关联告警',
+  experience_rules: '经验规则',
+  previous_analysis: '上次结论',
+}
+
+function formatMs(ms) {
+  if (ms == null) return null
+  return ms >= 1000 ? `${Math.round(ms / 1000)} 秒` : `${ms} 毫秒`
+}
+
+// 单条分析的运行指标：排队/预取/模型请求次数与上下文构成（服务端未采集时不展示）
+function AnalysisMetricsLine({ metrics }) {
+  if (!metrics || typeof metrics !== 'object') return null
+  const items = []
+  if (metrics.queue_wait_ms != null) items.push(`排队 ${formatMs(metrics.queue_wait_ms)}`)
+  if (metrics.prefetch_ms != null) items.push(`预查 ${formatMs(metrics.prefetch_ms)}`)
+  if (metrics.llm_calls != null) items.push(`模型请求 ${metrics.llm_calls} 次`)
+  if (metrics.gate_retries > 0) items.push(`并发等待重投 ${metrics.gate_retries} 次`)
+  const context = metrics.context || {}
+  const sections = Object.entries(context.sections || {})
+    .filter(([, item]) => item && item.est_tokens)
+    .sort((a, b) => b[1].est_tokens - a[1].est_tokens)
+  if (context.est_tokens) {
+    const detail = sections
+      .slice(0, 3)
+      .map(([name, item]) => `${METRIC_SECTION_LABELS[name] || name} ${Math.round(item.est_tokens)}`)
+      .join('、')
+    items.push(`上下文约 ${Math.round(context.est_tokens)} tokens（${detail}）`)
+  }
+  if (!items.length) return null
+  return (
+    <div className="mt-1 flex flex-wrap items-center gap-x-3 gap-y-1 text-xs text-muted-foreground">
+      {items.map((text) => (
+        <span key={text}>{text}</span>
+      ))}
+    </div>
+  )
+}
+
 function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, onTrigger, corrections, canCorrect, onCorrect, logs = [], pollExhausted = false }) {
   const status = analysis?.status || 'none'
   const result = analysis?.result || {}
@@ -1137,6 +1181,7 @@ function GptAnalysisPanel({ analysis, detail, loading, triggering, onRefresh, on
           {analysis.model_name && <span>模型：{analysis.model_name}</span>}
           {result.confidence != null && <span>置信度：{Math.round(result.confidence * 100)}%</span>}
         </div>
+        <AnalysisMetricsLine metrics={analysis.metrics} />
       </div>
 
       <GptCorrectionSection corrections={corrections} canCorrect={canCorrect} onCorrect={onCorrect} />

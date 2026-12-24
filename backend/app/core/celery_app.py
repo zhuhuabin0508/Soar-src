@@ -46,10 +46,12 @@ celery_app.conf.update(
     worker_prefetch_multiplier=1,
     # 任务失败最大重试次数（0 = 不自动重试，由业务逻辑控制）
     task_default_max_retries=0,
-    # 文件接收清理/告警走独立队列，避免与工单/报告任务互相阻塞
+    # 独立队列：文件接收与告警综合分析，避免与工单/报告/后台扫描任务互相阻塞
     task_routes={
         "cleanup_file_receive": {"queue": "file_receive"},
         "scan_file_receive_alerts": {"queue": "file_receive"},
+        "analyze_alert_comprehensive": {"queue": "alert_analysis"},
+        "fetch_alert_related_log": {"queue": "alert_analysis"},
     },
 )
 
@@ -109,6 +111,11 @@ celery_app.conf.beat_schedule = {
     "sweep-stale-alert-analyses": {
         "task": "sweep_stale_alert_analyses",
         "schedule": crontab(minute="*/5"),
+    },
+    # 告警综合分析：每 5 分钟按阈值检查耗时/失败率/并发占用，超限时发运营通知
+    "check-alert-analysis-health": {
+        "task": "check_alert_analysis_health",
+        "schedule": crontab(minute="2-59/5"),
     },
     # 磁盘管控：每 5 分钟按各模块规则清理历史日志/数据（配置见系统设置-磁盘管控）
     "disk-governance-check": {

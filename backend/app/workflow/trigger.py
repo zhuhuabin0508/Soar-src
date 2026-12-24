@@ -12,7 +12,7 @@ import json
 import logging
 import queue
 import threading
-from datetime import timedelta
+from datetime import datetime, timedelta
 from typing import Any, Optional
 
 from sqlalchemy.exc import IntegrityError
@@ -117,10 +117,40 @@ def publish_alert_ingested(fields: dict[str, Any]) -> None:
 
     # 告警综合分析（安全GPT分析）：独立 Celery 任务，替代旧「仅分析」工作流
     try:
-        if bool(getattr(settings, "ALERT_COMPREHENSIVE_AUTO_ENABLED", True)):
-            from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
+        if not bool(getattr(settings, "ALERT_COMPREHENSIVE_AUTO_ENABLED", True)):
+            return
+        # 仅新告警首次入库触发综合分析；内容更新/聚合版本递增不再重复投递，避免无意义任务风暴
+        try:
+            event_version = int(fields.get("event_version") or 1)
+        except (TypeError, ValueError):
+            event_version = 1
+        if event_version > 1:
+            logger.debug("告警更新事件不重复投递综合分析: alert=%s, version=%s",
+                         fields.get("id"), event_version)
+            return
+        created_at = fields.get("created_at")
+        if isinstance(created_at, str):
+            try:
+                created_at = datetime.fromisoformat(created_at)
+            except ValueError:
+                created_at = None
+        if isinstance(created_at, datetime):
+            max_age = int(getattr(settings, "ALERT_ANALYSIS_MAX_ALERT_AGE_MINUTES", 30) or 30)
+            if created_at < beijing_now() - timedelta(minutes=max_age):
+                logger.info("告警超过综合分析时效(%s 分钟)，跳过投递: alert=%s",
+                            max_age, fields.get("id"))
+                return
+        try:
+            alert_id = int(fields.get("id") or 0)
+            if alert_id > 0:
+                from app.tasks.alert_analysis_tasks import _mark_alert_analysis_pending
 
-            analyze_alert_comprehensive.delay(fields.get("id"), trigger_source="alert_ingested")
+                _mark_alert_analysis_pending(alert_id, trigger_source="alert_ingested")
+        except Exception:  # noqa: BLE001
+            logger.debug("登记告警分析排队状态失败", exc_info=True)
+        from app.tasks.alert_analysis_tasks import analyze_alert_comprehensive
+
+        analyze_alert_comprehensive.delay(fields.get("id"), trigger_source="alert_ingested")
     except Exception:  # noqa: BLE001
         logger.exception("告警综合分析任务投递失败（不影响入库）")
 

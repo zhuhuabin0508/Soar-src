@@ -20,7 +20,9 @@ from __future__ import annotations
 
 import json
 import logging
+import random
 import re
+import time
 from typing import Any, AsyncIterator, Callable, Optional
 
 from app.agent.hermes.sse import SSEEventDict, make_event
@@ -109,6 +111,20 @@ def _is_degenerate_final(text: str) -> bool:
     return False
 
 
+def _to_openai_message(msg: dict) -> dict:
+    """内部消息（OpenAI dict 格式）→ 请求用消息；content 统一为字符串。"""
+    role = msg.get("role", "user")
+    content = msg.get("content", "")
+    if isinstance(content, list):
+        content = json.dumps(content, ensure_ascii=False)
+    m: dict = {"role": role, "content": content or ""}
+    if role == "assistant" and msg.get("tool_calls"):
+        m["tool_calls"] = msg["tool_calls"]  # 已是 OpenAI 格式
+    elif role == "tool":
+        m["tool_call_id"] = msg.get("tool_call_id", "")
+    return m
+
+
 def _dedupe_paragraphs(text: str) -> str:
     """按段落去重（保留首次出现顺序），用于预算耗尽时的兜底输出。"""
     seen: set[str] = set()
@@ -157,6 +173,13 @@ class HermesAgentExecutor:
         enable_memory: Optional[bool] = None,
         log_handler: Optional[Callable] = None,
         override: Any = None,
+        restrict_framework_tools: bool = False,
+        disable_output_escalation: bool = False,
+        llm_max_attempts: int = 4,
+        llm_total_timeout: Optional[float] = None,
+        tight_tool_budget: bool = False,
+        context_token_budget: Optional[int] = None,
+        trigger_type: str = "agent_test",
     ):
         """初始化执行器。
 
@@ -178,6 +201,20 @@ class HermesAgentExecutor:
         self.user = user
         self.log_handler = log_handler
         self.override = override  # 会话级参数覆盖（Playground 调试用）
+        # 联动/分析通道收紧项：框架工具白名单、关闭输出上限翻倍、限制单次调用尝试与总时限
+        self._restrict_framework_tools = restrict_framework_tools
+        self._disable_output_escalation = disable_output_escalation
+        self._llm_max_attempts = max(1, int(llm_max_attempts or 1))
+        self._llm_total_timeout = (
+            float(llm_total_timeout) if llm_total_timeout and llm_total_timeout > 0 else None
+        )
+        # 分析通道：工具结果预算收紧、请求前按估算 token 裁剪历史工具结果
+        self._tight_tool_budget = tight_tool_budget
+        self._context_token_budget = (
+            int(context_token_budget) if context_token_budget and context_token_budget > 0 else None
+        )
+        # 模型调用监控的触发来源（告警综合分析等联动通道与普通对话区分统计）
+        self._trigger_type = trigger_type or "agent_test"
 
         # 配置
         self.max_iterations = max_iterations or agent.max_iterations or 5
@@ -203,8 +240,15 @@ class HermesAgentExecutor:
         self._empty_response_retries = 0
         # 上一次 LLM 调用的 finish_reason（"length" 表示输出被 max_tokens 截断）
         self._last_finish_reason: Optional[str] = None
-        # Token 用量累积（每次 _call_llm_stream 后更新，供监控记录读取）
+        # Token 用量累积（整个 ReAct 过程各次调用求和，供监控记录读取）
         self._token_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        # 最近一次 LLM 调用的用量（仅该次请求）
+        self._last_call_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+        # LLM 实际调用次数（含重试）与请求前裁剪掉的字符数
+        self._llm_call_count = 0
+        self._context_trimmed_chars = 0
+        # 上下文超长错误后的强制裁剪重试次数（每次执行最多一次）
+        self._context_overflow_retries = 0
         # ReAct 迭代次数（供监控记录读取）
         self._iteration_count = 0
         # 思维链字符数累积（供监控记录读取）
@@ -224,7 +268,7 @@ class HermesAgentExecutor:
 
         # Stage B 配置：从 Agent.tool_configs 加载中间件 / 守卫 / 验证配置
         tool_configs = getattr(agent, "tool_configs", None) or {}
-        from app.agent.hermes.budget import budget_for_context_window
+        from app.agent.hermes.budget import budget_for_context_window, analysis_budget
         from app.agent.hermes.guardrails import ToolCallGuardrailConfig
         from app.agent.hermes.middleware import MiddlewareContext, MiddlewareRegistry
         from app.agent.hermes.verification import VerificationConfig
@@ -247,7 +291,9 @@ class HermesAgentExecutor:
             else {"model_config_id": None, "model_name": "", "provider": ""}
         )
         # 模型上下文窗口未存库，用默认预算（200K token 基准；budget_for_context_window(None) 降级为 DEFAULT_BUDGET）
-        self.budget_config = budget_for_context_window(None)
+        self.budget_config = (
+            analysis_budget() if self._tight_tool_budget else budget_for_context_window(None)
+        )
 
         # 构建工具引擎（注入 Stage B 配置）
         from app.agent.hermes.tool_engine import HermesToolEngine
@@ -291,6 +337,8 @@ class HermesAgentExecutor:
             if (t.name not in BUILDER_TOOL_NAMES or t.name in enabled_tool_names)
             and (t.name not in GLOBAL_WORKFLOW_TOOL_NAMES or t.name in enabled_tool_names)
             and (t.name not in FRAMEWORK_REQUIRES_EXPLICIT_ENABLE or t.name in enabled_tool_names)
+            # 联动分析通道仅注入显式启用的框架工具，避免 plan/clarify/delegate_task 等额外 schema 与递归调用
+            and (not self._restrict_framework_tools or t.name in enabled_tool_names)
         ]
         extra_tool_defs = [
             {
@@ -388,10 +436,13 @@ class HermesAgentExecutor:
         温度等采样参数沿用 Agent 配置，仅替换模型。
 
         Returns:
-            LLM 实例；未配置或创建失败返回 None（调用方降级用主模型）。
+            LLM 实例；未配置、会话显式选择了模型或创建失败返回 None（调用方降级用主模型）。
         """
         raw = tool_configs.get("fast_model_config_id")
         if raw in (None, "", 0, "0"):
+            return None
+        if self.override is not None and getattr(self.override, "model_config_id", None) is not None:
+            # 对话中显式选择了模型：工具迭代也用所选模型，快模型不生效
             return None
         try:
             from app.api.v1.agents import ChatOverride, _create_llm
@@ -608,6 +659,70 @@ class HermesAgentExecutor:
             logger.exception("ReAct 循环异常: %s", exc)
             yield make_event("error", message=f"执行异常: {exc}")
 
+    def _apply_before_llm(self) -> list[dict]:
+        """执行调用前中间件并返回实际要发送的消息（脱敏/截断等改写都体现在返回值中）。"""
+        if self.middleware_registry is None or self.middleware_ctx is None:
+            return self.messages
+        from app.agent.hermes.middleware import LLMCallRequest
+
+        llm_request = LLMCallRequest(
+            messages=self.messages,
+            tools=[],  # 工具 schema 已 bind 到 llm_with_tools，此处不重复
+            model=str(getattr(self.agent, "model_config_id", "") or ""),
+        )
+        short_circuit = self.middleware_registry.invoke_before_llm_call(llm_request, self.middleware_ctx)
+        if short_circuit is not None:
+            raise RuntimeError(f"LLM 调用被中间件短路: {short_circuit.reason}")
+        return llm_request.messages
+
+    def _fit_messages_to_budget(self, *, force: bool = False) -> int:
+        """请求前预算检查：估算 token 超预算时，把历史工具结果从最旧开始压缩为预览。
+
+        系统提示、用户输入与最近一次工具结果不动（它们是当前推理的直接依据）；
+        ``force`` 用于模型已返回上下文超长后的兜底，压缩到预算的一半并保留更短预览。
+        返回本次压缩掉的字符数。
+        """
+        from app.agent.hermes.budget import estimate_messages_tokens
+
+        budget = self._context_token_budget
+        if budget is None and not force:
+            return 0
+        target = (budget or 0) // 2 if force else (budget or 0)
+        if estimate_messages_tokens(self.messages) <= target:
+            return 0
+
+        preview_chars = 300 if force else 600
+        tool_indexes = [i for i, m in enumerate(self.messages) if m.get("role") == "tool"]
+        # 最旧的先压；非强制时保留最近一条工具结果完整，避免丢掉当前取证结论
+        skippable = 1 if tool_indexes and not force else 0
+        trimmed = 0
+        for idx in (tool_indexes[:-1] if skippable else tool_indexes):
+            content = self.messages[idx].get("content")
+            if not isinstance(content, str) or len(content) <= preview_chars:
+                continue
+            original = len(content)
+            self.messages[idx]["content"] = (
+                f"{content[:preview_chars]}\n…[历史工具结果已压缩：原 {original} 字符，"
+                "需要完整内容时请重新调用该工具]"
+            )
+            trimmed += original - len(self.messages[idx]["content"])
+            if estimate_messages_tokens(self.messages) <= target:
+                break
+        self._context_trimmed_chars += trimmed
+        return trimmed
+
+    def _try_recover_context_overflow(self) -> bool:
+        """模型返回上下文超长时强制压缩历史工具结果；每次执行最多恢复一次。"""
+        if self._context_overflow_retries >= 1:
+            return False
+        self._context_overflow_retries += 1
+        trimmed = self._fit_messages_to_budget(force=True)
+        self._log(
+            "warning",
+            f"模型返回上下文超长，已强制压缩历史工具结果 {trimmed} 字符后重试",
+        )
+        return True
+
     async def _react_loop(self) -> AsyncIterator[SSEEventDict]:
         """ReAct 主循环。"""
         from app.agent.hermes.middleware import MiddlewareContext
@@ -630,6 +745,11 @@ class HermesAgentExecutor:
                 middleware_ctx=self.middleware_ctx,
                 variables=self._execution_variables,
             )
+
+            # 请求前预算检查：估算 token 超预算时先压缩历史工具结果，避免整包请求被拒
+            trimmed = self._fit_messages_to_budget()
+            if trimmed:
+                self._log("warning", f"上下文超出预算，已压缩历史工具结果 {trimmed} 字符")
 
             # Stage B: 上下文压缩
             if self.context_compressor is not None:
@@ -737,7 +857,7 @@ class HermesAgentExecutor:
                         # 临时提高输出上限（推理模型思维链计入输出 token，8K 级
                         # 配额易被耗尽）；本次执行实例内生效，不影响配置持久化
                         orig_max_tokens = getattr(self.llm, "max_tokens", None)
-                        if orig_max_tokens:
+                        if orig_max_tokens and not self._disable_output_escalation:
                             try:
                                 # 翻倍但封顶 65536；原上限已高于 65536 时
                                 # 不得反向调低，否则重试更易再次被截断
@@ -962,7 +1082,7 @@ class HermesAgentExecutor:
                     model_config_id=self._model_meta.get("model_config_id"),
                     model_name=self._model_meta.get("model_name", ""),
                     provider=self._model_meta.get("provider", ""),
-                    trigger_type="agent_test",
+                    trigger_type=self._trigger_type,
                     agent_id=getattr(self.agent, "id", None),
                 ) as timer:
                     response = await self.llm_with_tools.ainvoke(lc_messages)
@@ -985,8 +1105,10 @@ class HermesAgentExecutor:
                     f"LLM 调用失败(尝试 {attempt}): type={classification.kind}, "
                     f"retry={classification.should_retry}, msg={classification.message}",
                 )
-                # context_length 错误：需压缩上下文（当前无 compressor，直接抛出）
+                # context_length 错误：强制压缩历史工具结果后重试一次，仍超长再抛出
                 if classification.needs_context_compression:
+                    if self._try_recover_context_overflow():
+                        return await self._call_llm()
                     raise RuntimeError(
                         f"LLM 上下文超长，需压缩上下文后重试: {classification.message}"
                     ) from exc
@@ -1038,34 +1160,10 @@ class HermesAgentExecutor:
         self._last_finish_reason = None
 
         # 1. 中间件 before_llm_call（与 _call_llm 相同）
-        messages_to_send = self.messages
-        if self.middleware_registry is not None and self.middleware_ctx is not None:
-            llm_request = LLMCallRequest(
-                messages=self.messages,
-                tools=[],
-                model=str(getattr(self.agent, "model_config_id", "") or ""),
-            )
-            short_circuit = self.middleware_registry.invoke_before_llm_call(
-                llm_request, self.middleware_ctx
-            )
-            if short_circuit is not None:
-                raise RuntimeError(f"LLM 调用被中间件短路: {short_circuit.reason}")
-            messages_to_send = llm_request.messages
+        messages_to_send = self._apply_before_llm()
 
         # 2. 准备 OpenAI 格式消息（self.messages 已是 OpenAI dict 格式）
-        openai_messages: list[dict] = []
-        for msg in messages_to_send:
-            role = msg.get("role", "user")
-            content = msg.get("content", "")
-            # 确保 content 是字符串（某些模型返回 list）
-            if isinstance(content, list):
-                content = _json.dumps(content, ensure_ascii=False)
-            m: dict = {"role": role, "content": content or ""}
-            if role == "assistant" and msg.get("tool_calls"):
-                m["tool_calls"] = msg["tool_calls"]  # 已是 OpenAI 格式
-            elif role == "tool":
-                m["tool_call_id"] = msg.get("tool_call_id", "")
-            openai_messages.append(m)
+        openai_messages: list[dict] = [_to_openai_message(m) for m in messages_to_send]
 
         # 3. 获取工具定义（bind_tools 存储在 kwargs["tools"]）
         bound_kwargs = getattr(self.llm_with_tools, "kwargs", {}) or {}
@@ -1089,6 +1187,18 @@ class HermesAgentExecutor:
 
         attempt = 0
         streaming_started = False
+        # 本次请求的输入估算 token（用于与网关返回的实际用量对比校准）
+        from app.agent.hermes.budget import estimate_messages_tokens, estimate_tokens
+
+        request_tokens_est = estimate_messages_tokens(openai_messages) + (
+            estimate_tokens(tool_defs) if tool_defs else 0
+        )
+        first_token_ms: Optional[int] = None
+        llm_deadline = (
+            time.monotonic() + self._llm_total_timeout
+            if self._llm_total_timeout is not None
+            else None
+        )
 
         # <think> 块过滤状态机（content 中可能内嵌 <think> 标签）
         THINK_OPEN = "<think>"
@@ -1103,6 +1213,9 @@ class HermesAgentExecutor:
 
         while True:
             attempt += 1
+            first_token_ms = None
+            self._last_call_usage = {"input_tokens": 0, "output_tokens": 0, "total_tokens": 0}
+            attempt_started = time.monotonic()
             try:
                 self._release_db_for_io()
                 # 监控归属：实际迭代用快模型时记快模型配置，否则记主模型
@@ -1115,7 +1228,7 @@ class HermesAgentExecutor:
                     model_config_id=call_meta.get("model_config_id"),
                     model_name=call_meta.get("model_name", ""),
                     provider=call_meta.get("provider", ""),
-                    trigger_type="agent_test",
+                    trigger_type=self._trigger_type,
                     agent_id=getattr(self.agent, "id", None),
                 ) as timer:
                     if use_raw_stream:
@@ -1142,12 +1255,20 @@ class HermesAgentExecutor:
 
                         stream = await raw_async_client.create(**api_kwargs)
                         streaming_started = True
+                        # 请求已实际发出即计数（无论后续成功与否）
+                        self._llm_call_count += 1
 
                         async for chunk in stream:
+                            if first_token_ms is None:
+                                first_token_ms = int((time.monotonic() - attempt_started) * 1000)
+                            if llm_deadline is not None and time.monotonic() > llm_deadline:
+                                raise TimeoutError(
+                                    f"LLM 单次调用超过总时限 {self._llm_total_timeout:.0f}s"
+                                )
                             # 捕获 token 用量（include_usage=True 时最后一个 chunk 包含 usage）
                             chunk_usage = getattr(chunk, "usage", None)
                             if chunk_usage:
-                                self._token_usage = {
+                                self._last_call_usage = {
                                     "input_tokens": getattr(chunk_usage, "prompt_tokens", 0) or 0,
                                     "output_tokens": getattr(chunk_usage, "completion_tokens", 0) or 0,
                                     "total_tokens": getattr(chunk_usage, "total_tokens", 0) or 0,
@@ -1228,6 +1349,15 @@ class HermesAgentExecutor:
                                         if tc.function.arguments:
                                             tool_calls_acc[idx]["arguments"] += tc.function.arguments
 
+                        for key, value in self._last_call_usage.items():
+                            self._token_usage[key] = self._token_usage.get(key, 0) + int(value or 0)
+                        timer.set_usage(**self._last_call_usage)
+                        timer.set_timing(
+                            first_token_ms=first_token_ms,
+                            finish_reason=self._last_finish_reason,
+                            attempt=attempt,
+                            context_tokens_est=request_tokens_est,
+                        )
                         timer.set_response(AIMessage(content=full_content))
                     else:
                         # ===== LangChain astream() 回退（Anthropic 等非 OpenAI 模型） =====
@@ -1281,6 +1411,15 @@ class HermesAgentExecutor:
 
                         full_chunk: AIMessageChunk | None = None
                         async for chunk in self.llm_with_tools.astream(lc_messages):
+                            if first_token_ms is None:
+                                first_token_ms = int((time.monotonic() - attempt_started) * 1000)
+                            if llm_deadline is not None and time.monotonic() > llm_deadline:
+                                raise TimeoutError(
+                                    f"LLM 单次调用超过总时限 {self._llm_total_timeout:.0f}s"
+                                )
+                            if not streaming_started:
+                                # 首个数据块到达：请求已实际发出，计数（无论后续成功与否）
+                                self._llm_call_count += 1
                             streaming_started = True
                             if full_chunk is None:
                                 full_chunk = chunk
@@ -1334,6 +1473,23 @@ class HermesAgentExecutor:
                                         ensure_ascii=False,
                                     ),
                                 }
+                            if full_chunk is not None:
+                                usage_meta = getattr(full_chunk, "usage_metadata", None)
+                                if isinstance(usage_meta, dict):
+                                    self._last_call_usage = {
+                                        "input_tokens": int(usage_meta.get("input_tokens") or 0),
+                                        "output_tokens": int(usage_meta.get("output_tokens") or 0),
+                                        "total_tokens": int(usage_meta.get("total_tokens") or 0),
+                                    }
+                                    for key, value in self._last_call_usage.items():
+                                        self._token_usage[key] = self._token_usage.get(key, 0) + value
+                                    timer.set_usage(**self._last_call_usage)
+                                timer.set_timing(
+                                    first_token_ms=first_token_ms,
+                                    finish_reason=self._last_finish_reason,
+                                    attempt=attempt,
+                                    context_tokens_est=request_tokens_est,
+                                )
                             timer.set_response(full_chunk)
                 break
             except Exception as exc:  # noqa: BLE001
@@ -1357,14 +1513,21 @@ class HermesAgentExecutor:
                     f"retry={classification.should_retry}, msg={classification.message}",
                 )
                 if classification.needs_context_compression:
+                    if self._try_recover_context_overflow():
+                        # 压缩后的消息需重新经过调用前中间件（脱敏/截断），再生成请求
+                        messages_to_send = self._apply_before_llm()
+                        openai_messages = [_to_openai_message(m) for m in messages_to_send]
+                        continue
                     raise RuntimeError(
                         f"LLM 上下文超长，需压缩上下文后重试: {classification.message}"
                     ) from exc
-                if not should_retry_error(classification, attempt):
+                if not should_retry_error(
+                    classification, attempt, max_attempts=self._llm_max_attempts,
+                ):
                     self._last_llm_call_attempts = attempt
                     raise
-                retry_after = classification.retry_after_s or (2.0 ** attempt)
-                await _asyncio.sleep(min(retry_after, 30.0))
+                retry_after = min(classification.retry_after_s or (2.0 ** attempt), 30.0)
+                await _asyncio.sleep(retry_after + random.uniform(0, min(1.5, retry_after * 0.2)))
 
         # 输出缓冲区剩余内容
         if tag_buffer:
@@ -1372,6 +1535,16 @@ class HermesAgentExecutor:
                 yield make_event("thinking", content=tag_buffer)
             else:
                 yield make_event("token", content=tag_buffer)
+
+        # 上下文估算校准日志：估算值与网关实际用量对比，供后续调整估算系数
+        logger.info(
+            "LLM 调用统计: agent_id=%s, trigger=%s, est_in=%s, actual_in=%s, out=%s, "
+            "first_token_ms=%s, finish_reason=%s, iterations=%s, trimmed_chars=%s",
+            getattr(self.agent, "id", None), self._trigger_type, request_tokens_est,
+            self._last_call_usage.get("input_tokens"), self._last_call_usage.get("output_tokens"),
+            first_token_ms, self._last_finish_reason, self._iteration_count,
+            self._context_trimmed_chars,
+        )
 
         if self._last_finish_reason == "length":
             logger.warning(
@@ -1922,7 +2095,7 @@ class HermesAgentExecutor:
                 model_config_id=self._model_meta.get("model_config_id"),
                 model_name=self._model_meta.get("model_name", ""),
                 provider=self._model_meta.get("provider", ""),
-                trigger_type="agent_test",
+                trigger_type=self._trigger_type,
                 agent_id=getattr(self.agent, "id", None),
             ) as timer:
                 from langchain_core.messages import AIMessageChunk
@@ -1933,6 +2106,8 @@ class HermesAgentExecutor:
                     self._to_langchain_messages(self.messages)
                 ):
                     if full_chunk is None:
+                        # 收尾调用同样是实际发出的模型请求
+                        self._llm_call_count += 1
                         full_chunk = chunk
                     else:
                         full_chunk = full_chunk + chunk

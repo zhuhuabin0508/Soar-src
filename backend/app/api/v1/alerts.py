@@ -570,6 +570,7 @@ def _serialize_agent_analysis(row: Optional[AlertAgentAnalysis]) -> Optional[dic
         "output_tokens": row.output_tokens,
         "duration_ms": row.duration_ms,
         "error_msg": row.error_msg,
+        "metrics": row.metrics,
         "started_at": row.started_at,
         "finished_at": row.finished_at,
     }

@@ -16,7 +16,8 @@ npm run build
 cd ..
 
 echo "==> [3/5] 重建并重启后端容器"
-docker compose --env-file .env.dev up -d --build backend-dev worker-dev beat-dev
+# worker-alert 消费告警综合分析队列（alert_analysis），缺少它时告警分析任务只进不出
+docker compose --env-file .env.dev up -d --build backend-dev worker-dev worker-alert beat-dev
 
 echo "==> [4/5] 等待后端就绪"
 for i in $(seq 1 30); do

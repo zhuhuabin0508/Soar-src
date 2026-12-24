@@ -40,11 +40,11 @@ class TestOutputMode:
     def test_unknown_falls_back_to_chat(self):
         assert resolve_output_mode(_FakeAgent(1, "hermes", "other")) == "chat"
 
-    def test_conversation_drops_prompt_and_model(self):
+    def test_conversation_keeps_model_and_drops_prompt(self):
         override = SimpleNamespace(system_prompt="ignore", model_config_id=9, temperature=0.2)
         sanitize_override(override, channel="conversation")
         assert override.system_prompt is None
-        assert override.model_config_id is None
+        assert override.model_config_id == 9
         assert override.temperature == 0.2
 
     def test_test_channel_keeps_override(self):

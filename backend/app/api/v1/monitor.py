@@ -422,6 +422,17 @@ def monitor_health(db: Session = Depends(get_db)) -> dict:
     }
 
 
+@router.get("/alert-analysis", dependencies=[Depends(require_permission("monitor", "view"))])
+def monitor_alert_analysis(
+    db: Session = Depends(get_db),
+    hours: int = Query(24, ge=1, le=720, description="统计时间窗口（小时）"),
+) -> dict:
+    """告警综合分析运行指标：耗时/token/上下文构成、模型调用与队列并发状态、阈值告警项。"""
+    from app.core.alert_analysis_metrics import collect_metrics
+
+    return collect_metrics(db, hours=hours)
+
+
 def _bus_stats_safe() -> dict:
     try:
         from app.core.log_receiver_manager.bus import get_bus

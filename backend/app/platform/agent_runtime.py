@@ -39,9 +39,11 @@ class AgentInvokeResult:
     logs: list = field(default_factory=list)
     decision: Optional[dict] = None
     raw: Optional[dict] = None
-    # 本次调用的 token 用量（执行器未提供时为 None）
+    # 本次调用的 token 用量（执行器未提供时为 None）；整个执行过程各次模型调用求和
     input_tokens: Optional[int] = None
     output_tokens: Optional[int] = None
+    # 本次调用实际发起的模型请求数（含重试）
+    llm_calls: int = 0
 
 
 def resolve_runtime_user(db: Session):
@@ -165,12 +167,12 @@ def adapt_soc_decision(content: str, src_ip: str = "unknown") -> dict:
 
 
 def sanitize_override(override, *, channel: str):
+    """正式对话保留模型选择（含工具调用所用模型），仅忽略系统提示词覆盖。"""
     if override is None or channel == "test":
         return override
-    for name in ("system_prompt", "model_config_id"):
-        if getattr(override, name, None) is not None:
-            setattr(override, name, None)
-            logger.info("正式对话忽略覆盖字段: %s", name)
+    if getattr(override, "system_prompt", None) is not None:
+        override.system_prompt = None
+        logger.info("正式对话忽略覆盖字段: system_prompt")
     return override
 
 
@@ -508,6 +510,13 @@ def build_hermes_executor(
     *,
     override=None,
     system_prompt: str | None = None,
+    restrict_framework_tools: bool = False,
+    disable_output_escalation: bool = False,
+    llm_max_attempts: int = 4,
+    llm_total_timeout: float | None = None,
+    tight_tool_budget: bool = False,
+    context_token_budget: int | None = None,
+    trigger_type: str = "agent_test",
 ):
     from app.agent.hermes import HermesAgentExecutor
 
@@ -519,6 +528,13 @@ def build_hermes_executor(
         user=_normalize_user(user),
         override=override,
         system_prompt=system_prompt,
+        restrict_framework_tools=restrict_framework_tools,
+        disable_output_escalation=disable_output_escalation,
+        llm_max_attempts=llm_max_attempts,
+        llm_total_timeout=llm_total_timeout,
+        tight_tool_budget=tight_tool_budget,
+        context_token_budget=context_token_budget,
+        trigger_type=trigger_type,
     )
 
 
@@ -582,8 +598,22 @@ async def invoke_agent(
         OUTPUT_MODE_ALERT_COMPREHENSIVE,
     )
     system_prompt = _resolve_system_prompt(db, agent, override, for_decision=for_decision)
+    is_alert_analysis = output_mode == OUTPUT_MODE_ALERT_COMPREHENSIVE
     executor = build_hermes_executor(
-        db, agent, user, override=override, system_prompt=system_prompt
+        db,
+        agent,
+        user,
+        override=override,
+        system_prompt=system_prompt,
+        restrict_framework_tools=is_alert_analysis,
+        disable_output_escalation=is_alert_analysis,
+        llm_max_attempts=2 if is_alert_analysis else 4,
+        llm_total_timeout=180.0 if is_alert_analysis else None,
+        tight_tool_budget=is_alert_analysis,
+        # 分析通道请求前预算：估算输入超过该 token 数时先压缩历史工具结果
+        context_token_budget=24000 if is_alert_analysis else None,
+        # 监控来源：仅告警综合分析单独标记，其余通道沿用“智能体对话”（监控页按该取值筛选与展示）
+        trigger_type="alert_analysis" if is_alert_analysis else "agent_test",
     )
     _LINKAGE_CHANNELS = frozenset({
         "ban_workflow", "workflow", "workflow_ai_agent", "ticket_analyst", "alert_analysis",
@@ -599,7 +629,14 @@ async def invoke_agent(
     if history:
         executor.load_history(history)
 
-    final_text = await _collect_hermes_text(executor, user_message, session_id)
+    try:
+        final_text = await _collect_hermes_text(executor, user_message, session_id)
+    except Exception as exc:
+        # 执行失败时也带出已实际发起的模型请求数，供调用方统计重试开销
+        calls = int(getattr(executor, "_llm_call_count", 0) or 0)
+        if calls:
+            exc.llm_calls = calls
+        raise
     new_messages = executor.get_new_messages()
 
     # Hermes 执行器在流式响应中累计 token 用量；0 视为未知，避免写入误导性的 0
@@ -644,6 +681,7 @@ async def invoke_agent(
             raw=decision,
             input_tokens=input_tokens,
             output_tokens=output_tokens,
+            llm_calls=int(getattr(executor, "_llm_call_count", 0) or 0),
         )
 
     if output_mode == OUTPUT_MODE_TICKET_ANALYST:
@@ -698,7 +736,7 @@ async def invoke_agent_sse(
     user_message, _payload = _parse_input(input)
     system_prompt = _resolve_system_prompt(db, agent, override, extra_skill_ids=skill_ids)
     executor = build_hermes_executor(
-        db, agent, user, override=override, system_prompt=system_prompt
+        db, agent, user, override=override, system_prompt=system_prompt,
     )
     if history:
         executor.load_history(history)

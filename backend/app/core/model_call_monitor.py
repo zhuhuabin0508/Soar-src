@@ -61,6 +61,10 @@ def record_model_call(
     agent_id: Optional[int] = None,
     input_tokens: Optional[int] = None,
     output_tokens: Optional[int] = None,
+    first_token_ms: Optional[int] = None,
+    finish_reason: Optional[str] = None,
+    attempt: Optional[int] = None,
+    context_tokens_est: Optional[int] = None,
 ) -> None:
     """记录一次模型调用到 ``model_call_logs`` 表（吞掉所有异常）。
 
@@ -77,6 +81,10 @@ def record_model_call(
         input_tokens: 直接传入的输入 token 数（优先于 response 提取；
             适用于 httpx 直接调用 OpenAI 兼容接口的场景）。
         output_tokens: 直接传入的输出 token 数。
+        first_token_ms: 首 token 延迟（毫秒）。
+        finish_reason: 模型返回的结束原因（stop / length / tool_calls 等）。
+        attempt: 本次调用为第几次尝试（含重试）。
+        context_tokens_est: 请求前的输入 token 估算值（与实际用量对比校准）。
     """
     try:
         from app.database import SessionLocal
@@ -111,6 +119,10 @@ def record_model_call(
                 error_message=error_message or None,
                 trigger_type=trigger_type or "",
                 agent_id=agent_id,
+                first_token_ms=first_token_ms,
+                finish_reason=finish_reason or None,
+                attempt=attempt,
+                context_tokens_est=context_tokens_est,
             )
             db.add(log)
             db.commit()
@@ -148,10 +160,36 @@ class ModelCallTimer:
         self.agent_id = agent_id
         self._response: Any = None
         self._start: Optional[float] = None
+        self._first_token_ms: Optional[int] = None
+        self._finish_reason: Optional[str] = None
+        self._attempt: Optional[int] = None
+        self._context_tokens_est: Optional[int] = None
+        self._usage: tuple[Optional[int], Optional[int]] = (None, None)
 
     def set_response(self, response: Any) -> None:
         """设置成功响应（用于提取 token 用量）。"""
         self._response = response
+
+    def set_usage(self, *, input_tokens: int = 0, output_tokens: int = 0, **_ignored: Any) -> None:
+        """直接设置 token 用量（原生流式路径无法从响应对象提取时使用；0 视为未知）。"""
+        self._usage = (
+            int(input_tokens) if input_tokens else None,
+            int(output_tokens) if output_tokens else None,
+        )
+
+    def set_timing(
+        self,
+        *,
+        first_token_ms: Optional[int] = None,
+        finish_reason: Optional[str] = None,
+        attempt: Optional[int] = None,
+        context_tokens_est: Optional[int] = None,
+    ) -> None:
+        """记录首 token 延迟、结束原因、尝试次数与输入 token 估算值。"""
+        self._first_token_ms = first_token_ms
+        self._finish_reason = finish_reason
+        self._attempt = attempt
+        self._context_tokens_est = context_tokens_est
 
     def __enter__(self) -> "ModelCallTimer":
         self._start = time.monotonic()
@@ -173,6 +211,8 @@ class ModelCallTimer:
                 error_message=str(exc_val) if exc_val else "",
                 trigger_type=self.trigger_type,
                 agent_id=self.agent_id,
+                attempt=self._attempt,
+                context_tokens_est=self._context_tokens_est,
             )
         else:
             # 成功
@@ -185,6 +225,12 @@ class ModelCallTimer:
                 response=self._response,
                 trigger_type=self.trigger_type,
                 agent_id=self.agent_id,
+                input_tokens=self._usage[0],
+                output_tokens=self._usage[1],
+                first_token_ms=self._first_token_ms,
+                finish_reason=self._finish_reason,
+                attempt=self._attempt,
+                context_tokens_est=self._context_tokens_est,
             )
         # 不吞异常
         return False

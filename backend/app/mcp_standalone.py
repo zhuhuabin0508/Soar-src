@@ -133,9 +133,25 @@ try:
     from mcp.server.transport_security import TransportSecuritySettings
 
     _allowed_hosts = [h.strip() for h in os.getenv("MCP_ALLOWED_HOSTS", "").split(",") if h.strip()]
+    # 来源列表不使用 "*"（当前 MCP 库按精确匹配处理，"*" 不是通配符，带 Origin 的浏览器请求会被拒绝）：
+    # 未显式配置时按白名单主机推导 http/https 两个来源
+    _allowed_origins = [
+        o.strip() for o in os.getenv("MCP_ALLOWED_ORIGINS", "").split(",") if o.strip()
+    ]
     if _allowed_hosts:
-        _ts = TransportSecuritySettings(allowed_hosts=_allowed_hosts, allowed_origins=["*"])
+        if not _allowed_origins:
+            for _host in _allowed_hosts:
+                _base = _host.rsplit(":", 1)[0] if ":" in _host and not _host.endswith(":*") else _host
+                _allowed_origins += [f"https://{_base}", f"http://{_base}"]
+        _ts = TransportSecuritySettings(
+            allowed_hosts=_allowed_hosts, allowed_origins=_allowed_origins,
+        )
     else:
+        if not os.getenv("MCP_API_KEY"):
+            logger.warning(
+                "MCP 未配置 MCP_ALLOWED_HOSTS：已关闭传输层主机校验，且 MCP_API_KEY 为空（接口无鉴权）；"
+                "对外暴露前请配置主机白名单与访问密钥"
+            )
         _ts = TransportSecuritySettings(enable_dns_rebinding_protection=False)
     app.mount("/mcp", mcp_server.streamable_http_app(streamable_http_path="/", transport_security=_ts))
     logger.info("MCP Server 已挂载: /mcp")

@@ -111,7 +111,7 @@ bash deploy/deploy.sh
 | 改动 | 生效方式 |
 |------|---------|
 | 后端 `.py` | `docker restart soar-backend-dev`（uvicorn 已禁用 `--reload`，防 reloader 竞态卡死） |
-| Celery 相关 `.py` | `docker restart soar-worker-dev soar-beat-dev` |
+| Celery 相关 `.py` | `docker restart soar-worker-dev soar-worker-alert soar-beat-dev`（告警综合分析由独立 worker `soar-worker-alert` 处理，重启时不要遗漏） |
 | 前端源码 | `cd frontend && npm run build`（Nginx 直接读 dist，改完浏览器强刷） |
 | `deploy/nginx.conf` | 拷贝到 `/etc/nginx/conf.d/secops.conf` 后 `nginx -t && systemctl reload nginx`（deploy.sh 第 5 步会自动做） |
 | `requirements.txt` | 重建后端镜像：`bash scripts/build-and-export-images.sh` 后 `docker compose --env-file .env.dev up -d` |

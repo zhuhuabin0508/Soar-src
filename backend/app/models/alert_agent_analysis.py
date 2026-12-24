@@ -53,6 +53,8 @@ class AlertAgentAnalysis(Base):
     output_tokens = Column(Integer, nullable=True)
     duration_ms = Column(Integer, nullable=True)
     error_msg = Column(Text, nullable=True)
+    # 运行指标：排队/门闸等待、预取耗时、模型调用次数与重试、上下文构成（字符/估算 token）
+    metrics = Column(JSON, nullable=True)
     started_at = Column(DateTime, nullable=True, index=True)
     finished_at = Column(DateTime, nullable=True)
     created_at = Column(DateTime, default=beijing_now)

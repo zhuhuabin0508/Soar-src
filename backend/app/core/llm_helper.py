@@ -47,7 +47,18 @@ def _is_ip_url(url: str) -> bool:
     return False
 
 
-def _no_proxy_http_client(base_url: str = "", timeout: float = 60) -> httpx.Client:
+def _http_timeout(read_timeout: float) -> httpx.Timeout:
+    """模型调用超时：连接快速失败、读取/首 token 留足推理模型思考时间。"""
+    read = max(1.0, float(read_timeout))
+    return httpx.Timeout(
+        connect=min(10.0, read),
+        read=read,
+        write=min(30.0, read),
+        pool=10.0,
+    )
+
+
+def _no_proxy_http_client(base_url: str = "", timeout: float = 120) -> httpx.Client:
     """创建 httpx 客户端，IP 地址直连、域名走默认代理。
 
     容器/沙箱环境常设 ``HTTP_PROXY``/``HTTPS_PROXY`` 指向本地代理，
@@ -56,16 +67,18 @@ def _no_proxy_http_client(base_url: str = "", timeout: float = 60) -> httpx.Clie
     对 IP 地址的 base_url 设 ``trust_env=False`` 跳过代理直连；
     域名 base_url 保持默认 ``trust_env=True`` 以兼容外部 API 代理。
     """
+    timeout_cfg = _http_timeout(timeout)
     if _is_ip_url(base_url):
-        return httpx.Client(timeout=timeout, trust_env=False)
-    return httpx.Client(timeout=timeout)
+        return httpx.Client(timeout=timeout_cfg, trust_env=False)
+    return httpx.Client(timeout=timeout_cfg)
 
 
-def _no_proxy_async_client(base_url: str = "", timeout: float = 60) -> httpx.AsyncClient:
+def _no_proxy_async_client(base_url: str = "", timeout: float = 120) -> httpx.AsyncClient:
     """``_no_proxy_http_client`` 的 Async 版：IP 地址直连、域名走默认代理。"""
+    timeout_cfg = _http_timeout(timeout)
     if _is_ip_url(base_url):
-        return httpx.AsyncClient(timeout=timeout, trust_env=False)
-    return httpx.AsyncClient(timeout=timeout)
+        return httpx.AsyncClient(timeout=timeout_cfg, trust_env=False)
+    return httpx.AsyncClient(timeout=timeout_cfg)
 
 
 def clean_base_url(raw: str) -> str:
@@ -172,7 +185,7 @@ def create_llm_from_config(
     model_name = cfg.model_name or ""
     provider = (cfg.provider or "openai").lower()
     cfg_timeout = getattr(cfg, "timeout", None)
-    http_timeout = float(int(cfg_timeout)) if cfg_timeout else 60.0
+    http_timeout = float(int(cfg_timeout)) if cfg_timeout else 120.0
 
     if provider == "anthropic":
         from langchain_anthropic import ChatAnthropic

@@ -268,20 +268,22 @@ def classify_llm_error(
     )
 
 
-def should_retry_error(classification: ErrorClassification, attempt: int) -> bool:
+def should_retry_error(
+    classification: ErrorClassification, attempt: int, max_attempts: int = 4,
+) -> bool:
     """根据分类和当前重试次数决定是否重试。
 
     Args:
         classification: 错误分类
-        attempt: 当前是第几次重试（从 1 开始）
+        attempt: 当前是第几次尝试（从 1 开始）
+        max_attempts: 最多尝试次数（默认 4 次，即最多重试 3 次）
 
     Returns:
         True 表示应重试
     """
     if not classification.should_retry:
         return False
-    # 最多重试 3 次
-    if attempt > 3:
+    if attempt >= max(1, int(max_attempts)):
         return False
     return True
 

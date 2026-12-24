@@ -108,14 +108,19 @@ class SQLAlchemySink:
     def __init__(self, db: Session) -> None:
         self.db = db
 
-    def _publish_ingested(self, fields: dict[str, Any], alert_id: int) -> None:
+    def _publish_ingested(
+        self, fields: dict[str, Any], alert_id: int, created_at: Any = None,
+    ) -> None:
         """发布入库事件（只记日志，不回滚入库）。"""
         if str(fields.get("parse_status") or "") not in ("success", "partial"):
             return
         try:
             from app.workflow.trigger import publish_alert_ingested
 
-            publish_alert_ingested({**fields, "id": alert_id})
+            payload = {**fields, "id": alert_id}
+            if created_at is not None:
+                payload["created_at"] = created_at
+            publish_alert_ingested(payload)
         except Exception:  # noqa: BLE001
             logger.exception("alert.ingested 事件发布失败（不影响入库）")
 
@@ -186,14 +191,18 @@ class SQLAlchemySink:
                 self._update_existing(existing, fields)
                 self.db.commit()
                 self._publish_ingested(
-                    {**fields, "event_version": existing.event_version}, existing.id
+                    {**fields, "event_version": existing.event_version}, existing.id,
+                    existing.created_at,
                 )
                 return "updated"
 
             alert_row = AlertEvent(**fields)
             self.db.add(alert_row)
             self.db.commit()
-            self._publish_ingested(fields, alert_row.id)
+            self._publish_ingested(
+                {**fields, "event_version": 1}, alert_row.id,
+                getattr(alert_row, "created_at", None),
+            )
             return "inserted"
         except IntegrityError:
             # 并发入库触发唯一索引：回查并按既有事件处理
@@ -212,7 +221,8 @@ class SQLAlchemySink:
             self._update_existing(existing, fields)
             self.db.commit()
             self._publish_ingested(
-                {**fields, "event_version": existing.event_version}, existing.id
+                {**fields, "event_version": existing.event_version}, existing.id,
+                existing.created_at,
             )
             return "updated"
         except Exception:

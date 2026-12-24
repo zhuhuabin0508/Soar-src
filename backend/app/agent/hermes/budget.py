@@ -111,6 +111,60 @@ class BudgetConfig:
 DEFAULT_BUDGET = BudgetConfig()
 
 
+def analysis_budget() -> BudgetConfig:
+    """联动/分析通道的收紧预算：单条 4K、单轮 8K 字符，超大结果只留 1K 预览。
+
+    分析类调用只需少量只读取证结果；默认的 100K/200K 阈值会让一条大结果
+    整体回灌并在后续每轮重复发送。
+    """
+    return BudgetConfig(
+        default_result_size=4_000,
+        turn_budget=8_000,
+        preview_size=1_000,
+    )
+
+
+# ─── token 估算（请求前预算检查用）────────────────────────────────
+
+# 中文等表意文字约 1 字 1 token，其余（英文/数字/JSON 符号）按 3 字符 1 token 估算
+_CJK_RANGES = (
+    (0x2E80, 0x9FFF),    # CJK 部首~汉字
+    (0xF900, 0xFAFF),    # 兼容表意文字
+    (0xFE30, 0xFE4F),    # 竖排标点
+    (0xFF00, 0xFFEF),    # 全角标点
+    (0x20000, 0x2FA1F),  # 扩展 B~
+)
+_CHARS_PER_OTHER_TOKEN = 3.0
+
+
+def estimate_tokens(text: Any) -> int:
+    """按字符类别加权估算 token 数（偏保守，宁可高估触发裁剪）。"""
+    if text is None:
+        return 0
+    if not isinstance(text, str):
+        text = json.dumps(text, ensure_ascii=False, default=str)
+    cjk = 0
+    for ch in text:
+        code = ord(ch)
+        for start, end in _CJK_RANGES:
+            if start <= code <= end:
+                cjk += 1
+                break
+    return int(cjk + (len(text) - cjk) / _CHARS_PER_OTHER_TOKEN + 0.999)
+
+
+def estimate_messages_tokens(messages: list[dict]) -> int:
+    """估算一组 OpenAI 格式消息的输入 token（含工具调用参数）。"""
+    total = 0
+    for msg in messages or []:
+        total += estimate_tokens(msg.get("content"))
+        for tc in msg.get("tool_calls") or []:
+            fn = tc.get("function") if isinstance(tc, dict) else None
+            if fn:
+                total += estimate_tokens(fn.get("arguments")) + 8
+    return total
+
+
 def budget_for_context_window(context_length: int | None) -> BudgetConfig:
     """按活动模型的上下文窗口缩放预算返回 BudgetConfig。
 
@@ -414,6 +468,9 @@ __all__ = [
     "truncate_output",
     "truncate_lines",
     "generate_preview",
+    "estimate_tokens",
+    "estimate_messages_tokens",
+    "analysis_budget",
     "maybe_persist_tool_result",
     "enforce_turn_budget",
     "PERSISTED_OUTPUT_TAG",

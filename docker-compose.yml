@@ -240,6 +240,9 @@ services:
       REDIS_URL: redis://:${REDIS_PASSWORD:-12345678}@${REDIS_HOST:-172.19.0.2}:6379/0
       TZ: Asia/Shanghai
       MCP_API_KEY: ${MCP_API_KEY:-}
+      # MCP 传输层主机白名单与浏览器来源（留空则关闭主机校验）
+      MCP_ALLOWED_HOSTS: ${MCP_ALLOWED_HOSTS:-}
+      MCP_ALLOWED_ORIGINS: ${MCP_ALLOWED_ORIGINS:-}
       # 独立进程只做 MCP 查询，连接池调小
       DB_POOL_SIZE: "2"
       DB_MAX_OVERFLOW: "3"
@@ -344,6 +347,19 @@ services:
     networks:
       soar-net:
         ipv4_address: 172.19.0.6
+
+  # 告警综合分析独立 worker：只消费 alert_analysis 队列（分析 + 关联日志获取），
+  # 与后台扫描/工单/报告任务隔离，避免长任务互相抢占 2 个执行槽位。
+  worker-alert:
+    extends:
+      service: worker-dev
+    container_name: soar-worker-alert
+    command: ["celery", "-A", "app.core.celery_app", "worker", "-l", "info", "-Q", "alert_analysis", "-c", "2"]
+    environment:
+      SERVICE_NAME: worker-alert
+    networks:
+      soar-net:
+        ipv4_address: 172.19.0.9
 
   beat-dev:
     image: soar-backend:latest

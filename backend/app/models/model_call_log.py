@@ -58,6 +58,16 @@ class ModelCallLog(Base):
     # 关联的会话 ID（如有）
     session_id = Column(String(64), nullable=True)
 
+    # ===== v3 扩展字段：耗时与重试诊断 =====
+    # 首 token 延迟（毫秒）：衡量排队/预填充耗时，与总耗时区分
+    first_token_ms = Column(Integer, nullable=True)
+    # 模型返回的结束原因（stop / length / tool_calls 等）
+    finish_reason = Column(String(32), nullable=True)
+    # 本次调用为第几次尝试（含重试）
+    attempt = Column(Integer, nullable=True)
+    # 请求前的输入 token 估算值（与实际 input_tokens 对比校准估算系数）
+    context_tokens_est = Column(Integer, nullable=True)
+
     def __repr__(self) -> str:
         return (
             f"<ModelCallLog id={self.id} model={self.model_name!r} "

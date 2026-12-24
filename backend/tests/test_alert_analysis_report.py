@@ -520,3 +520,163 @@ def test_attach_ip_context_batches_uncached_regions():
         assert [(info["ip"], info["region"]) for info in item["src_ip_info"]] == [("1.1.1.1", "中国")]
     assert [(info["ip"], info["region"]) for info in items[0]["dst_ip_info"]] == [("2.2.2.2", "")]
     assert [(info["ip"], info["region"]) for info in items[1]["dst_ip_info"]] == [("3.3.3.3", "")]
+
+
+def test_token_estimate_weights_cjk_higher():
+    from app.agent.hermes.budget import analysis_budget, estimate_messages_tokens, estimate_tokens
+
+    cjk = estimate_tokens("告" * 300)
+    other = estimate_tokens("a" * 300)
+    assert cjk == 300 and other == 100
+    # 工具调用参数计入消息估算
+    messages = [
+        {"role": "system", "content": "系统"},
+        {"role": "assistant", "content": "", "tool_calls": [
+            {"id": "c1", "type": "function", "function": {"name": "q", "arguments": '{"ip": "1.1.1.1"}'}},
+        ]},
+        {"role": "tool", "tool_call_id": "c1", "content": "x" * 300},
+    ]
+    assert estimate_messages_tokens(messages) > estimate_tokens("系统") + 100
+    budget = analysis_budget()
+    assert (budget.default_result_size, budget.turn_budget) == (4000, 8000)
+
+
+def test_fit_messages_to_budget_trims_oldest_tool_results_first():
+    from types import SimpleNamespace
+
+    from app.agent.hermes.budget import estimate_messages_tokens
+    from app.agent.hermes.executor import HermesAgentExecutor
+
+    def build():
+        messages = [{"role": "system", "content": "s"}, {"role": "user", "content": "告警"}]
+        for index in range(4):
+            messages.append({
+                "role": "tool", "tool_call_id": f"c{index}", "name": "t",
+                "content": "数据" * 3000,
+            })
+        return messages
+
+    scoped = SimpleNamespace(messages=build(), _context_token_budget=9000, _context_trimmed_chars=0)
+    assert estimate_messages_tokens(scoped.messages) > 9000
+    trimmed = HermesAgentExecutor._fit_messages_to_budget(scoped)
+    assert trimmed > 0
+    assert estimate_messages_tokens(scoped.messages) <= 9000
+    # 最旧的先压缩，最近一条工具结果保持完整
+    assert "已压缩" in scoped.messages[2]["content"]
+    assert scoped.messages[-1]["content"] == "数据" * 3000
+    assert scoped._context_trimmed_chars == trimmed
+
+    unlimited = SimpleNamespace(messages=build(), _context_token_budget=None, _context_trimmed_chars=0)
+    assert HermesAgentExecutor._fit_messages_to_budget(unlimited) == 0
+    assert HermesAgentExecutor._fit_messages_to_budget(unlimited, force=True) > 0
+    assert unlimited.messages[-1]["content"] != "数据" * 3000
+
+
+def test_context_overflow_recovers_only_once():
+    from types import MethodType, SimpleNamespace
+
+    from app.agent.hermes.executor import HermesAgentExecutor
+
+    executor = SimpleNamespace(
+        messages=[{"role": "tool", "tool_call_id": "c", "content": "x" * 5000}],
+        _context_token_budget=None, _context_trimmed_chars=0, _context_overflow_retries=0,
+        _log=lambda *_args: None,
+    )
+    executor._fit_messages_to_budget = MethodType(
+        HermesAgentExecutor._fit_messages_to_budget, executor,
+    )
+    assert HermesAgentExecutor._try_recover_context_overflow(executor) is True
+    assert HermesAgentExecutor._try_recover_context_overflow(executor) is False
+
+
+def test_before_llm_middleware_rewrites_messages_for_requests():
+    from types import MethodType, SimpleNamespace
+
+    from app.agent.hermes.executor import HermesAgentExecutor
+
+    class _Registry:
+        def invoke_before_llm_call(self, request, _ctx):
+            # 模拟脱敏中间件：返回改写后的新列表，不修改原消息
+            request.messages = [
+                {**m, "content": f"[redacted]{m.get('content')}"} for m in request.messages
+            ]
+            return None
+
+    raw = [{"role": "user", "content": "secret"}]
+    executor = SimpleNamespace(
+        messages=raw, middleware_registry=_Registry(), middleware_ctx=object(),
+        agent=SimpleNamespace(model_config_id=None),
+    )
+    executor._apply_before_llm = MethodType(HermesAgentExecutor._apply_before_llm, executor)
+
+    sent = executor._apply_before_llm()
+    assert sent[0]["content"] == "[redacted]secret"
+    assert raw[0]["content"] == "secret"
+    assert executor._apply_before_llm() is not raw
+
+
+def test_context_breakdown_reports_each_source():
+    from app.tasks.alert_analysis_tasks import _context_breakdown
+
+    breakdown = _context_breakdown(
+        {
+            "alert": {"src_ip": "1.1.1.1"},
+            "related_logs": [{"payload_excerpt": "{}"}],
+            "prefetched": {"ban": {"src": None}},
+        },
+        "你是分析助手",
+    )
+    assert set(breakdown["sections"]) == {"alert", "related_logs", "prefetched", "system_prompt"}
+    # 总量只统计输入上下文与系统提示词，各来源分项之和与之相等
+    assert breakdown["chars"] == sum(item["chars"] for item in breakdown["sections"].values())
+    assert breakdown["est_tokens"] == sum(item["est_tokens"] for item in breakdown["sections"].values())
+
+
+def test_health_thresholds_flag_slow_and_failing_runs():
+    from app.core.alert_analysis_metrics import evaluate_thresholds
+
+    healthy = {
+        "finished": 10, "failed": 0, "fail_rate": 0.0, "avg_llm_calls": 1.0,
+        "llm_ms": {"p95": 60_000},
+    }
+    assert evaluate_thresholds(healthy, {"gate_usage": 0.5}) == []
+
+    degraded = {
+        "finished": 10, "failed": 2, "fail_rate": 0.2, "avg_llm_calls": 3.0,
+        "llm_ms": {"p95": 150_000},
+    }
+    metrics = sorted(
+        item["metric"]
+        for item in evaluate_thresholds(degraded, {"gate_usage": 1.0, "queue_backlog": 3})
+    )
+    assert metrics == ["avg_llm_calls", "fail_rate", "gate_usage", "p95_llm_ms"]
+
+    # 名额占满但队列没有积压属于正常满载，不触发并发告警
+    full_no_backlog = {
+        "finished": 10, "failed": 0, "fail_rate": 0.0, "avg_llm_calls": 1.0,
+        "llm_ms": {"p95": 60_000},
+    }
+    assert evaluate_thresholds(full_no_backlog, {"gate_usage": 1.0, "queue_backlog": 0}) == []
+
+    # 样本过少时不评估耗时与失败率，避免误报
+    small = {**degraded, "finished": 2}
+    assert evaluate_thresholds(small, {"gate_usage": 0.0}) == []
+
+
+def test_model_call_timer_records_usage_and_timing(monkeypatch):
+    from app.core import model_call_monitor as monitor
+
+    captured = {}
+
+    def fake_record(**kwargs):
+        captured.update(kwargs)
+
+    monkeypatch.setattr(monitor, "record_model_call", fake_record)
+    with monitor.ModelCallTimer(model_name="m", trigger_type="alert_analysis") as timer:
+        timer.set_usage(input_tokens=1200, output_tokens=300, total_tokens=1500)
+        timer.set_timing(first_token_ms=800, finish_reason="stop", attempt=2, context_tokens_est=1100)
+    assert captured["status"] == "success"
+    assert (captured["input_tokens"], captured["output_tokens"]) == (1200, 300)
+    assert (captured["first_token_ms"], captured["finish_reason"]) == (800, "stop")
+    assert (captured["attempt"], captured["context_tokens_est"]) == (2, 1100)
+    assert captured["trigger_type"] == "alert_analysis"

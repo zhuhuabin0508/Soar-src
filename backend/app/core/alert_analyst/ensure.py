@@ -95,7 +95,7 @@ def _create_managed_agent(db: Session):
         max_tokens=4096,
         # 该模型在 medium 下思考易失控（两次实测均耗尽 8192 输出上限且未产出结论），low 约 2 分钟出完整结论
         reasoning_effort="low",
-        max_iterations=10,
+        max_iterations=3,
         context_turns=2,
         enable_memory=False,
         tone_style="professional",
@@ -162,6 +162,14 @@ def _sync_managed_params(db: Session, agent) -> bool:
             tools.append(name)
     if tools != (agent.enabled_tools or []):
         agent.enabled_tools = tools
+        changed = True
+    # 输出预算同步：实测输出 p99 约 2.4K token，固定 4096 避免 8192 上限下长思考拖慢或超时
+    if int(getattr(agent, "max_tokens", 0) or 0) != 4096:
+        agent.max_tokens = 4096
+        changed = True
+    # 迭代上限收紧：取证结果已由平台预取，正常一次调用即出结论，多轮工具调用只会放大上下文与耗时
+    if int(getattr(agent, "max_iterations", 0) or 0) != 3:
+        agent.max_iterations = 3
         changed = True
     if changed:
         db.commit()

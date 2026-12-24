@@ -89,6 +89,7 @@ function ProbeErrorPanel({ result }) {
 
 const TRIGGER_LABELS = {
   agent_test: '智能体对话',
+  alert_analysis: '告警综合分析',
   manual_test: '手动测试',
   workflow: '工作流',
   api: 'API 调用',

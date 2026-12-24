@@ -1340,6 +1340,24 @@ function AgentEditor() {
                   })),
                 ]}
               />
+              <SelectInput
+                label="快模型（工具调用用，可选）"
+                value={String(form.tool_configs.fast_model_config_id ?? '')}
+                onChange={(v) => {
+                  const next = { ...form.tool_configs }
+                  if (v === '' || v === '0') delete next.fast_model_config_id
+                  else next.fast_model_config_id = Number(v)
+                  setField('tool_configs')(next)
+                }}
+                hint="配置后，带工具的对话全部使用快模型，主模型只用于迭代次数耗尽后的收尾；不配置时一律使用主模型。对话页手动选择模型时，以所选模型为准"
+                options={[
+                  { value: '', label: '不配置（使用主模型）' },
+                  ...llmOptions.map((l) => ({
+                    value: String(l.id),
+                    label: `${l.name || `#${l.id}`}（${l.provider || '-'} / ${l.model_name || '-'}）`,
+                  })),
+                ]}
+              />
               <div className="grid grid-cols-3 gap-2">
                 <NumberInput label="温度" value={form.temperature} onChange={setField('temperature')} min={0} max={2} step={0.1} hint="0=确定，2=发散" />
                 <NumberInput label="Max Tokens" value={form.max_tokens} onChange={setField('max_tokens')} min={1} max={65536} hint="推理模型思考计入额度，建议 16K+" />
