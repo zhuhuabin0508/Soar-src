@@ -484,10 +484,13 @@ def test_qingteng_website_item_follows_spec_example():
 def test_foeye_mac_kept_in_extra():
     mapped = map_foeye_host(_foeye_host())
     assert mapped["surface_kind"] == "ip"
+    assert mapped["mac"] == "fa:16:3e:50:00:01"
     assert mapped["extra"]["mac"] == "fa:16:3e:50:00:01"
     assert mapped["state"] == "online"
     assert mapped["ipv6"] == ""
+    assert map_foeye_host(_foeye_host(mac=""))["mac"] == ""
     assert map_foeye_service(_foeye_service(), {})["ipv6"] == ""
+    assert map_foeye_service(_foeye_service(), {})["mac"] == ""
 
 
 def test_foeye_ipv6_kept_when_source_has_it():

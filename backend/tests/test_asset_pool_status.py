@@ -96,7 +96,7 @@ def _host(source, source_id, ip, mac, asset_type="server"):
 
 def _surface(source_id, ip, mac):
     return StdAssetSurface(source_code="FY", source_id=source_id, device_id=2, surface_kind="ip", ip=ip,
-                           extra={"mac": mac}, state="online")
+                           mac=mac or "", extra={"mac": mac}, state="online")
 
 
 def _status(source_code, source_id):

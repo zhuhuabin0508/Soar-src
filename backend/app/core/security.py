@@ -706,7 +706,10 @@ def _ensure_asset_v7_migrations(engine) -> None:
     ensure_columns(
         engine,
         "std_asset_surface",
-        {"ipv6": "VARCHAR(512) NOT NULL DEFAULT ''"},
+        {
+            "ipv6": "VARCHAR(512) NOT NULL DEFAULT ''",
+            "mac": "VARCHAR(64) NOT NULL DEFAULT ''",
+        },
     )
 
     # ---- M-07 索引（含部分唯一索引）----
@@ -724,6 +727,7 @@ def _ensure_asset_v7_migrations(engine) -> None:
         "CREATE INDEX IF NOT EXISTS ix_asset_layer_db ON department_assets (layer_database)",
         # 清洗主机表按 IP+MAC 查询（判断已入库、按 IP 取 MAC 都走这个索引）
         "CREATE INDEX IF NOT EXISTS ix_std_host_ip_mac ON std_asset_host (ip, mac)",
+        "CREATE INDEX IF NOT EXISTS ix_std_surface_ip_mac ON std_asset_surface (ip, mac)",
     )
     with engine.begin() as conn:
         for stmt in index_statements:

@@ -6,6 +6,7 @@
 非终端 IP 重复、终端 IP+MAC 重复。
 """
 import asyncio
+import io
 import shutil
 import sys
 from pathlib import Path
@@ -170,7 +171,7 @@ def test_list_templates_exposes_three_business_templates_and_keeps_old_ones():
 
 @pytest.mark.parametrize("code", ["TPL-01", "TPL-03", "TPL-04"])
 def test_downloaded_template_reads_back_and_skips_first_four_rows(code):
-    response = imp.download_template(code)
+    response = imp.download_template(code, _DB)
 
     async def collect():
         return b"".join([chunk async for chunk in response.body_iterator])
@@ -180,6 +181,104 @@ def test_downloaded_template_reads_back_and_skips_first_four_rows(code):
     for sheet, columns in TEMPLATES[code]["sheets"].items():
         assert set(detection[sheet]["mapped"].values()) == set(columns)
         assert parsed[sheet] == []
+
+
+@pytest.mark.parametrize("code", ["TPL-01", "TPL-03", "TPL-04"])
+def test_downloaded_template_has_original_like_style(code):
+    from openpyxl import load_workbook
+
+    response = imp.download_template(code, _DB)
+
+    async def collect():
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    raw = asyncio.run(collect())
+    wb = load_workbook(io.BytesIO(raw))
+    try:
+        sheet_name = next(iter(TEMPLATES[code]["sheets"]))
+        ws = wb[sheet_name]
+        assert ws.freeze_panes == "A5"
+        assert ws["A1"].value == "序号"
+        assert ws["A1"].font.name == "微软雅黑" and ws["A1"].font.bold
+        assert ws["A2"].value == "格式要求" and ws["A2"].alignment.wrap_text
+        assert ws["A3"].value == "示例"
+        assert ws["A4"].value == "提示说明"
+        assert ws.row_dimensions[2].height >= 70
+        assert "说明" in wb.sheetnames
+        assert "现有部门" in wb.sheetnames
+        if code in ("TPL-01", "TPL-04"):
+            assert "资产分类" in wb.sheetnames
+            assert "现有机房" in wb.sheetnames
+        # 空白填写行不能带序号，否则会被当成正式数据
+        assert ws["A5"].value in (None, "")
+    finally:
+        wb.close()
+
+
+def _download_workbook(code):
+    from openpyxl import load_workbook
+
+    response = imp.download_template(code, _DB)
+
+    async def collect():
+        return b"".join([chunk async for chunk in response.body_iterator])
+
+    return load_workbook(io.BytesIO(asyncio.run(collect())))
+
+
+def _dept_dropdown_columns(ws):
+    found = []
+    for dv in ws.data_validations.dataValidation:
+        if dv.formula1 == "_dept_names":
+            found.append(str(dv.sqref))
+    return found
+
+
+@pytest.mark.parametrize("code, sheet, columns", [
+    ("TPL-01", "信息系统信息", ["P", "R", "T"]),
+    ("TPL-01", "子系统信息", ["H", "J", "L"]),
+    ("TPL-01", "关联IP资产信息", ["P", "R"]),
+    ("TPL-03", "IP资产信息", ["F"]),
+    ("TPL-04", "IP资产信息", ["K", "M"]),
+])
+def test_department_columns_use_latest_org_dropdown(code, sheet, columns):
+    parent = OrgNode(name="总部", status="active", sort_order=1)
+    _DB.add(parent)
+    _DB.flush()
+    _DB.add(OrgNode(name="信息中心", parent_id=parent.id, status="active", sort_order=1))
+    _DB.add(OrgNode(name="已停用部门", status="disabled"))
+    _DB.commit()
+
+    wb = _download_workbook(code)
+    try:
+        ws = wb[sheet]
+        ranges = " ".join(_dept_dropdown_columns(ws))
+        for letter in columns:
+            assert f"{letter}5:{letter}504" in ranges
+        # 部门名单写在隐藏列表里，下载时带上当前启用部门，停用部门不进下拉
+        dept_names = []
+        for col in wb["_lists"].iter_cols(min_row=1, max_col=wb["_lists"].max_column, max_row=wb["_lists"].max_row):
+            values = [cell.value for cell in col if cell.value]
+            if "运维部" in values:
+                dept_names = values
+                break
+        assert "运维部" in dept_names
+        assert "总部" in dept_names
+        assert "信息中心" in dept_names
+        assert "已停用部门" not in dept_names
+        ref = wb["现有部门"]
+        assert [cell.value for cell in ref[1]] == ["序号", "部门名称", "部门编码", "组织路径"]
+        ref_names = [ref.cell(row=row, column=2).value for row in range(2, ref.max_row + 1)]
+        assert "信息中心" in ref_names
+        assert "已停用部门" not in ref_names
+        path_by_name = {
+            ref.cell(row=row, column=2).value: ref.cell(row=row, column=4).value
+            for row in range(2, ref.max_row + 1)
+        }
+        assert path_by_name["信息中心"] == "总部 / 信息中心"
+        assert "_dept_names" in wb.defined_names
+    finally:
+        wb.close()
 
 
 # ---------- 信息系统列表 ----------

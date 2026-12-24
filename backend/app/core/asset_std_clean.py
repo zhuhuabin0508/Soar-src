@@ -583,8 +583,9 @@ def map_foeye_host(row: Foeye3HostAsset) -> dict | None:
         return None
     extra = _payload(row.extra)
     ipv6 = clean_ipv6(extra.pop("ipv6", "") or getattr(row, "ipv6", ""))
+    mac = _text(row.mac, 64)
     extra.update({
-        "mac": _text(row.mac),
+        "mac": mac,
         "city": _text(row.city),
         "province": _text(row.province),
         "port_size": row.port_size,
@@ -598,6 +599,7 @@ def map_foeye_host(row: Foeye3HostAsset) -> dict | None:
         "surface_kind": "ip",
         "ip": ip,
         "ipv6": ipv6,
+        "mac": mac,
         "port": None,
         "protocol": "",
         "domain": "",
@@ -643,6 +645,7 @@ def map_foeye_service(row: Foeye3ServiceAsset, ip_state: dict[tuple[int, str], s
         "surface_kind": "service",
         "ip": ip,
         "ipv6": ipv6,
+        "mac": "",
         "port": _port(row.port),
         "protocol": _text(row.protocol, 64).lower(),
         "domain": _text(row.domain, 255).lower(),
@@ -684,7 +687,7 @@ ITEM_UPDATE = [
     "vendor", "run_user", "status", "installed_at", "payload", "batch_id", "updated_at",
 ]
 SURFACE_UPDATE = [
-    "device_id", "device_name", "surface_kind", "ip", "ipv6", "port", "protocol", "domain",
+    "device_id", "device_name", "surface_kind", "ip", "ipv6", "mac", "port", "protocol", "domain",
     "hostname", "title", "server", "product", "asset_name", "company", "business_app",
     "owner", "computer_room", "state", "asset_level", "is_honeypot", "is_fraud",
     "is_xc", "discover_way", "last_seen_at", "extra", "batch_id", "updated_at",
@@ -769,6 +772,7 @@ def _surface_mappers() -> list[tuple[type, object | None, Any]]:
     """测绘表的两路映射：先写 IP 行并记下 (设备, IP) → 状态，端口行据此继承状态。"""
     ip_state: dict[tuple[int, str], str] = {}
     ip_ipv6: dict[tuple[int, str], str] = {}
+    ip_mac: dict[tuple[int, str], str] = {}
 
     def map_host(row: Foeye3HostAsset) -> dict | None:
         mapped = map_foeye_host(row)
@@ -776,13 +780,18 @@ def _surface_mappers() -> list[tuple[type, object | None, Any]]:
             key = (mapped["device_id"], mapped["ip"])
             ip_state[key] = mapped["state"]
             ip_ipv6[key] = mapped.get("ipv6") or ""
+            ip_mac[key] = mapped.get("mac") or ""
         return mapped
 
-    # IP 行写完后再取端口行，此时 ip_state / ip_ipv6 已齐全
+    # IP 行写完后再取端口行，此时 ip_state / ip_ipv6 / ip_mac 已齐全
     def map_service(row: Foeye3ServiceAsset) -> dict | None:
         mapped = map_foeye_service(row, ip_state)
-        if mapped is not None and not mapped.get("ipv6"):
-            mapped["ipv6"] = ip_ipv6.get((mapped["device_id"], mapped["ip"]), "")
+        if mapped is not None:
+            key = (mapped["device_id"], mapped["ip"])
+            if not mapped.get("ipv6"):
+                mapped["ipv6"] = ip_ipv6.get(key, "")
+            if not mapped.get("mac"):
+                mapped["mac"] = ip_mac.get(key, "")
         return mapped
 
     return [

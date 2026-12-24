@@ -217,6 +217,7 @@ class StdAssetSurface(Base):
     __table_args__ = (
         UniqueConstraint("source_code", "source_id", name="uq_std_asset_surface_source"),
         Index("ix_std_surface_ip", "ip"),
+        Index("ix_std_surface_ip_mac", "ip", "mac"),
         Index("ix_std_surface_kind", "surface_kind"),
     )
 
@@ -228,6 +229,7 @@ class StdAssetSurface(Base):
     surface_kind = Column(String(16), nullable=False)
     ip = Column(String(64), nullable=False)
     ipv6 = Column(String(512), nullable=False, default="")
+    mac = Column(String(64), nullable=False, default="")
     port = Column(Integer, nullable=True)
     protocol = Column(String(64), nullable=False, default="")
     domain = Column(String(255), nullable=False, default="")
@@ -261,6 +263,7 @@ class StdAssetSurface(Base):
             "surface_kind": self.surface_kind,
             "ip": self.ip,
             "ipv6": self.ipv6 or "",
+            "mac": self.mac or "",
             "port": self.port,
             "protocol": self.protocol or "",
             "domain": self.domain or "",

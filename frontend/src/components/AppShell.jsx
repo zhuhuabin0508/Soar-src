@@ -82,8 +82,7 @@ export const NAV_GROUPS = [
         label: '资产中心',
         perm: ['asset_overview', 'view'],
         children: [
-          { to: '/assets/center', icon: PieChart, label: '资产信息总览', end: true, perm: ['asset_overview', 'view'] },
-          { to: '/assets/center/ledger', icon: FileText, label: '真资产台账', end: true, perm: ['asset_list', 'view'] },
+          { to: '/assets/center', icon: PieChart, label: '资产信息总览', end: true, permAny: [['asset_overview', 'view'], ['asset_list', 'view']] },
           { to: '/assets/center/entry-v7', icon: ClipboardList, label: '资产录入', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/inbound', icon: Inbox, label: '入库确认', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/outbound', icon: PackageCheck, label: '退库管理', end: true, perm: ['asset_list', 'view'] },
@@ -263,7 +262,7 @@ const BREADCRUMB_MAP = {
   '/assets/discovery': ['资源管理', '资产管理', '资产发现'],
   '/assets/legacy': ['资源管理', '资产管理'],
   '/assets/center': ['资源管理', '资产中心', '资产信息总览'],
-  '/assets/center/ledger': ['资源管理', '资产中心', '真资产台账'],
+  '/assets/center/ledger': ['资源管理', '资产中心', '资产信息总览'],
   '/assets/center/entry-v7': ['资源管理', '资产中心', '资产录入'],
   '/assets/center/inbound': ['资源管理', '资产中心', '入库确认'],
   '/assets/center/outbound': ['资源管理', '资产中心', '退库管理'],

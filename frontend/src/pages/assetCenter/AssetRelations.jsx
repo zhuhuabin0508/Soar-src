@@ -63,7 +63,7 @@ export default function AssetRelations() {
       <button
         type="button"
         className="font-mono text-xs text-brand hover:underline"
-        onClick={() => navigate(`/assets/center/ledger?asset=${encodeURIComponent(r.asset_code)}`)}
+        onClick={() => navigate(`/assets/center?asset=${encodeURIComponent(r.asset_code)}`)}
       >
         {r.asset_code}
       </button>

@@ -175,11 +175,18 @@ export default function AssetLedger() {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
   }
 
+  const summaryItems = stats ? [
+    { key: 'in_use', label: '已入库', value: stats.total },
+    { key: 'pending', label: '待入库', value: stats.pending_inbound },
+    { key: 'outbound_pending', label: '退库审批中', value: stats.outbound_pending },
+    { key: 'out', label: '已退库', value: stats.out_of_use },
+  ] : []
+
   return (
     <PageContainer>
       <PageHeader
-        title="真资产台账"
-        extra={<span className="text-xs text-muted-foreground">唯一台账口径：部门维护并完成入库确认的资产</span>}
+        title="资产信息总览"
+        extra={<span className="text-xs text-muted-foreground">已入库资产都在这里</span>}
         actions={
           <>
             {canCreate && (
@@ -194,48 +201,46 @@ export default function AssetLedger() {
         }
       />
 
-      {stats && status === 'REJECTED' && (
-        <Card className="mt-4">
-          <div className="text-sm text-foreground">
-            当前筛选：已退回 {total} 条
-            <span className="ml-2 text-xs text-muted-foreground">已退回的资产不在已入库台账里，改好后由原提交人在入库确认页重新提交</span>
-          </div>
-        </Card>
-      )}
-      {stats && status !== 'REJECTED' && (
-        <Card className="mt-4">
-          <div className="text-sm text-foreground">
-            当前口径：已入库真资产 <span className="font-medium">{stats.total}</span> 条
-            <span className="ml-2 text-xs text-muted-foreground">（统计时间 {stats.as_of}）</span>
-            <span className="ml-4 text-xs text-muted-foreground">
-              待入库 {stats.pending_inbound} 条 / 已退库 {stats.out_of_use} 条 / 退库审批中 {stats.outbound_pending} 条不计入
-            </span>
-          </div>
-        </Card>
+      {status === 'REJECTED' ? (
+        <div className="mt-4 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-sm text-foreground">
+          当前筛选：已退回 {total} 条
+          <span className="ml-2 text-xs text-muted-foreground">已退回的资产不在已入库列表里，改好后由原提交人在入库确认页重新提交</span>
+        </div>
+      ) : stats && (
+        <div className="mt-4 grid grid-cols-4 gap-3">
+          {summaryItems.map((item) => (
+            <div key={item.key} className="rounded-xl border border-border bg-card px-4 py-3">
+              <div className="text-xs text-muted-foreground">{item.label}</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-foreground">{item.value ?? 0}</div>
+            </div>
+          ))}
+        </div>
       )}
 
       {stats?.cards && (
-        <div className="mt-4 grid grid-cols-2 gap-2 md:grid-cols-5">
+        <div className="mt-4 flex gap-2 overflow-x-auto pb-1">
           {stats.cards.map((card) => (
             <button
               key={card.key}
               type="button"
               onClick={() => { setCategoryGroup(categoryGroup === card.key ? '' : card.key); setPage(1) }}
-              className={`rounded-lg border p-3 text-left transition ${
-                categoryGroup === card.key ? 'border-brand bg-brand/5' : 'border-border bg-card hover:border-brand/40'
+              className={`shrink-0 rounded-full border px-3 py-1.5 text-xs transition ${
+                categoryGroup === card.key
+                  ? 'border-brand bg-brand/10 text-brand'
+                  : 'border-border bg-card text-muted-foreground hover:border-brand/40 hover:text-foreground'
               }`}
             >
-              <div className="text-xs text-muted-foreground">{card.label}</div>
-              <div className="mt-1 text-xl font-medium tabular-nums">{card.count}</div>
+              {card.key === 'terminal' ? '终端资产' : card.label}
+              <span className="ml-1.5 tabular-nums text-foreground">{card.count}</span>
             </button>
           ))}
         </div>
       )}
 
-      <Card className="mt-4">
-        <div className="flex flex-wrap items-center gap-2">
+      <Card className="mt-4 overflow-hidden" bodyClassName="p-0">
+        <div className="flex flex-wrap items-center gap-2 border-b border-border px-4 py-3">
           <SearchInput
-            className="min-w-[260px] flex-1"
+            className="min-w-[240px] flex-1"
             value={keyword}
             onChange={(value) => { setKeyword(value); setPage(1) }}
             onClear={() => { setKeyword(''); setPage(1) }}
@@ -270,30 +275,30 @@ export default function AssetLedger() {
           </CompactSelect>
         </div>
         {categoryGroup && (
-          <div className="mt-2 flex items-center gap-2 text-xs text-muted-foreground">
-            <span>已按统计卡筛选：{stats?.cards?.find((c) => c.key === categoryGroup)?.label}</span>
+          <div className="flex items-center gap-2 border-b border-border px-4 py-2 text-xs text-muted-foreground">
+            <span>已按类别筛选：{stats?.cards?.find((c) => c.key === categoryGroup)?.label}</span>
             <button type="button" className="text-brand hover:underline" onClick={() => setCategoryGroup('')}>清除</button>
           </div>
         )}
-      </Card>
-
-      <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
         <DataTable
           columns={columns}
           data={rows}
           loading={loading}
           rowKey="id"
-          emptyText="暂无真资产"
-          emptyDescription="请通过资产录入或认领登记建立台账"
+          stickyHeader
+          emptyText="暂无资产"
+          emptyDescription="导入成功或入库确认通过后，资产会出现在这里"
         />
-      </div>
-      <Pagination
-        page={page}
-        pageSize={pageSize}
-        total={total}
-        onPageChange={setPage}
-        onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
-      />
+        <div className="border-t border-border px-4 py-2">
+          <Pagination
+            page={page}
+            pageSize={pageSize}
+            total={total}
+            onPageChange={setPage}
+            onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
+          />
+        </div>
+      </Card>
 
       {detailCode && (
         <AssetDetailDrawer assetCode={detailCode} onClose={() => setDetailCode('')} onChanged={load} />

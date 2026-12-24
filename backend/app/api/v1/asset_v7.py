@@ -2549,14 +2549,10 @@ def _discovery_pool_subquery():
     MAC 是全零 / 广播 / 组播这类无效地址的，按没有 MAC 处理；测绘 IP 不是单个 IPv4 的也不进。
     判断「有真实 MAC」用 ``_valid_mac_sql``，与台账补 MAC 是同一套规则。
 
-    - 主机、终端来自清洗主机表 ``std_asset_host``；测绘来自 ``std_asset_surface`` 的 IP 行，MAC 取 ``extra.mac``。
+    - 主机、终端来自清洗主机表 ``std_asset_host``；测绘来自 ``std_asset_surface`` 的 IP 行，MAC 取 ``mac`` 列。
     - 一行一个来源，不按 IP 合并；发现键仍是 ``来源编码:来源编号``，可以回到清洗表，再回到原始表。
     - 缺 MAC 的记录、测绘端口行、组件表、明细表、综合运管、政务云都不进认领池。
     """
-    # extra["mac"]：PostgreSQL 下是 jsonb -> 'mac'，SQLite 测试里是 JSON_EXTRACT；转成文本并去掉 JSON 引号。
-    # SQLite 对缺失的键会取出文本 'null'，一并按空值处理。
-    raw_mac = StdAssetSurface.extra["mac"].cast(String)
-    surface_mac = func.trim(func.coalesce(func.nullif(raw_mac, "null"), ""), '"')
     host = select(
         StdAssetHost.source_code.label("source_code"),
         literal("std_asset_host").label("source_table"),
@@ -2581,11 +2577,11 @@ def _discovery_pool_subquery():
         StdAssetSurface.state.label("online_status"),
         literal("ip").label("asset_type"),
         StdAssetSurface.updated_at.label("last_seen_at"),
-        surface_mac.label("mac"),
+        StdAssetSurface.mac.label("mac"),
     ).where(
         StdAssetSurface.surface_kind == "ip",
         _single_ipv4_sql(StdAssetSurface.ip),
-        _valid_mac_sql(surface_mac),
+        _valid_mac_sql(StdAssetSurface.mac),
     )
     return union_all(host, surface).subquery("discovery_pool")
 

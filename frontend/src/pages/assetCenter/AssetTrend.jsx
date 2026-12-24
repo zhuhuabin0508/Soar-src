@@ -40,7 +40,7 @@ export default function AssetTrend() {
     <PageContainer>
       <PageHeader
         title="资产趋势看板"
-        extra={<span className="text-xs text-muted-foreground">只统计真资产台账（已入库口径），发现池数字单独标注</span>}
+        extra={<span className="text-xs text-muted-foreground">只统计资产信息总览里的已入库资产，发现池数字单独标注</span>}
         actions={
           <div className="flex items-center gap-2">
             <select className="input" value={months} onChange={(e) => setMonths(Number(e.target.value))}>

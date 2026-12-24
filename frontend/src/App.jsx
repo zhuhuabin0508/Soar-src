@@ -1,4 +1,4 @@
-import { createBrowserRouter, RouterProvider, Navigate, Outlet } from 'react-router-dom'
+import { createBrowserRouter, RouterProvider, Navigate, Outlet, useSearchParams } from 'react-router-dom'
 import { useEffect, useRef } from 'react'
 import AppShell, { getFirstPermittedPath } from './components/AppShell'
 import { hasPermission } from './utils/permissions'
@@ -53,7 +53,6 @@ import MyFeedback from './pages/MyFeedback'
 import FeedbackAdmin from './pages/FeedbackAdmin'
 import DeliverableManagement from './pages/DeliverableManagement'
 import GovCloudAssets from './pages/GovCloudAssets'
-import AssetCenterOverview from './pages/assetCenter/AssetCenterOverview'
 import AssetCenterList from './pages/assetCenter/AssetCenterList'
 import AssetDiscoveryCenter from './pages/assetCenter/AssetDiscoveryCenter'
 import AssetProtection from './pages/assetCenter/AssetProtection'
@@ -143,6 +142,12 @@ function RequirePermission({ perm, permAny, label, children }) {
   return children
 }
 
+function LedgerToOverviewRedirect() {
+  const [params] = useSearchParams()
+  const qs = params.toString()
+  return <Navigate to={qs ? `/assets/center?${qs}` : '/assets/center'} replace />
+}
+
 // 使用 createBrowserRouter 创建 data router。
 // ⚠️ useBlocker / useFetcher 等 hook 必须在 data router 上下文中使用，
 // 旧的 <BrowserRouter> 不提供 data router 上下文，会导致编辑页面的
@@ -195,7 +200,7 @@ const router = createBrowserRouter([
           { path: '/banned-ips', element: <HomeRedirect /> },
           { path: '/assets', element: <RequirePermission perm={['asset_overview', 'view']} label="资产总览"><AssetOverview /></RequirePermission> },
           { path: '/assets/list', element: <RequirePermission perm={['asset_list', 'view']} label="资产清单"><AssetList /></RequirePermission> },
-          { path: '/assets/center', element: <RequirePermission perm={['asset_overview', 'view']} label="资产信息总览"><AssetCenterOverview /></RequirePermission> },
+          { path: '/assets/center', element: <RequirePermission permAny={[['asset_overview', 'view'], ['asset_list', 'view']]} label="资产信息总览"><AssetLedger /></RequirePermission> },
           { path: '/assets/center/list', element: <RequirePermission perm={['asset_list', 'view']} label="待认领资产"><AssetCenterList /></RequirePermission> },
           { path: '/assets/center/discovery', element: <RequirePermission perm={['asset_discovery', 'view']} label="资产发现中心"><AssetDiscoveryCenter /></RequirePermission> },
           { path: '/assets/center/protection', element: <RequirePermission perm={['asset_list', 'view']} label="安全防护"><AssetProtection /></RequirePermission> },
@@ -203,8 +208,7 @@ const router = createBrowserRouter([
           { path: '/assets/center/relations', element: <RequirePermission perm={['asset_list', 'view']} label="资产关联分析"><AssetRelations /></RequirePermission> },
           { path: '/assets/center/entry', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntry /></RequirePermission> },
           { path: '/assets/center/ip-allocation', element: <RequirePermission perm={['asset_list', 'view']} label="IP段配发"><IpAllocation /></RequirePermission> },
-          // 资产模块 V7：真资产台账与生命周期闭环
-          { path: '/assets/center/ledger', element: <RequirePermission perm={['asset_list', 'view']} label="真资产台账"><AssetLedger /></RequirePermission> },
+          { path: '/assets/center/ledger', element: <LedgerToOverviewRedirect /> },
           { path: '/assets/center/entry-v7', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntryV7 /></RequirePermission> },
           { path: '/assets/center/inbound', element: <RequirePermission perm={['asset_list', 'view']} label="入库确认"><InboundOrders /></RequirePermission> },
           { path: '/assets/center/outbound', element: <RequirePermission perm={['asset_list', 'view']} label="退库管理"><OutboundOrders /></RequirePermission> },

@@ -111,11 +111,11 @@ SYS_SHEET1_NOTES = {
     "等保备案编号": "必填，等保备案编号",
     "等保测评情况": "必填，等保测评情况",
     "访问地址/域名": "必填，添加多个访问地址/域名时换行输入",
-    "所属单位/部门": "必填，需精准匹配现有部门名称",
+    "所属单位/部门": "必填，从下拉选择系统内现有部门",
     "业务负责人": "必填，填写姓名，不对应平台账号",
-    "运维单位/部门": "必填，需精准匹配现有部门名称",
+    "运维单位/部门": "必填，从下拉选择系统内现有部门",
     "运维负责人": "必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "备注": "非必填",
 }
@@ -143,11 +143,11 @@ SYS_SHEET2_NOTES = {
     "部署环境": "必选，多选，只能选择该系统已填的部署环境，中间用“、”隔开",
     "子系统状态": "必填：生产在用、未上线、测试",
     "访问地址/域名": "必填，添加多个访问地址/域名时换行输入",
-    "所属单位/部门": "必填，需精准匹配现有部门名称",
+    "所属单位/部门": "必填，从下拉选择系统内现有部门",
     "业务负责人": "必填，填写姓名，不对应平台账号",
-    "运维单位/部门": "必填，需精准匹配现有部门名称",
+    "运维单位/部门": "必填，从下拉选择系统内现有部门",
     "运维负责人": "必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "备注": "非必填",
 }
@@ -183,9 +183,9 @@ SYS_SHEET3_NOTES = {
     "MAC地址": "非必填，该资产的MAC地址",
     "标签": "非必选，APP/Web应用",
     "域名": "非必填，该资产的域名信息，仅当标签为Web应用时填写",
-    "系统运维单位/部门": "非必填，需精准匹配现有部门名称",
+    "系统运维单位/部门": "非必填，从下拉选择系统内现有部门",
     "系统运维单位运维负责人": "非必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "设备厂商": "非必填，该资产的设备厂商名称",
     "设备型号": "非必填，该资产的设备型号",
@@ -210,7 +210,7 @@ TERMINAL_NOTES = {
     "资产二级分类": "必填，可选信创、非信创",
     "资产名称": "必填，建议写终端品牌+终端类型+IP",
     "内网IP": "必填，政务云内网IP地址",
-    "所属单位/部门": "必填，需精准匹配现有部门名称",
+    "所属单位/部门": "必填，从下拉选择系统内现有部门",
     "MAC地址": "非必填，该资产的MAC地址",
     "终端分组": "必填",
     "终端使用人": "非必填，填写姓名，不对应平台账号",
@@ -241,9 +241,9 @@ DEVICE_NOTES = {
     "机柜": "非必填",
     "U位": "非必填",
     "MAC地址": "非必填，该资产的MAC地址",
-    "应用运维单位/部门": "必填，需精准匹配现有部门名称",
+    "应用运维单位/部门": "必填，从下拉选择系统内现有部门",
     "应用运维单位运维负责人": "必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，需精准匹配现有部门名称",
+    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "设备厂商": "非必填，该资产的设备厂商名称",
     "设备型号": "非必填，该资产的设备型号",
@@ -326,7 +326,7 @@ SYSTEM_TEMPLATE = {
     # 后两张表可以没有；「子系统信息」需含系统名称与子系统名称，「关联IP资产信息」需含资产名称与内网IP
     "sheet_required": {"子系统信息": ["系统名称", "子系统名称"], "关联IP资产信息": ["系统名称", "资产名称", "内网IP"]},
     "required": SYS_SHEET1_REQUIRED,
-    "hint": "三张表的正式数据从第 5 行开始；系统名称不可重复，部门名称需与现有部门名称精确一致，负责人只填姓名",
+    "hint": "三张表的正式数据从第 5 行开始；系统名称不可重复，部门从下拉选择系统内现有部门，负责人只填姓名",
 }
 
 TEMPLATES: dict[str, dict] = {
@@ -2085,64 +2085,485 @@ def list_templates() -> dict:
     }
 
 
-@router.get(
-    "/imports/templates/{template_code}/download",
-    dependencies=[Depends(require_permission("asset_list", "view"))],
-)
-def download_template(template_code: str):
-    """下载模板 xlsx（含示例行、说明 sheet、隐藏 _meta）。"""
-    code = template_code.upper()
-    spec = TEMPLATES.get(code)
-    if spec is None:
-        raise _err(404, "模板不存在")
-    from openpyxl import Workbook
-    from openpyxl.styles import Alignment, Font, PatternFill
+# 下载模板的视觉样式：对齐业务方原件的表头 / 格式要求 / 示例 / 提示四行结构
+_XLSX_FONT = "微软雅黑"
+_FILL_IN_ROWS = 20
+_DROPDOWN_ROWS = 500
 
+
+def _xlsx_display_len(value) -> int:
+    text = str(value or "")
+    return sum(2 if ord(ch) > 127 else 1 for ch in text)
+
+
+def _xlsx_styles():
+    from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
+
+    thin = Border(
+        left=Side(style="thin", color="B0B7C3"),
+        right=Side(style="thin", color="B0B7C3"),
+        top=Side(style="thin", color="B0B7C3"),
+        bottom=Side(style="thin", color="B0B7C3"),
+    )
+    return {
+        "thin": thin,
+        "header_font": Font(name=_XLSX_FONT, size=10, bold=True, color="FFFFFF"),
+        "header_fill": PatternFill("solid", fgColor="1F4E79"),
+        "required_fill": PatternFill("solid", fgColor="C0392B"),
+        "note_font": Font(name=_XLSX_FONT, size=8, bold=True, color="333333"),
+        "note_required_font": Font(name=_XLSX_FONT, size=8, bold=True, color="C0392B"),
+        "note_fill": PatternFill("solid", fgColor="FFF4D6"),
+        "example_font": Font(name=_XLSX_FONT, size=8, color="333333"),
+        "example_fill": PatternFill("solid", fgColor="E8F4EA"),
+        "hint_font": Font(name=_XLSX_FONT, size=8, bold=True, color="C0392B"),
+        "hint_fill": PatternFill("solid", fgColor="FDECEA"),
+        "data_font": Font(name=_XLSX_FONT, size=10, color="333333"),
+        "data_fill": PatternFill("solid", fgColor="FFFFFF"),
+        "ref_header_fill": PatternFill("solid", fgColor="2F5597"),
+        "center": Alignment(horizontal="center", vertical="center", wrap_text=True),
+        "left": Alignment(horizontal="left", vertical="center", wrap_text=True),
+    }
+
+
+def _style_cell(cell, *, font, fill, alignment, border):
+    cell.font = font
+    cell.fill = fill
+    cell.alignment = alignment
+    cell.border = border
+
+
+def _set_col_widths(ws, headers, notes=None, example=None):
+    from openpyxl.utils import get_column_letter
+
+    for index, header in enumerate(headers, start=1):
+        note = ""
+        sample = ""
+        if notes and index > 1:
+            note = notes[index - 2] if index - 2 < len(notes) else ""
+        if example and index > 1:
+            sample = example[index - 2] if index - 2 < len(example) else ""
+        width = max(
+            12,
+            _xlsx_display_len(header) + 4,
+            min(_xlsx_display_len(note), 28) + 2,
+            min(_xlsx_display_len(sample), 24) + 2,
+        )
+        ws.column_dimensions[get_column_letter(index)].width = min(42, width)
+
+
+def _apply_print(ws, freeze):
+    ws.freeze_panes = freeze
+    ws.page_setup.orientation = "landscape"
+    ws.page_setup.fitToPage = True
+    ws.page_setup.fitToWidth = 1
+    ws.page_setup.fitToHeight = 0
+    ws.page_setup.paperSize = ws.PAPERSIZE_A4
+    ws.sheet_properties.pageSetUpPr.fitToPage = True
+    ws.page_margins.left = 0.4
+    ws.page_margins.right = 0.4
+    ws.page_margins.top = 0.5
+    ws.page_margins.bottom = 0.5
+    ws.sheet_view.showGridLines = False
+    ws.sheet_view.zoomScale = 110
+    ws.oddHeader.left.text = ws.title
+    ws.print_title_rows = "1:4" if freeze == "A5" else "1:1"
+
+
+def _write_ref_sheet(wb, title, headers, rows, styles):
+    ws = wb.create_sheet(title)
+    ws.append(headers)
+    for row in rows:
+        ws.append(list(row))
+    for cell in ws[1]:
+        _style_cell(
+            cell,
+            font=styles["header_font"],
+            fill=styles["ref_header_fill"],
+            alignment=styles["center"],
+            border=styles["thin"],
+        )
+    if ws.max_row >= 2:
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row, max_col=len(headers)):
+            for cell in row:
+                _style_cell(
+                    cell,
+                    font=styles["data_font"],
+                    fill=styles["data_fill"],
+                    alignment=styles["left"],
+                    border=styles["thin"],
+                )
+    elif not rows:
+        ws.append(["", "当前没有可参考的数据", *[""] * max(len(headers) - 2, 0)])
+        for cell in ws[2]:
+            _style_cell(
+                cell,
+                font=styles["note_font"],
+                fill=styles["note_fill"],
+                alignment=styles["left"],
+                border=styles["thin"],
+            )
+    _set_col_widths(ws, headers)
+    if len(headers) >= 2:
+        ws.column_dimensions["B"].width = max(ws.column_dimensions["B"].width or 12, 28)
+    ws.freeze_panes = "A2"
+    ws.auto_filter.ref = ws.dimensions
+    ws.sheet_properties.tabColor = "7F8C9B"
+    _apply_print(ws, "A2")
+    return ws
+
+
+def _write_category_sheet(wb, mapping, styles):
+    rows = []
+    seq = 1
+    for level1, children in mapping.items():
+        for level2 in children:
+            rows.append((seq, level1, level2))
+            seq += 1
+    return _write_ref_sheet(wb, "资产分类", ["序号", "一级分类", "二级分类"], rows, styles)
+
+
+def _template_org_nodes(db: Session | None) -> tuple[list[OrgNode], dict[int, OrgNode]]:
+    """下载模板时读取当前启用中的组织节点，按组织树从上到下排列。"""
+    if db is None:
+        return [], {}
+    nodes = db.query(OrgNode).all()
+    by_id = {node.id: node for node in nodes}
+    active_ids = {node.id for node in nodes if node.status == "active"}
+    children: dict[int | None, list[OrgNode]] = {}
+    for node in nodes:
+        if node.status != "active":
+            continue
+        parent_id = node.parent_id if node.parent_id in active_ids else None
+        children.setdefault(parent_id, []).append(node)
+    for group in children.values():
+        group.sort(key=lambda item: (item.sort_order or 0, item.id or 0))
+    ordered: list[OrgNode] = []
+
+    def walk(parent_id: int | None) -> None:
+        for node in children.get(parent_id, []):
+            ordered.append(node)
+            walk(node.id)
+
+    walk(None)
+    return ordered, by_id
+
+
+def _template_org_path(node: OrgNode, by_id: dict[int, OrgNode]) -> str:
+    names: list[str] = []
+    current: OrgNode | None = node
+    seen: set[int] = set()
+    while current is not None and current.id not in seen and len(names) < 20:
+        seen.add(current.id)
+        names.append(current.name)
+        current = by_id.get(current.parent_id)
+    return " / ".join(reversed(names))
+
+
+def _dept_rows(db: Session | None) -> list[tuple]:
+    ordered, by_id = _template_org_nodes(db)
+    return [
+        (index, node.name, node.code or "", _template_org_path(node, by_id))
+        for index, node in enumerate(ordered, start=1)
+    ]
+
+
+def _dept_dropdown_names(rows: list[tuple]) -> list[str]:
+    names: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        name = str(row[1] or "").strip()
+        if name and name not in seen:
+            seen.add(name)
+            names.append(name)
+    return names
+
+
+def _ensure_dept_dropdown_formula(wb, names: list[str]) -> str:
+    if not names:
+        return ""
+    if "_dept_names" in wb.defined_names:
+        return "_dept_names"
+    from openpyxl.workbook.defined_name import DefinedName
+
+    list_ws = _ensure_lists_sheet(wb)
+    formula_range = _write_list_column(list_ws, _next_list_col(list_ws), names)
+    wb.defined_names.add(DefinedName(name="_dept_names", attr_text=formula_range))
+    return "_dept_names"
+
+
+def _room_rows(db: Session | None) -> list[tuple]:
+    if db is None:
+        return []
+    rooms = (
+        db.query(ServerRoom)
+        .filter(ServerRoom.status == "ACTIVE")
+        .order_by(ServerRoom.id)
+        .all()
+    )
+    return [(index, room.room_name, room.room_code) for index, room in enumerate(rooms, start=1)]
+
+
+def _ensure_lists_sheet(wb):
+    if "_lists" in wb.sheetnames:
+        return wb["_lists"]
+    ws = wb.create_sheet("_lists")
+    ws.sheet_state = "hidden"
+    return ws
+
+
+def _next_list_col(list_ws) -> int:
+    col = 1
+    while list_ws.cell(row=1, column=col).value is not None:
+        col += 1
+    return col
+
+
+def _write_list_column(list_ws, col: int, values: list[str]) -> str:
+    from openpyxl.utils import get_column_letter
+
+    letter = get_column_letter(col)
+    for index, value in enumerate(values, start=1):
+        list_ws.cell(row=index, column=col, value=value)
+    return f"'_lists'!${letter}$1:${letter}${len(values)}"
+
+
+def _add_dropdown(ws, cell_range: str, formula: str):
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    dv = DataValidation(type="list", formula1=formula, allow_blank=True)
+    dv.error = "请从下拉列表中选择"
+    dv.errorTitle = "填写不符合要求"
+    dv.prompt = "请从列表中选择"
+    dv.promptTitle = "可选值"
+    dv.showErrorMessage = True
+    dv.showInputMessage = True
+    ws.add_data_validation(dv)
+    dv.add(cell_range)
+
+
+def _column_letter_map(headers: list[str]) -> dict[str, str]:
+    from openpyxl.utils import get_column_letter
+
+    return {name: get_column_letter(index) for index, name in enumerate(headers, start=1)}
+
+
+def _apply_template_dropdowns(
+    wb, ws, code: str, sheet_name: str, headers: list[str], data_start: int, dept_names: list[str] | None = None
+):
+    letters = _column_letter_map(headers)
+    end = data_start + _DROPDOWN_ROWS - 1
+    list_ws = _ensure_lists_sheet(wb)
+
+    def add_named_list(values: list[str]) -> str:
+        return _write_list_column(list_ws, _next_list_col(list_ws), values)
+
+    def dropdown(column: str, values: list[str]):
+        letter = letters.get(column)
+        if not letter or not values:
+            return
+        _add_dropdown(ws, f"{letter}{data_start}:{letter}{end}", add_named_list(values))
+
+    def dropdown_formula(column: str, formula: str):
+        letter = letters.get(column)
+        if not letter or not formula:
+            return
+        _add_dropdown(ws, f"{letter}{data_start}:{letter}{end}", formula)
+
+    years = ["CLXT", *[str(year) for year in range(beijing_now().year, 2009, -1)]]
+    if code in ("TPL-01", "TPL-02") and sheet_name == "信息系统信息":
+        dropdown("立项年份", years)
+        dropdown("系统分类", _SYSTEM_CATEGORY_OPTIONS)
+        dropdown("部署位置", list(DEPLOY_LOCATION_MAP))
+        dropdown("系统状态", SYSTEM_STATUS_OPTIONS)
+        dropdown("系统类型", ["统建", "自建"])
+        dropdown("等保级别", ["等保三级", "等保二级", "等保一级", "未定级", "无需定级"])
+        dropdown("是否关基", ["是", "否"])
+        dropdown("等保测评情况", ["已测评", "未测评"])
+    elif code in ("TPL-01", "TPL-02") and sheet_name == "子系统信息":
+        dropdown("子系统状态", SUBSYSTEM_STATUS_OPTIONS)
+    elif code in ("TPL-01", "TPL-02") and sheet_name == "关联IP资产信息":
+        dropdown("部署环境", _DEPLOY_ENV_OPTIONS)
+        dropdown("资产一级分类", list(ASSET_CATEGORY_L2))
+        dropdown("标签", list(ASSET_TAG_OPTIONS))
+        _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", ASSET_CATEGORY_L2, data_start, end)
+    elif code == "TPL-03":
+        dropdown("资产一级分类", ["终端资产"])
+        dropdown("资产二级分类", list(TERMINAL_L2))
+    elif code == "TPL-04":
+        device_map = {name: ASSET_CATEGORY_L2[name] for name in DEVICE_CATEGORIES}
+        dropdown("资产一级分类", list(device_map))
+        _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", device_map, data_start, end)
+    dept_formula = _ensure_dept_dropdown_formula(wb, dept_names or [])
+    if dept_formula:
+        for header in headers:
+            if header in ORG_COLUMNS:
+                dropdown_formula(header, dept_formula)
+
+
+def _add_category_cascade(wb, ws, list_ws, letters, level1_col, level2_col, mapping, data_start, end):
+    from openpyxl.utils import get_column_letter
+    from openpyxl.workbook.defined_name import DefinedName
+    from openpyxl.worksheet.datavalidation import DataValidation
+
+    level1_letter = letters.get(level1_col)
+    level2_letter = letters.get(level2_col)
+    if not level1_letter or not level2_letter:
+        return
+    start_col = _next_list_col(list_ws)
+    # 第一列写一级分类，后面各列写对应二级分类，供 MATCH + INDEX 联动
+    for offset, (level1, children) in enumerate(mapping.items()):
+        list_ws.cell(row=offset + 1, column=start_col, value=level1)
+        for row, child in enumerate(children, start=1):
+            list_ws.cell(row=row, column=start_col + 1 + offset, value=child)
+        child_letter = get_column_letter(start_col + 1 + offset)
+        range_name = f"_l2_{start_col}_{offset + 1}"
+        wb.defined_names.add(
+            DefinedName(name=range_name, attr_text=f"'_lists'!${child_letter}$1:${child_letter}${len(children)}")
+        )
+    level1_letter_list = get_column_letter(start_col)
+    level1_range = f"'_lists'!${level1_letter_list}$1:${level1_letter_list}${len(mapping)}"
+    formula = (
+        f'INDIRECT("_l2_{start_col}_"&MATCH({level1_letter}{data_start},{level1_range},0))'
+    )
+    dv = DataValidation(type="list", formula1=formula, allow_blank=True)
+    dv.allow_blank = True
+    dv.showErrorMessage = False
+    ws.add_data_validation(dv)
+    dv.add(f"{level2_letter}{data_start}:{level2_letter}{end}")
+
+
+def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
+    from openpyxl import Workbook
+    from openpyxl.styles import Font, PatternFill
+
+    styles = _xlsx_styles()
     wb = Workbook()
     wb.remove(wb.active)
-    header_font = Font(bold=True)
-    header_fill = PatternFill("solid", fgColor="E8F5E9")
+    dept_rows = _dept_rows(db)
+    dept_names = _dept_dropdown_names(dept_rows)
 
     for sheet_name, columns in spec["sheets"].items():
         ws = wb.create_sheet(sheet_name)
         example = spec["example"][sheet_name] if isinstance(spec["example"], dict) else spec["example"]
         notes = spec.get("notes", {}).get(sheet_name)
+        required = set(spec.get("row_required", {}).get(sheet_name) or spec.get("required") or [])
         if notes is not None:
-            # 业务模板：与业务方原件同构——第 1 行表头、第 2 行格式要求、第 3 行示例、第 4 行说明
-            ws.append(["序号", *columns])
-            # 每列的格式要求里已经写明必填 / 非必填
-            ws.append(["格式要求", *[notes[col] for col in columns]])
+            headers = ["序号", *columns]
+            note_values = [notes[col] for col in columns]
+            ws.append(headers)
+            ws.append(["格式要求", *note_values])
             ws.append(["示例", *example])
-            ws.append(["提示说明", "前4行表头不可删除(包括此行),正式数据从第5行开始填写"])
+            ws.append(["提示说明", "前4行表头不可删除（包括此行），正式数据从第5行开始填写"])
+            last_col = len(headers)
+            ws.merge_cells(start_row=4, start_column=2, end_row=4, end_column=last_col)
+            for index, cell in enumerate(ws[1], start=1):
+                header = str(cell.value or "")
+                fill = styles["required_fill"] if header in required else styles["header_fill"]
+                _style_cell(cell, font=styles["header_font"], fill=fill, alignment=styles["center"], border=styles["thin"])
+            for index, cell in enumerate(ws[2], start=1):
+                text = str(cell.value or "")
+                font = styles["note_required_font"] if text.startswith(("必填", "必选")) else styles["note_font"]
+                _style_cell(cell, font=font, fill=styles["note_fill"], alignment=styles["center"], border=styles["thin"])
+            for cell in ws[3]:
+                _style_cell(cell, font=styles["example_font"], fill=styles["example_fill"], alignment=styles["center"], border=styles["thin"])
+            for cell in ws[4]:
+                _style_cell(cell, font=styles["hint_font"], fill=styles["hint_fill"], alignment=styles["left"], border=styles["thin"])
+            ws["A4"].alignment = styles["center"]
+            ws.row_dimensions[1].height = 24
+            ws.row_dimensions[2].height = 78
+            ws.row_dimensions[3].height = 36
+            ws.row_dimensions[4].height = 22
+            for row_no in range(5, 5 + _FILL_IN_ROWS):
+                for col in range(1, last_col + 1):
+                    cell = ws.cell(row=row_no, column=col)
+                    _style_cell(cell, font=styles["data_font"], fill=styles["data_fill"], alignment=styles["center"], border=styles["thin"])
+                ws.row_dimensions[row_no].height = 20
+            _set_col_widths(ws, headers, note_values, example)
+            _apply_print(ws, "A5")
+            _apply_template_dropdowns(wb, ws, code, sheet_name, headers, 5, dept_names)
         else:
-            ws.append(columns)
+            headers = list(columns)
+            ws.append(headers)
             if example:
-                ws.append(example)
-        for index, cell in enumerate(ws[1], start=1):
-            cell.font = header_font
-            cell.fill = header_fill
-            cell.alignment = Alignment(horizontal="center")
-            header = ws.cell(row=1, column=index).value or ""
-            ws.column_dimensions[cell.column_letter].width = max(14, len(str(header)) * 2.2)
+                ws.append(list(example))
+            for index, cell in enumerate(ws[1], start=1):
+                header = str(cell.value or "")
+                fill = styles["required_fill"] if header in required else styles["header_fill"]
+                _style_cell(cell, font=styles["header_font"], fill=fill, alignment=styles["center"], border=styles["thin"])
+            if example:
+                for cell in ws[2]:
+                    _style_cell(cell, font=styles["example_font"], fill=styles["example_fill"], alignment=styles["center"], border=styles["thin"])
+            last_col = len(headers)
+            start_row = 3 if example else 2
+            for row_no in range(start_row, start_row + _FILL_IN_ROWS):
+                for col in range(1, last_col + 1):
+                    cell = ws.cell(row=row_no, column=col)
+                    _style_cell(cell, font=styles["data_font"], fill=styles["data_fill"], alignment=styles["center"], border=styles["thin"])
+            ws.row_dimensions[1].height = 24
+            _set_col_widths(ws, headers, example=example)
+            _apply_print(ws, "A2")
+        ws.sheet_properties.tabColor = "1F4E79"
+
+    if code in ("TPL-01", "TPL-02", "TPL-04"):
+        mapping = ASSET_CATEGORY_L2 if code != "TPL-04" else {name: ASSET_CATEGORY_L2[name] for name in DEVICE_CATEGORIES}
+        _write_category_sheet(wb, mapping, styles)
+    if code in ("TPL-01", "TPL-02", "TPL-03", "TPL-04"):
+        dept_ws = _write_ref_sheet(wb, "现有部门", ["序号", "部门名称", "部门编码", "组织路径"], dept_rows, styles)
+        dept_ws.column_dimensions["B"].width = 36
+        dept_ws.column_dimensions["D"].width = 56
+    if code in ("TPL-01", "TPL-02", "TPL-04"):
+        _write_ref_sheet(wb, "现有机房", ["序号", "机房名称", "机房编码"], _room_rows(db), styles)
 
     info = wb.create_sheet("说明")
-    info.append(["模板编码", code])
-    info.append(["模板名称", spec["name"]])
-    info.append(["模板版本", TEMPLATE_VERSION])
-    info.append(["单次行数上限", spec["max_rows"]])
-    info.append(["必填列", "、".join(spec["required"])])
+    info_rows = [
+        ["模板编码", code],
+        ["模板名称", spec["name"]],
+        ["模板版本", TEMPLATE_VERSION],
+        ["单次行数上限", spec["max_rows"]],
+        ["必填列", "、".join(spec["required"])],
+    ]
     for group in spec.get("required_any", []):
-        info.append(["必填列（任填其一）", "、".join(group)])
-    info.append(["说明", "列名行可以增减列、调整顺序，列名需能对应到模板字段；示例行仅供参考，导入时自动跳过。空白单元格表示不修改。"])
-    info.column_dimensions["A"].width = 16
-    info.column_dimensions["B"].width = 80
+        info_rows.append(["必填列（任填其一）", "、".join(group)])
+    info_rows.append(["填写说明", "红色表头是必填列。前 4 行不要删，正式数据从第 5 行开始填。示例行只供参考，导入时会自动跳过。"])
+    info_rows.append(["部门与机房", "部门列请从下拉选择。选项是下载当时系统里启用中的组织架构，参考页「现有部门」同步列出名称和路径。机房名称请按参考页填写。负责人只填姓名。"])
+    for row in info_rows:
+        info.append(row)
+    for row in info.iter_rows(min_row=1, max_row=info.max_row, max_col=2):
+        _style_cell(row[0], font=styles["header_font"], fill=styles["header_fill"], alignment=styles["center"], border=styles["thin"])
+        _style_cell(row[1], font=Font(name=_XLSX_FONT, size=10), fill=PatternFill("solid", fgColor="F7F9FC"), alignment=styles["left"], border=styles["thin"])
+        info.row_dimensions[row[0].row].height = 22
+    info.column_dimensions["A"].width = 20
+    info.column_dimensions["B"].width = 88
+    info.sheet_properties.tabColor = "7F8C9B"
+    info.freeze_panes = "A1"
+    info.sheet_view.showGridLines = False
 
     meta = wb.create_sheet("_meta")
     meta.append(["template_code", code])
     meta.append(["template_version", TEMPLATE_VERSION])
     meta.append(["generated_at", beijing_now().isoformat()])
     meta.sheet_state = "hidden"
+    if "_lists" in wb.sheetnames:
+        wb["_lists"].sheet_state = "hidden"
+    # 业务表放前面，参考页和说明放后面
+    preferred = [*spec["sheets"].keys(), "资产分类", "现有部门", "现有机房", "说明", "_lists", "_meta"]
+    for index, name in enumerate(preferred):
+        if name in wb.sheetnames:
+            wb.move_sheet(name, offset=index - wb.sheetnames.index(name))
+    return wb
 
+
+@router.get(
+    "/imports/templates/{template_code}/download",
+    dependencies=[Depends(require_permission("asset_list", "view"))],
+)
+def download_template(template_code: str, db: Session = Depends(get_db)):
+    """下载模板 xlsx（含示例行、参考页、说明 sheet、隐藏 _meta）。"""
+    code = template_code.upper()
+    spec = TEMPLATES.get(code)
+    if spec is None:
+        raise _err(404, "模板不存在")
+    wb = _build_template_workbook(code, spec, db if isinstance(db, Session) else None)
     buffer = io.BytesIO()
     wb.save(buffer)
     buffer.seek(0)

@@ -220,7 +220,7 @@ def _seed_for_clean(db):
     db.add(JiaotuAssetItem(id=2, source_id="2:db", module="database", name="mysql", port=3306))
     db.add(JiaotuAssetItem(id=3, source_id="2:acc", module="account", name="root"))
     db.add(Foeye3HostAsset(id=1, source_id="4:", ip="", state=1))
-    db.add(Foeye3HostAsset(id=2, source_id="4:10.0.0.9", ip="10.0.0.9", state=0))
+    db.add(Foeye3HostAsset(id=2, source_id="4:10.0.0.9", ip="10.0.0.9", state=0, mac="fa:16:3e:50:00:01"))
     db.add(Foeye3ServiceAsset(id=1, source_id="4:10.0.0.9:443:tcp", ip="10.0.0.9", port=443, protocol="tcp"))
     # 上一次清洗留下的旧行，重洗后应被清掉
     db.add(StdAssetHost(id=1, source_code="QT", source_id="1:stale", device_id=1, host_key="stale", asset_type="server"))
@@ -251,8 +251,12 @@ def test_clean_twice_keeps_counts_skips_empty_rows_and_leaves_raw_untouched():
     assert _std_counts(db) == counts_first == {"host": 1, "component": 1, "item": 1, "surface": 2}
     # 旧的残留行被清掉
     assert db.query(StdAssetHost).one().source_id == "1:agent-a"
-    # 测绘端口行继承了 IP 行的状态
-    assert db.query(StdAssetSurface).filter_by(surface_kind="service").one().state == "offline"
+    # 测绘端口行继承了 IP 行的状态和 MAC
+    service = db.query(StdAssetSurface).filter_by(surface_kind="service").one()
+    ip_row = db.query(StdAssetSurface).filter_by(surface_kind="ip").one()
+    assert ip_row.mac == "fa:16:3e:50:00:01"
+    assert service.state == "offline"
+    assert service.mac == "fa:16:3e:50:00:01"
     # 清洗不改原始表行数
     assert _raw_counts(db) == raw_before
     # 每洗一张表前都回调一次，顺序固定

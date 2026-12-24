@@ -223,7 +223,7 @@ export default function AssetCenterList() {
               <button
                 type="button"
                 className="text-xs text-brand hover:underline"
-                onClick={() => navigate(`/assets/center/ledger?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
+                onClick={() => navigate(`/assets/center?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
               >
                 查看台账
               </button>
@@ -235,7 +235,7 @@ export default function AssetCenterList() {
               <button
                 type="button"
                 className="text-xs text-brand hover:underline"
-                onClick={() => navigate(`/assets/center/ledger?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
+                onClick={() => navigate(`/assets/center?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
               >
                 补全MAC
               </button>

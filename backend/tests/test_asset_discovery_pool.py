@@ -82,7 +82,7 @@ def _host(source, source_id, ip, mac, asset_type="server", ipv6=""):
 
 def _surface(source_id, ip, kind, mac):
     return StdAssetSurface(source_code="FY", source_id=source_id, device_id=2, surface_kind=kind, ip=ip,
-                           extra={"mac": mac} if mac else {}, state="online")
+                           mac=mac or "", extra={"mac": mac} if mac else {}, state="online")
 
 
 def _pool_rows(session, **params):
@@ -199,7 +199,7 @@ def test_pool_rows_trace_back_to_cleaned_table(db):
         prefix, sid = key.split(":", 1)
         if prefix == "FY":
             row = db.query(StdAssetSurface).filter_by(source_code=prefix, source_id=sid).one()
-            assert row.extra["mac"] == "AA:BB:CC:DD:EE:10"
+            assert row.mac == "AA:BB:CC:DD:EE:10"
         else:
             row = db.query(StdAssetHost).filter_by(source_code=prefix, source_id=sid).one()
             assert row.ip == "10.0.0.9" and row.mac == "AA:BB:CC:DD:EE:09"

@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate, useSearchParams } from 'react-router-dom'
-import { Save, Send } from 'lucide-react'
+import { ArrowLeft, Save, Send } from 'lucide-react'
 import request from '../../api/client'
 import { assetV7Api } from '../../api/assetV7'
 import { toast } from '../../store/toastStore'
@@ -23,14 +23,28 @@ const EMPTY_FORM = {
   remark: '', version: null,
 }
 
+const INPUT_CLS = 'input-base h-9'
+
 function Field({ label, required, children, className = '' }) {
   return (
-    <label className={`block ${className}`}>
-      <span className="mb-1 block text-xs text-muted-foreground">
+    <label className={`block min-w-0 ${className}`}>
+      <span className="mb-1.5 block text-xs font-medium text-muted-foreground">
         {label}{required && <span className="ml-0.5 text-danger">*</span>}
       </span>
       {children}
     </label>
+  )
+}
+
+function Section({ title, extra, children }) {
+  return (
+    <Card className="mt-4">
+      <div className="mb-4 flex items-center justify-between gap-3 border-b border-border pb-3">
+        <h2 className="text-sm font-semibold text-foreground">{title}</h2>
+        {extra}
+      </div>
+      {children}
+    </Card>
   )
 }
 
@@ -170,7 +184,7 @@ export default function AssetEntryV7() {
       if (mode === 'edit' && assetCode) {
         await assetV7Api.updateAsset(assetCode, payload)
         toast.success('资产已更新')
-        navigate('/assets/center/ledger')
+        navigate('/assets/center')
       } else {
         const res = await assetV7Api.createAsset(payload)
         toast.success(`已提交，等待运维确认入库（${res.asset_code}）`)
@@ -190,91 +204,122 @@ export default function AssetEntryV7() {
     return <PageContainer><Skeleton lines={10} className="mt-4" /></PageContainer>
   }
 
+  const pageTitle = mode === 'edit' ? '编辑资产' : '资产录入'
   const modeTip = mode === 'edit'
-    ? `正在编辑 ${assetCode}`
+    ? assetCode
     : claimKey
       ? `认领登记：${claimKey}`
-      : '新建真资产，提交后进入待入库，由运维人员确认后计入台账'
+      : '提交后进入待入库，确认后计入资产信息总览'
 
   return (
     <PageContainer>
       <PageHeader
-        title="资产录入"
+        title={pageTitle}
         extra={<span className="text-xs text-muted-foreground">{modeTip}</span>}
         actions={
-          <button type="button" className="btn-primary btn-sm" onClick={submit} disabled={submitting}>
-            {mode === 'edit' ? <Save className="mr-1 h-4 w-4" /> : <Send className="mr-1 h-4 w-4" />}
-            {mode === 'edit' ? '保存' : '提交入库'}
-          </button>
+          <>
+            <button type="button" className="btn-secondary btn-sm" onClick={() => navigate('/assets/center')}>
+              <ArrowLeft className="mr-1 h-4 w-4" /> 返回总览
+            </button>
+            <button type="button" className="btn-primary btn-sm" onClick={submit} disabled={submitting}>
+              {mode === 'edit' ? <Save className="mr-1 h-4 w-4" /> : <Send className="mr-1 h-4 w-4" />}
+              {mode === 'edit' ? '保存' : '提交入库'}
+            </button>
+          </>
         }
       />
 
-      <Card className="mt-4">
-        <div className="text-sm font-medium">基础信息</div>
-        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+      <Section title="基础信息">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           <Field label="资产类别" required>
-            <select className="input" value={form.category_l1} onChange={(e) => setField('category_l1', e.target.value)}>
+            <CompactSelect
+              block
+              size="lg"
+              variant="input"
+              value={form.category_l1}
+              onChange={(e) => setField('category_l1', e.target.value)}
+            >
               <option value="">请选择</option>
               {CATEGORY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
-            </select>
+            </CompactSelect>
           </Field>
           <Field label="资产名称" required>
-            <input className="input" maxLength={64} value={form.asset_name} onChange={(e) => setField('asset_name', e.target.value)} />
+            <input className={INPUT_CLS} maxLength={64} value={form.asset_name} onChange={(e) => setField('asset_name', e.target.value)} />
           </Field>
           <Field label="IP" required>
-            <input className="input font-mono" value={form.ip} onChange={(e) => setField('ip', e.target.value)} placeholder="IPv4" />
+            <input className={`${INPUT_CLS} font-mono`} value={form.ip} onChange={(e) => setField('ip', e.target.value)} placeholder="IPv4" />
           </Field>
           <Field label="所属单位/部门" required>
-            <select className="input" value={form.org_node_id} onChange={(e) => setField('org_node_id', e.target.value)}>
+            <CompactSelect
+              block
+              size="lg"
+              variant="input"
+              searchable
+              value={form.org_node_id}
+              onChange={(e) => setField('org_node_id', e.target.value)}
+            >
               <option value="">请选择</option>
               {orgOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </select>
+            </CompactSelect>
           </Field>
           <Field label="二级分类">
-            <input className="input" maxLength={64} value={form.category_l2} onChange={(e) => setField('category_l2', e.target.value)} />
+            <input className={INPUT_CLS} maxLength={64} value={form.category_l2} onChange={(e) => setField('category_l2', e.target.value)} />
           </Field>
           <Field label="部署环境">
-            <select className="input" value={form.deploy_env} onChange={(e) => setField('deploy_env', e.target.value)}>
+            <CompactSelect
+              block
+              size="lg"
+              variant="input"
+              value={form.deploy_env}
+              onChange={(e) => setField('deploy_env', e.target.value)}
+            >
               <option value="PROD">生产</option>
               <option value="TEST">测试</option>
               <option value="DR">灾备</option>
               <option value="RANGE">靶场</option>
-            </select>
+            </CompactSelect>
           </Field>
           <Field label="外网 IP">
-            <input className="input font-mono" maxLength={256} value={form.ip_external} onChange={(e) => setField('ip_external', e.target.value)} />
+            <input className={`${INPUT_CLS} font-mono`} maxLength={256} value={form.ip_external} onChange={(e) => setField('ip_external', e.target.value)} />
           </Field>
           <Field label="云内 IP">
-            <input className="input font-mono" maxLength={256} value={form.ip_internal} onChange={(e) => setField('ip_internal', e.target.value)} />
+            <input className={`${INPUT_CLS} font-mono`} maxLength={256} value={form.ip_internal} onChange={(e) => setField('ip_internal', e.target.value)} />
           </Field>
           <Field label="MAC 地址">
-            <input className="input font-mono" maxLength={32} value={form.mac} onChange={(e) => setField('mac', e.target.value)} />
+            <input className={`${INPUT_CLS} font-mono`} maxLength={32} value={form.mac} onChange={(e) => setField('mac', e.target.value)} />
           </Field>
         </div>
-      </Card>
+      </Section>
 
-      <Card className="mt-4">
-        <div className="flex items-center justify-between">
-          <div className="text-sm font-medium">关联信息系统</div>
-          <button type="button" className="btn-secondary btn-sm" onClick={addRelation}>+ 添加关联</button>
-        </div>
+      <Section
+        title="关联信息系统"
+        extra={<button type="button" className="btn-secondary btn-sm" onClick={addRelation}>添加关联</button>}
+      >
         {relations.length === 0 && (
-          <div className="mt-2 text-xs text-muted-foreground">暂未关联，可先建档，后续在信息系统管理中补充</div>
+          <div className="rounded-lg border border-dashed border-border px-4 py-6 text-center text-xs text-muted-foreground">
+            暂未关联信息系统，可以先保存，之后再补充
+          </div>
         )}
-        <div className="mt-3 space-y-2">
+        <div className="space-y-3">
           {relations.map((row, index) => (
-            <div key={`rel-${index}`} className="grid grid-cols-1 gap-2 md:grid-cols-5">
-              <CompactSelect value={row.system_id} onChange={(e) => updateRelation(index, 'system_id', e.target.value)}>
+            <div key={`rel-${index}`} className="grid grid-cols-1 items-center gap-3 rounded-lg border border-border bg-background px-3 py-3 md:grid-cols-[minmax(0,1.4fr)_120px_auto_auto]">
+              <CompactSelect
+                block
+                size="lg"
+                variant="input"
+                value={row.system_id}
+                onChange={(e) => updateRelation(index, 'system_id', e.target.value)}
+              >
                 <option value="">选择系统</option>
                 {systems.map((item) => <option key={item.id} value={item.id}>{item.system_name}</option>)}
               </CompactSelect>
               <input
-                className="input"
+                className={INPUT_CLS}
                 placeholder="端口（可选）"
                 value={row.port}
                 onChange={(e) => updateRelation(index, 'port', e.target.value)}
               />
-              <label className="flex items-center gap-1 text-xs text-muted-foreground">
+              <label className="flex items-center gap-2 text-xs text-muted-foreground">
                 <input
                   type="checkbox"
                   checked={Boolean(row.is_primary)}
@@ -288,97 +333,98 @@ export default function AssetEntryV7() {
             </div>
           ))}
         </div>
-      </Card>
+      </Section>
 
-      <Card className="mt-4">
-        <div className="text-sm font-medium">标签</div>
-        <div className="mt-3 flex flex-wrap gap-2">
-          {riskTags.map((tag) => (
-            <button
-              key={tag.id}
-              type="button"
-              onClick={() => toggleTag(tag.tag_code)}
-              className={`rounded-full border px-3 py-1 text-xs ${
-                selectedTags.includes(tag.tag_code) ? 'border-brand bg-brand/10 text-brand' : 'border-border text-muted-foreground'
-              }`}
-            >
-              风险：{tag.tag_name}
-            </button>
-          ))}
-          {subtypeTags.map((tag) => (
-            <button
-              key={tag.id}
-              type="button"
-              onClick={() => toggleTag(tag.tag_code)}
-              className={`rounded-full border px-3 py-1 text-xs ${
-                selectedTags.includes(tag.tag_code) ? 'border-brand bg-brand/10 text-brand' : 'border-border text-muted-foreground'
-              }`}
-            >
-              {tag.tag_name}
-            </button>
-          ))}
-        </div>
-      </Card>
+      <Section title="标签">
+        {riskTags.length === 0 && subtypeTags.length === 0 ? (
+          <div className="text-xs text-muted-foreground">暂无可用标签</div>
+        ) : (
+          <div className="flex flex-wrap gap-2">
+            {riskTags.map((tag) => (
+              <button
+                key={tag.id}
+                type="button"
+                onClick={() => toggleTag(tag.tag_code)}
+                className={`rounded-full border px-3 py-1.5 text-xs transition ${
+                  selectedTags.includes(tag.tag_code) ? 'border-brand bg-brand/10 text-brand' : 'border-border text-muted-foreground hover:border-brand/40'
+                }`}
+              >
+                风险：{tag.tag_name}
+              </button>
+            ))}
+            {subtypeTags.map((tag) => (
+              <button
+                key={tag.id}
+                type="button"
+                onClick={() => toggleTag(tag.tag_code)}
+                className={`rounded-full border px-3 py-1.5 text-xs transition ${
+                  selectedTags.includes(tag.tag_code) ? 'border-brand bg-brand/10 text-brand' : 'border-border text-muted-foreground hover:border-brand/40'
+                }`}
+              >
+                {tag.tag_name}
+              </button>
+            ))}
+          </div>
+        )}
+      </Section>
 
-      <Card className="mt-4">
-        <div className="text-sm font-medium">运维与责任</div>
-        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+      <Section title="运维与责任">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           <Field label="责任人">
-            <input className="input" value={form.app_ops_owner} onChange={(e) => setField('app_ops_owner', e.target.value)} />
+            <input className={INPUT_CLS} value={form.app_ops_owner} onChange={(e) => setField('app_ops_owner', e.target.value)} />
           </Field>
           <Field label="责任人电话">
-            <input className="input" value={form.app_ops_owner_phone} onChange={(e) => setField('app_ops_owner_phone', e.target.value)} />
+            <input className={INPUT_CLS} value={form.app_ops_owner_phone} onChange={(e) => setField('app_ops_owner_phone', e.target.value)} />
           </Field>
           <Field label="安全责任人">
-            <input className="input" value={form.security_owner} onChange={(e) => setField('security_owner', e.target.value)} />
+            <input className={INPUT_CLS} value={form.security_owner} onChange={(e) => setField('security_owner', e.target.value)} />
           </Field>
           <Field label="安全责任人电话">
-            <input className="input" value={form.security_owner_phone} onChange={(e) => setField('security_owner_phone', e.target.value)} />
+            <input className={INPUT_CLS} value={form.security_owner_phone} onChange={(e) => setField('security_owner_phone', e.target.value)} />
           </Field>
           <Field label="业务负责人">
-            <input className="input" value={form.biz_owner} onChange={(e) => setField('biz_owner', e.target.value)} />
+            <input className={INPUT_CLS} value={form.biz_owner} onChange={(e) => setField('biz_owner', e.target.value)} />
           </Field>
           <Field label="运维负责人">
-            <input className="input" value={form.ops_owner} onChange={(e) => setField('ops_owner', e.target.value)} />
+            <input className={INPUT_CLS} value={form.ops_owner} onChange={(e) => setField('ops_owner', e.target.value)} />
           </Field>
         </div>
-      </Card>
+      </Section>
 
-      <Card className="mt-4">
-        <div className="text-sm font-medium">技术属性与硬件</div>
-        <div className="mt-3 grid grid-cols-1 gap-3 md:grid-cols-3">
+      <Section title="技术属性与硬件">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           <Field label="操作系统">
-            <input className="input" value={form.os_name} onChange={(e) => setField('os_name', e.target.value)} />
+            <input className={INPUT_CLS} value={form.os_name} onChange={(e) => setField('os_name', e.target.value)} />
           </Field>
           <Field label="数据库">
-            <input className="input" value={form.database_name} onChange={(e) => setField('database_name', e.target.value)} />
+            <input className={INPUT_CLS} value={form.database_name} onChange={(e) => setField('database_name', e.target.value)} />
           </Field>
           <Field label="设备厂商">
-            <input className="input" value={form.device_vendor} onChange={(e) => setField('device_vendor', e.target.value)} />
+            <input className={INPUT_CLS} value={form.device_vendor} onChange={(e) => setField('device_vendor', e.target.value)} />
           </Field>
           <Field label="设备型号">
-            <input className="input" value={form.device_model} onChange={(e) => setField('device_model', e.target.value)} />
+            <input className={INPUT_CLS} value={form.device_model} onChange={(e) => setField('device_model', e.target.value)} />
           </Field>
           <Field label="APP 名称">
-            <input className="input" value={form.app_name} onChange={(e) => setField('app_name', e.target.value)} />
+            <input className={INPUT_CLS} value={form.app_name} onChange={(e) => setField('app_name', e.target.value)} />
           </Field>
           <Field label="Web 应用">
-            <input className="input" value={form.web_app} onChange={(e) => setField('web_app', e.target.value)} />
+            <input className={INPUT_CLS} value={form.web_app} onChange={(e) => setField('web_app', e.target.value)} />
           </Field>
           <Field label="前端地址">
-            <input className="input" value={form.frontend_url} onChange={(e) => setField('frontend_url', e.target.value)} />
+            <input className={INPUT_CLS} value={form.frontend_url} onChange={(e) => setField('frontend_url', e.target.value)} />
           </Field>
           <Field label="后端地址">
-            <input className="input" value={form.backend_url} onChange={(e) => setField('backend_url', e.target.value)} />
+            <input className={INPUT_CLS} value={form.backend_url} onChange={(e) => setField('backend_url', e.target.value)} />
           </Field>
-          <Field label="备注" className="md:col-span-3">
-            <textarea className="input" rows={2} maxLength={500} value={form.remark} onChange={(e) => setField('remark', e.target.value)} />
+          <Field label="备注" className="md:col-span-2 xl:col-span-3">
+            <textarea className="input-base min-h-[88px]" rows={3} maxLength={500} value={form.remark} onChange={(e) => setField('remark', e.target.value)} />
           </Field>
         </div>
-      </Card>
+      </Section>
 
-      <div className="mt-4 flex justify-end gap-2">
-        <button type="button" className="btn-secondary btn-sm" onClick={() => navigate(-1)}>取消</button>
+      <div className="mt-4 flex justify-end gap-2 pb-2">
+        <button type="button" className="btn-secondary btn-sm" onClick={() => navigate('/assets/center')}>取消</button>
         <button type="button" className="btn-primary btn-sm" onClick={submit} disabled={submitting}>
           {mode === 'edit' ? '保存' : '提交入库'}
         </button>

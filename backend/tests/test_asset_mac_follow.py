@@ -282,12 +282,13 @@ def test_surface_without_mac_enters_pool_after_mac_added(db):
     key = "FY:fy-k"
     _DB.add(StdAssetSurface(
         source_code="FY", source_id="fy-k", device_id=1, surface_kind="ip",
-        ip="10.10.0.11", extra={"mac": ""},
+        ip="10.10.0.11", mac="", extra={"mac": ""},
     ))
     _DB.commit()
     assert key not in _pool_keys()
 
     row = _DB.query(StdAssetSurface).filter_by(source_code="FY", source_id="fy-k").one()
+    row.mac = "AA:BB:CC:DD:EE:92"
     row.extra = {"mac": "AA:BB:CC:DD:EE:92"}
     _DB.commit()
     assert key in _pool_keys()
