@@ -122,6 +122,7 @@ export const assetV7Api = {
   createSegment: (body) => request('/asset/v7/segments', { method: 'POST', body }),
   updateSegment: (id, body) => request(`/asset/v7/segments/${id}`, { method: 'PUT', body }),
   deleteSegment: (id) => request(`/asset/v7/segments/${id}`, { method: 'DELETE' }),
+  segmentDeptByIp: (ip) => request(`/asset/v7/segments/dept-by-ip${buildQuery({ ip })}`),
   linkage: (ip) => request(`/asset/v7/linkage/ledger${buildQuery({ ip })}`),
 
   // 批量导入中心

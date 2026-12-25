@@ -48,7 +48,7 @@ function Section({ title, extra, children }) {
   )
 }
 
-export default function AssetEntryV7() {
+export default function AssetEntryV7({ embedded = false }) {
   const navigate = useNavigate()
   const [params] = useSearchParams()
   const mode = params.get('mode') || 'new'
@@ -125,13 +125,20 @@ export default function AssetEntryV7() {
           is_primary: item.is_primary,
         })))
         setSelectedTags((detail.tags || []).map((item) => item.tag_code))
+      } else {
+        // 同路由只改查询参数时组件不会卸载；从编辑/认领切回新建，或换一条认领，都要重填表单
+        setForm({
+          ...EMPTY_FORM, ip: prefillIp, asset_name: prefillName, mac: prefillMac, category_l1: prefillCategory,
+        })
+        setRelations([])
+        setSelectedTags([])
       }
     } catch (e) {
       setError(e.message || '加载失败')
     } finally {
       setLoading(false)
     }
-  }, [mode, assetCode])
+  }, [mode, assetCode, claimKey, prefillIp, prefillName, prefillMac, prefillCategory])
 
   useEffect(() => { loadMeta() }, [loadMeta])
 
@@ -199,10 +206,12 @@ export default function AssetEntryV7() {
   }, [form, relations, selectedTags, claimKey, mode, assetCode, navigate])
 
   if (error) {
-    return <PageContainer><ErrorState description={error} onRetry={loadMeta} /></PageContainer>
+    const body = <ErrorState description={error} onRetry={loadMeta} />
+    return embedded ? body : <PageContainer>{body}</PageContainer>
   }
   if (loading) {
-    return <PageContainer><Skeleton lines={10} className="mt-4" /></PageContainer>
+    const body = <Skeleton lines={10} className="mt-4" />
+    return embedded ? body : <PageContainer>{body}</PageContainer>
   }
 
   const pageTitle = mode === 'edit' ? '编辑资产' : '资产录入'
@@ -211,24 +220,25 @@ export default function AssetEntryV7() {
     : claimKey
       ? `认领登记：${claimKey}`
       : '提交后为流转中，确认后入库，计入资产信息总览'
-
-  return (
-    <PageContainer>
-      <PageHeader
-        title={pageTitle}
-        extra={<span className="text-xs text-muted-foreground">{modeTip}</span>}
-        actions={
-          <>
-            <button type="button" className="btn-secondary btn-sm" onClick={() => navigate('/assets/center')}>
-              <ArrowLeft className="mr-1 h-4 w-4" /> 返回总览
-            </button>
-            <button type="button" className="btn-primary btn-sm" onClick={submit} disabled={submitting}>
-              {mode === 'edit' ? <Save className="mr-1 h-4 w-4" /> : <Send className="mr-1 h-4 w-4" />}
-              {mode === 'edit' ? '保存' : '提交入库'}
-            </button>
-          </>
-        }
-      />
+  const actions = (
+    <>
+      <button type="button" className="btn-secondary btn-sm" onClick={() => navigate('/assets/center')}>
+        <ArrowLeft className="mr-1 h-4 w-4" /> 返回总览
+      </button>
+      <button type="button" className="btn-primary btn-sm" onClick={submit} disabled={submitting}>
+        {mode === 'edit' ? <Save className="mr-1 h-4 w-4" /> : <Send className="mr-1 h-4 w-4" />}
+        {mode === 'edit' ? '保存' : '提交入库'}
+      </button>
+    </>
+  )
+  const body = (
+    <>
+      {embedded && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">{modeTip}</span>
+          <div className="flex flex-wrap items-center gap-2">{actions}</div>
+        </div>
+      )}
 
       <Section title="基础信息">
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
@@ -439,6 +449,18 @@ export default function AssetEntryV7() {
           {mode === 'edit' ? '保存' : '提交入库'}
         </button>
       </div>
+    </>
+  )
+
+  if (embedded) return body
+  return (
+    <PageContainer>
+      <PageHeader
+        title={pageTitle}
+        extra={<span className="text-xs text-muted-foreground">{modeTip}</span>}
+        actions={actions}
+      />
+      {body}
     </PageContainer>
   )
 }

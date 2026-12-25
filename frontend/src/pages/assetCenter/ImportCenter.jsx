@@ -42,7 +42,7 @@ const ORG_ERROR_LABELS = {
   DISABLED: '对应的组织节点已停用',
 }
 
-export default function ImportCenter() {
+export default function ImportCenter({ embedded = false }) {
   const canImport = hasPermission('asset_list', 'edit')
   const [templates, setTemplates] = useState([])
   const [templateCode, setTemplateCode] = useState('')
@@ -311,25 +311,28 @@ export default function ImportCenter() {
   const detectionEntries = useMemo(() => Object.entries(batch?.detection || {}), [batch])
 
   if (error && !templates.length) {
-    return <PageContainer><ErrorState description={error} onRetry={() => { setError(''); loadTemplates(); loadHistory() }} /></PageContainer>
+    const body = <ErrorState description={error} onRetry={() => { setError(''); loadTemplates(); loadHistory() }} />
+    return embedded ? body : <PageContainer>{body}</PageContainer>
   }
 
-  return (
-    <PageContainer>
-      <PageHeader
-        title="批量导入中心"
-        extra={<span className="text-xs text-muted-foreground">业务方维护的 Excel 可直接上传：自动识别工作表与列名 · 上传校验 → 确认写入</span>}
-        actions={
-          <button
-            type="button"
-            className="btn-secondary btn-sm"
-            onClick={() => { loadTemplates(); loadHistory() }}
-            disabled={loading}
-          >
-            <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
-          </button>
-        }
-      />
+  const refreshButton = (
+    <button
+      type="button"
+      className="btn-secondary btn-sm"
+      onClick={() => { loadTemplates(); loadHistory() }}
+      disabled={loading}
+    >
+      <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
+    </button>
+  )
+  const body = (
+    <>
+      {embedded && (
+        <div className="mb-4 flex flex-wrap items-center justify-between gap-2">
+          <span className="text-xs text-muted-foreground">业务方维护的 Excel 可直接上传：自动识别工作表与列名 · 上传校验 → 确认写入</span>
+          {refreshButton}
+        </div>
+      )}
 
       <Card className="mt-4">
         <div className="flex flex-wrap items-end gap-3">
@@ -565,6 +568,18 @@ export default function ImportCenter() {
           onPageSizeChange={() => setHistoryPage(1)}
         />
       </Card>
+    </>
+  )
+
+  if (embedded) return body
+  return (
+    <PageContainer>
+      <PageHeader
+        title="批量导入中心"
+        extra={<span className="text-xs text-muted-foreground">业务方维护的 Excel 可直接上传：自动识别工作表与列名 · 上传校验 → 确认写入</span>}
+        actions={refreshButton}
+      />
+      {body}
     </PageContainer>
   )
 }

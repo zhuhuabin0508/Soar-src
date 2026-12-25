@@ -58,16 +58,14 @@ import AssetDiscoveryCenter from './pages/assetCenter/AssetDiscoveryCenter'
 import AssetProtection from './pages/assetCenter/AssetProtection'
 import AssetExposure from './pages/assetCenter/AssetExposure'
 import AssetRelations from './pages/assetCenter/AssetRelations'
-import AssetEntry from './pages/assetCenter/AssetEntry'
 import IpAllocation from './pages/assetCenter/IpAllocation'
 import AssetLedger from './pages/assetCenter/AssetLedger'
-import AssetEntryV7 from './pages/assetCenter/AssetEntryV7'
+import AssetEntryHub from './pages/assetCenter/AssetEntryHub'
 import InboundOrders from './pages/assetCenter/InboundOrders'
 import OutboundOrders from './pages/assetCenter/OutboundOrders'
 import AssetTags from './pages/assetCenter/AssetTags'
 import BusinessSystems from './pages/assetCenter/BusinessSystems'
 import AssetTrend from './pages/assetCenter/AssetTrend'
-import ImportCenter from './pages/assetCenter/ImportCenter'
 import IpLibrary from './pages/IpLibrary'
 import DutyMemberManagement from './pages/DutyMemberManagement'
 import DutySchedule from './pages/DutySchedule'
@@ -206,16 +204,16 @@ const router = createBrowserRouter([
           { path: '/assets/center/protection', element: <RequirePermission perm={['asset_list', 'view']} label="安全防护"><AssetProtection /></RequirePermission> },
           { path: '/assets/center/exposure', element: <RequirePermission perm={['asset_discovery', 'view']} label="暴露面测绘"><AssetExposure /></RequirePermission> },
           { path: '/assets/center/relations', element: <RequirePermission perm={['asset_list', 'view']} label="资产关联分析"><AssetRelations /></RequirePermission> },
-          { path: '/assets/center/entry', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntry /></RequirePermission> },
+          { path: '/assets/center/entry', element: <Navigate to="/assets/center/entry-v7" replace /> },
           { path: '/assets/center/ip-allocation', element: <RequirePermission perm={['asset_list', 'view']} label="IP段配发"><IpAllocation /></RequirePermission> },
           { path: '/assets/center/ledger', element: <LedgerToOverviewRedirect /> },
-          { path: '/assets/center/entry-v7', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntryV7 /></RequirePermission> },
+          { path: '/assets/center/entry-v7', element: <RequirePermission perm={['asset_list', 'view']} label="资产录入"><AssetEntryHub /></RequirePermission> },
           { path: '/assets/center/inbound', element: <RequirePermission perm={['asset_list', 'view']} label="入库确认"><InboundOrders /></RequirePermission> },
           { path: '/assets/center/outbound', element: <RequirePermission perm={['asset_list', 'view']} label="退库管理"><OutboundOrders /></RequirePermission> },
           { path: '/assets/center/tags', element: <RequirePermission perm={['asset_list', 'view']} label="分类标签"><AssetTags /></RequirePermission> },
           { path: '/assets/center/systems', element: <RequirePermission perm={['asset_list', 'view']} label="信息系统管理"><BusinessSystems /></RequirePermission> },
           { path: '/assets/center/trend', element: <RequirePermission perm={['asset_overview', 'view']} label="资产趋势看板"><AssetTrend /></RequirePermission> },
-          { path: '/assets/center/import', element: <RequirePermission perm={['asset_list', 'view']} label="批量导入中心"><ImportCenter /></RequirePermission> },
+          { path: '/assets/center/import', element: <Navigate to="/assets/center/entry-v7?tab=import" replace /> },
           { path: '/assets/department', element: <RequirePermission perm={['asset_department', 'view']} label="部门资产"><DepartmentAssets /></RequirePermission> },
           { path: '/assets/templates', element: <RequirePermission perm={['asset_templates', 'view']} label="类型模板"><AssetTemplates /></RequirePermission> },
           { path: '/assets/discovery', element: <RequirePermission perm={['asset_discovery', 'view']} label="资产发现"><GovCloudAssets /></RequirePermission> },

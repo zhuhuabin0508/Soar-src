@@ -27,6 +27,7 @@ from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
 from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
+from app.models.asset import Asset
 from app.models.asset_v7 import (
     ApiAsset,
     AssetDiscoveryLink,
@@ -42,6 +43,7 @@ from app.models.asset_v7 import (
     ServerRoom,
 )
 from app.models.department_asset import DepartmentAsset
+from app.models.org_node import OrgNode
 from app.models.user import User
 
 router = APIRouter(
@@ -879,7 +881,7 @@ class SegmentIn(BaseModel):
     org_node_id: int | None = None
     vlan: str | None = Field(None, max_length=16)
     gateway: str | None = Field(None, max_length=64)
-    system_ids: list[int] = Field(default_factory=list)
+    system_ids: list[int] | None = None
     remark: str | None = Field(None, max_length=500)
     version: int | None = None
 
@@ -894,28 +896,51 @@ def _normalize_cidr(raw: str) -> str:
 @router.get("/segments", dependencies=[Depends(require_permission("asset_list", "view"))])
 def list_segments(
     segment_type: str | None = Query(None),
-    keyword: str = Query("", max_length=64),
+    keyword: str = Query("", max_length=128),
+    bind_status: str | None = Query(None),
     page: int = Query(1, ge=1),
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    """网段列表（安全域 / 业务域）。"""
+    """网段列表。VDC 安全域一行一条 CIDR，并带上绑定部门和原始单位。"""
     query = db.query(NetworkSegment).filter(NetworkSegment.status == "ACTIVE")
+    summary_query = db.query(NetworkSegment).filter(NetworkSegment.status == "ACTIVE")
     if segment_type:
-        query = query.filter(NetworkSegment.segment_type == segment_type.upper())
+        type_code = segment_type.upper()
+        query = query.filter(NetworkSegment.segment_type == type_code)
+        summary_query = summary_query.filter(NetworkSegment.segment_type == type_code)
+    if bind_status:
+        status_key = bind_status.strip().lower()
+        if status_key not in {"bound", "unbound"}:
+            raise _err(422, "绑定状态不合法")
+        if status_key == "bound":
+            query = query.filter(NetworkSegment.org_node_id.isnot(None))
+        else:
+            query = query.filter(NetworkSegment.org_node_id.is_(None))
     if keyword:
         like = f"%{keyword.strip()}%"
-        query = query.filter(
-            or_(NetworkSegment.segment_name.ilike(like), NetworkSegment.cidr.ilike(like))
-        )
+        vdc_cidrs = [
+            cidr for cidr, extra in _vdc_extra_by_cidr(db).items()
+            if keyword.strip().lower() in " ".join(extra.values()).lower() or keyword.strip().lower() in cidr.lower()
+        ]
+        org_ids = [
+            node_id for node_id, in db.query(OrgNode.id).filter(OrgNode.name.ilike(like)).all()
+        ]
+        filters = [NetworkSegment.segment_name.ilike(like), NetworkSegment.cidr.ilike(like)]
+        if vdc_cidrs:
+            filters.append(NetworkSegment.cidr.in_(vdc_cidrs))
+        if org_ids:
+            filters.append(NetworkSegment.org_node_id.in_(org_ids))
+        query = query.filter(or_(*filters))
     total = query.order_by(None).count()
     rows = (
-        query.order_by(NetworkSegment.id.desc())
+        query.order_by(NetworkSegment.org_node_id.is_(None).desc(), NetworkSegment.cidr, NetworkSegment.id)
         .offset((page - 1) * page_size)
         .limit(page_size)
         .all()
     )
     org_names = org_name_map(db, [r.org_node_id for r in rows])
+    vdc_extra = _vdc_extra_by_cidr(db, [r.cidr for r in rows])
     system_map: dict[int, list[str]] = {}
     if rows:
         rels = (
@@ -926,6 +951,8 @@ def list_segments(
         )
         for segment_id, name in rels:
             system_map.setdefault(int(segment_id), []).append(name)
+    summary_total = summary_query.order_by(None).count()
+    summary_bound = summary_query.filter(NetworkSegment.org_node_id.isnot(None)).order_by(None).count()
     return {
         "items": [
             {
@@ -937,10 +964,17 @@ def list_segments(
                 "cidr": r.cidr,
                 "org_node_id": r.org_node_id,
                 "org_name": org_names.get(int(r.org_node_id)) if r.org_node_id else None,
+                "bind_status": "bound" if r.org_node_id else "unbound",
+                "bind_status_name": "已绑定" if r.org_node_id else "未绑定",
+                "level1_unit": (vdc_extra.get(r.cidr) or {}).get("level1_unit") or "",
+                "level2_unit": (vdc_extra.get(r.cidr) or {}).get("level2_unit") or "",
+                "level3_unit": (vdc_extra.get(r.cidr) or {}).get("level3_unit") or "",
+                "business_system": (vdc_extra.get(r.cidr) or {}).get("business_system") or "",
                 "vlan": r.vlan,
                 "gateway": r.gateway,
                 "systems": system_map.get(int(r.id), []),
                 "source": r.source,
+                "remark": r.remark,
                 "version": r.version,
             }
             for r in rows
@@ -948,6 +982,11 @@ def list_segments(
         "total": total,
         "page": page,
         "size": page_size,
+        "summary": {
+            "total": summary_total,
+            "bound": summary_bound,
+            "unbound": summary_total - summary_bound,
+        },
     }
 
 
@@ -962,6 +1001,7 @@ def create_segment(
     if segment_type not in SEGMENT_TYPE_LABELS:
         raise _err(422, "网段类型不合法")
     cidr = _normalize_cidr(body.cidr)
+    _ensure_org_node(db, body.org_node_id)
     _ensure_no_overlap(db, segment_type, cidr)
     segment = NetworkSegment(
         segment_name=body.segment_name,
@@ -979,7 +1019,7 @@ def create_segment(
     )
     db.add(segment)
     db.flush()
-    _sync_segment_systems(db, segment.id, body.system_ids, current)
+    _sync_segment_systems(db, segment.id, body.system_ids or [], current)
     _audit(db, current, "create", "network_segment", str(segment.id), {"cidr": cidr})
     db.commit()
     return {"id": segment.id}
@@ -999,17 +1039,26 @@ def update_segment(
         raise _err(409, "数据已被其他操作修改，请刷新")
     cidr = _normalize_cidr(body.cidr)
     segment_type = body.segment_type.upper()
+    if segment_type not in SEGMENT_TYPE_LABELS:
+        raise _err(422, "网段类型不合法")
+    _ensure_org_node(db, body.org_node_id)
     _ensure_no_overlap(db, segment_type, cidr, exclude_id=segment_id)
+    fields_set = body.model_fields_set
     segment.segment_name = body.segment_name
     segment.segment_type = segment_type
     segment.cidr = cidr
     segment.org_node_id = body.org_node_id
-    segment.vlan = _clean(body.vlan)
-    segment.gateway = _clean(body.gateway)
-    segment.remark = _clean(body.remark)
+    # 页面维护绑定部门时不会带回 vlan / 网关 / 关联系统；未提交的字段保持原值
+    if "vlan" in fields_set:
+        segment.vlan = _clean(body.vlan)
+    if "gateway" in fields_set:
+        segment.gateway = _clean(body.gateway)
+    if "remark" in fields_set:
+        segment.remark = _clean(body.remark)
     segment.version = int(segment.version or 1) + 1
     segment.updated_by = current.id
-    _sync_segment_systems(db, segment.id, body.system_ids, current)
+    if "system_ids" in fields_set and body.system_ids is not None:
+        _sync_segment_systems(db, segment.id, body.system_ids, current)
     _audit(db, current, "update", "network_segment", str(segment.id), {"cidr": cidr})
     db.commit()
     return {"id": segment.id, "version": segment.version}
@@ -1033,6 +1082,47 @@ def delete_segment(
     _audit(db, current, "delete", "network_segment", str(segment.id), {})
     db.commit()
     return {"ok": True}
+
+
+def _join_unique(values: list[str]) -> str:
+    seen: list[str] = []
+    for value in values:
+        text = str(value or "").strip()
+        if text and text not in seen:
+            seen.append(text)
+    return " / ".join(seen)
+
+
+def _vdc_extra_by_cidr(db: Session, cidrs: list[str] | None = None) -> dict[str, dict[str, str]]:
+    """按 CIDR 汇总 VDC 原始行里的单位和业务系统，供网段列表对照。"""
+    query = db.query(Asset.identifier, Asset.extra_fields).filter(Asset.type_code == "vdc")
+    if cidrs is not None:
+        if not cidrs:
+            return {}
+        query = query.filter(Asset.identifier.in_(cidrs))
+    grouped: dict[str, dict[str, list[str]]] = {}
+    for identifier, extra in query.all():
+        cidr = str(identifier or "").strip()
+        if not cidr:
+            continue
+        data = extra if isinstance(extra, dict) else {}
+        bucket = grouped.setdefault(cidr, {
+            "level1_unit": [], "level2_unit": [], "level3_unit": [], "business_system": [],
+        })
+        for key in bucket:
+            bucket[key].append(str(data.get(key) or ""))
+    return {
+        cidr: {key: _join_unique(values) for key, values in fields.items()}
+        for cidr, fields in grouped.items()
+    }
+
+
+def _ensure_org_node(db: Session, org_node_id: int | None) -> None:
+    if org_node_id is None:
+        return
+    node = db.query(OrgNode).filter(OrgNode.id == org_node_id, OrgNode.status == "active").first()
+    if node is None:
+        raise _err(422, "所属部门不存在或已停用")
 
 
 def _ensure_no_overlap(db: Session, segment_type: str, cidr: str, exclude_id: int | None = None) -> None:
