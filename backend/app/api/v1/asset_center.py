@@ -26,6 +26,7 @@ from pydantic import BaseModel, Field
 from sqlalchemy import Text, case, cast, distinct, func, literal, or_, select, text, tuple_, union_all
 from sqlalchemy.orm import Session
 
+from app.core.asset_cleaners import clean_ip, clean_mac, os_legacy
 from app.core.data_access import resolve_write_org_node
 from app.core.timezone import to_beijing_iso
 from app.database import SessionLocal, get_db
@@ -459,54 +460,18 @@ _MAC_CLEAN_RE = re.compile(r"[^0-9A-Fa-f]")
 
 
 def _normalize_mac(raw) -> str:
-    """MAC 归一：统一成 AA:BB:CC:DD:EE:FF；拒绝零 MAC、广播 MAC、组播 MAC。"""
-    value = str(raw or "").strip()
-    if not value:
-        return ""
-    hexs = _MAC_CLEAN_RE.sub("", value).upper()
-    if len(hexs) != 12:
-        return value
-    if hexs in {"000000000000", "FFFFFFFFFFFF"}:
-        return ""
-    if int(hexs[0:2], 16) & 1:
-        return ""
-    return ":".join(hexs[i:i + 2] for i in range(0, 12, 2))
-
+    """MAC 归一（委托公共规则库 asset_cleaners，语义保持不变）。"""
+    return clean_mac(raw)
 
 
 def _normalize_os(raw) -> str:
-    """操作系统归一：把各源不同的写法收敛到统一枚举，识别不了的原样返回。"""
-    value = str(raw or "").strip()
-    if not value:
-        return ""
-    low = value.lower()
-    if low in _OS_PLACEHOLDERS:
-        return "其他"
-    for key, label in _OS_RULES:
-        if key in low:
-            return label
-    if low in {"win", "win32", "win64"} or low.startswith("win "):
-        return "Windows"
-    return value
+    """操作系统归一（委托公共规则库 asset_cleaners，语义保持不变）。"""
+    return os_legacy(raw)
 
 
 def _normalize_ip(raw) -> str:
-    """IP 归一：拆分逗号/分号/空格分隔的多个 IP，返回第一个合法地址或网段。"""
-    value = str(raw or "").strip()
-    if not value:
-        return ""
-    for token in _IP_SPLIT_RE.split(value):
-        token = token.strip()
-        if not token:
-            continue
-        try:
-            return str(ipaddress.ip_address(token))
-        except ValueError:
-            try:
-                return str(ipaddress.ip_network(token, strict=False))
-            except ValueError:
-                continue
-    return value
+    """IP 归一（委托公共规则库 asset_cleaners，语义保持不变）。"""
+    return clean_ip(raw)
 
 
 def _serialize_row(row: dict, claimed_ips: set[str] | None = None) -> dict:

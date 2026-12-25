@@ -36,9 +36,24 @@ from sqlalchemy import String, and_, case, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session, aliased
 
 from app.core.asset_cleaners import clean_mac
-from app.core.asset_ipv6_display import ledger_ipv6_map
-from app.core.asset_mac import MacConflict, backfill_ledger_mac, mac_candidates, select_ledger_mac
-from app.core.asset_pool_status import sync_pool_inbound_status, sync_pool_inbound_status_safely
+from app.core.vdc_segment_dept import lookup_vdc_dept
+from app.core.asset_mac import MacConflict, mac_candidates, select_ledger_mac
+from app.core.asset_pool_status import (
+    FLOW_IN_FLOW,
+    FLOW_IN_STORAGE,
+    FLOW_LABELS,
+    FLOW_OUT_OF_USE,
+    FLOW_PENDING_CLAIM,
+    KIND_DONE,
+    KIND_FILL_IPV6,
+    MATCH_KIND_LABELS,
+    NEED_CLAIM_KINDS,
+    classify_pool_record,
+    ledger_hits,
+    sync_pool_inbound_status,
+    sync_pool_inbound_status_safely,
+)
+
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context, resolve_write_org_node
 from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
@@ -89,10 +104,11 @@ CATEGORY_NAME_TO_CODE: dict[str, str] = {v: k for k, v in CATEGORY_LABELS.items(
 # 历史中文值直存时的兼容（「服务器」按 V7 归入实体服务器）
 CATEGORY_NAME_TO_CODE["服务器"] = "PHYSICAL"
 
+# 总览里的生命周期只有三种叫法：入库 / 流转中 / 退库（待认领只出现在还没写入总览的发现记录上）
 LIFECYCLE_LABELS: dict[str, str] = {
-    "PENDING_INBOUND": "待入库",
-    "IN_USE": "已入库",
-    "OUT_OF_USE": "已退库",
+    "PENDING_INBOUND": "流转中",
+    "IN_USE": "入库",
+    "OUT_OF_USE": "退库",
 }
 REVIEW_LABELS: dict[str, str] = {
     "PENDING": "待审核",
@@ -219,13 +235,34 @@ def _validate_ipv4(raw: str) -> str:
         raise _err(422, f"IP 格式不合法：{raw}") from exc
 
 
+def _validate_ipv6(raw: str | None) -> str:
+    """IPv6 只保存、只展示：多个地址用逗号分隔，格式不合法直接拒绝，不做任何换算。"""
+    if raw is None:
+        return ""
+    kept: list[str] = []
+    for token in str(raw).replace("，", ",").split(","):
+        token = token.strip().strip("[]")
+        if not token:
+            continue
+        try:
+            token = str(ipaddress.IPv6Address(token))
+        except ValueError as exc:
+            raise _err(422, f"IPv6 格式不合法：{token}") from exc
+        if token not in kept:
+            kept.append(token)
+    value = ",".join(kept)
+    if len(value) > 512:
+        raise _err(422, "IPv6 超过 512 个字符")
+    return value
+
+
 def normalize_ledger_mac(raw: str | None) -> str | None:
     """台账 MAC 统一成大写冒号格式；空值、全零、广播、组播 MAC 返回 None。"""
     return clean_mac(raw) or None
 
 
 # 终端类别：新写入一律存编码 TERMINAL；历史记录的中文类别「终端资产」「终端设备」同样按终端处理。
-# 与数据库部分唯一索引的生效条件是同一套，改这里必须同步改 security.py 的迁移。
+# 只用于认领池匹配、自动关联等按终端区分的地方；台账唯一键不再按是否终端拆分。
 TERMINAL_CATEGORY_VALUES = ("TERMINAL", "终端资产", "终端设备")
 
 
@@ -233,51 +270,57 @@ def is_terminal_category(value: str | None) -> bool:
     return (value or "").strip() in TERMINAL_CATEGORY_VALUES
 
 
-def _terminal_category_filter():
-    """台账里「终端记录」的查询条件（与 is_terminal_category 同一套口径）。"""
-    return func.trim(func.coalesce(DepartmentAsset.category_l1, "")).in_(TERMINAL_CATEGORY_VALUES)
+def _dept_ip_query(
+    db: Session, *, ip: str, org_node_id: int | None, exclude_id: int | None = None,
+):
+    """同一所属部门 + 同一 IP 的未退库记录。
+
+    与数据库部分唯一索引同口径：部门为空按 0 比较。
+    """
+    query = db.query(DepartmentAsset).filter(
+        func.coalesce(DepartmentAsset.org_node_id, 0) == (org_node_id or 0),
+        DepartmentAsset.ip == ip,
+        DepartmentAsset.lifecycle_status != "OUT_OF_USE",
+    )
+    if exclude_id:
+        query = query.filter(DepartmentAsset.id != exclude_id)
+    return query
+
+
+def find_ledger_duplicate_by_dept_ip(
+    db: Session, *, ip: str, org_node_id: int | None,
+) -> DepartmentAsset | None:
+    """导入判重：同一所属部门 + 同一内网 IP 的未退库记录，不看 MAC。"""
+    return _dept_ip_query(db, ip=ip, org_node_id=org_node_id).first()
 
 
 def find_ledger_conflict(
     db: Session,
     *,
     ip: str,
-    category_l1: str | None,
+    org_node_id: int | None,
     mac: str | None = None,
     exclude_id: int | None = None,
 ) -> DepartmentAsset | None:
     """按台账唯一键规则返回冲突的未退库记录，没有则返回 None。
 
-    与数据库部分唯一索引保持同一套规则：
-    - 非终端：未退库同一 IP 只能有一条。
-    - 终端且 MAC 有值：未退库同一 IP+MAC 只能有一条。
-    - 终端且 MAC 为空：未退库同一 IP 只能有一条 MAC 为空的记录。
+    与数据库部分唯一索引保持同一套规则（所属部门 + IP，不分终端与非终端）：
+    - MAC 有值：同一部门同一 IP 同一 MAC 只能有一条。
+    - MAC 为空：同一部门同一 IP 只能有一条 MAC 为空的记录。
     """
-    query = db.query(DepartmentAsset).filter(
-        DepartmentAsset.ip == ip,
-        DepartmentAsset.lifecycle_status != "OUT_OF_USE",
-    )
-    if exclude_id:
-        query = query.filter(DepartmentAsset.id != exclude_id)
-    if not is_terminal_category(category_l1):
-        return query.filter(~_terminal_category_filter()).first()
-    query = query.filter(_terminal_category_filter())
+    query = _dept_ip_query(db, ip=ip, org_node_id=org_node_id, exclude_id=exclude_id)
     mac_norm = normalize_ledger_mac(mac)
     if mac_norm:
         return query.filter(DepartmentAsset.mac == mac_norm).first()
-    return query.filter(or_(DepartmentAsset.mac.is_(None), DepartmentAsset.mac == "")).first()
+    return query.filter(or_(DepartmentAsset.mac.is_(None), func.trim(DepartmentAsset.mac) == "")).first()
 
 
-def ledger_conflict_message(
-    conflict: DepartmentAsset, *, category_l1: str | None, mac: str | None,
-) -> str:
+def ledger_conflict_message(conflict: DepartmentAsset, *, mac: str | None) -> str:
     """按唯一键规则给出冲突提示，``mac`` 传的是本次要写入的 MAC。"""
     label = conflict.asset_code or conflict.id
-    if is_terminal_category(category_l1):
-        if normalize_ledger_mac(mac):
-            return f"该终端 IP+MAC 已在台账中存在（{label}）"
-        return f"该 IP 已有一条 MAC 为空的终端记录（{label}）"
-    return f"该 IP 已在台账中存在（{label}）"
+    if normalize_ledger_mac(mac):
+        return f"该所属部门下此 IP + MAC 已在台账中存在（{label}）"
+    return f"该所属部门下此 IP 已有一条 MAC 为空的记录（{label}）"
 
 
 def _next_asset_code(db: Session) -> str:
@@ -338,14 +381,15 @@ def _next_system_code(db: Session) -> str:
 def _display_status(asset: DepartmentAsset, outbound_pending: bool) -> tuple[str, str]:
     """组合展示状态（V7 §6.2 表 6-3）。"""
     if asset.lifecycle_status == "OUT_OF_USE":
-        return "OUT_OF_USE", "已退库"
+        return "OUT_OF_USE", "退库"
     if asset.lifecycle_status == "PENDING_INBOUND":
+        # 待入库、退回后还没重新提交走完：都算流转中
         if asset.review_status == "REJECTED":
-            return "REJECTED", "已退回"
-        return "PENDING_INBOUND", "待入库"
+            return "REJECTED", "流转中"
+        return "PENDING_INBOUND", "流转中"
     if outbound_pending:
-        return "OUTBOUND_PENDING", "退库审批中"
-    return "IN_USE", "已入库"
+        return "OUTBOUND_PENDING", "流转中"
+    return "IN_USE", "入库"
 
 
 def _write_change(
@@ -471,7 +515,6 @@ def _serialize_asset(
     risks: dict[int, tuple[str, str]],
     sources: dict[int, set[str]],
     pending_outbound: dict[int, int],
-    ipv6: str = "",
 ) -> dict:
     """台账列表行序列化（默认 16 列 + 可选列）。"""
     status_code, status_label = _display_status(asset, int(asset.id) in pending_outbound)
@@ -484,7 +527,8 @@ def _serialize_asset(
         "asset_code": asset.asset_code,
         "asset_name": asset.asset_name,
         "ip": asset.ip,
-        "ipv6": ipv6 or "",
+        # IPv6 以台账字段为准（启动迁移回填一次，之后可在编辑页维护）
+        "ipv6": asset.ipv6 or "",
         "ip_external": asset.ip_external,
         "ip_internal": asset.ip_internal,
         "mac": asset.mac,
@@ -833,7 +877,6 @@ def list_ledger(
     risks = _risk_map(db, ids)
     sources = _link_source_map(db, ids)
     pending = _pending_outbound_map(db, ids)
-    ipv6s = ledger_ipv6_map(db, rows)
     return {
         "items": [
             _serialize_asset(
@@ -842,7 +885,6 @@ def list_ledger(
                 risks=risks,
                 sources=sources,
                 pending_outbound=pending,
-                ipv6=ipv6s.get(int(r.id), ""),
             )
             for r in rows
         ],
@@ -850,6 +892,26 @@ def list_ledger(
         "page": page,
         "size": page_size,
     }
+
+
+@router.get(
+    "/segments/dept-by-ip",
+    dependencies=[Depends(require_permission("asset_list", "view"))],
+)
+def lookup_segment_dept_by_ip(
+    ip: str = Query(..., min_length=1, max_length=64),
+    db: Session = Depends(get_db),
+) -> dict:
+    """按 IPv4 反查 VDC 安全域网段和部门（只读，用来核对绑定结果）。
+
+    ``matched`` 为 False 表示没有网段包含这个 IP；``dept_status`` 取值：
+    ``ok`` 取到唯一部门、``empty`` 命中网段但网段没有部门、``multi_dept`` 最长掩码的多条网段部门不同。
+    """
+    try:
+        ipaddress.IPv4Address(ip.strip())
+    except ValueError as exc:
+        raise _err(422, f"IPv4 格式不合法：{ip}") from exc
+    return lookup_vdc_dept(db, ip)
 
 
 @router.get("/ledger/stats", dependencies=[Depends(require_permission("asset_overview", "view"))])
@@ -996,7 +1058,6 @@ def export_ledger(
             for room in db.query(ServerRoom).filter(ServerRoom.id.in_(room_ids)).all()
         }
 
-    ipv6s = ledger_ipv6_map(db, rows)
     buffer = io.StringIO()
     buffer.write("\ufeff")
     writer = csv.writer(buffer)
@@ -1007,7 +1068,7 @@ def export_ledger(
             "asset_code": asset.asset_code or "",
             "asset_name": asset.asset_name or "",
             "ip": asset.ip or "",
-            "ipv6": ipv6s.get(int(asset.id), ""),
+            "ipv6": asset.ipv6 or "",
             "ip_external": asset.ip_external or "",
             "ip_internal": asset.ip_internal or "",
             "mac": asset.mac or "",
@@ -1065,10 +1126,7 @@ def ledger_detail(
     risks = _risk_map(db, [asset.id])
     sources = _link_source_map(db, [asset.id])
     pending = _pending_outbound_map(db, [asset.id])
-    data = _serialize_asset(
-        asset, org_names=org_names, risks=risks, sources=sources, pending_outbound=pending,
-        ipv6=ledger_ipv6_map(db, [asset]).get(int(asset.id), ""),
-    )
+    data = _serialize_asset(asset, org_names=org_names, risks=risks, sources=sources, pending_outbound=pending)
     # 概览补充完整字段
     data.update({
         "app_ops_dept": asset.app_ops_dept,
@@ -1263,6 +1321,7 @@ class AssetIn(BaseModel):
     category_l2: str | None = Field(None, max_length=64)
     ip_external: str | None = Field(None, max_length=256)
     ip_internal: str | None = Field(None, max_length=256)
+    ipv6: str | None = Field(None, max_length=512)
     mac: str | None = Field(None, max_length=32)
     deploy_env: str | None = Field("PROD", max_length=16)
     # 关联信息系统（可多条）
@@ -1426,17 +1485,20 @@ def _validate_asset_payload(
     if node is None or node.status != "active":
         raise _err(422, "所属单位已失效，请重新选择")
 
-    # 唯一键：非终端按 IP，终端按 IP+MAC（终端 MAC 为空时同一 IP 只留一条）
+    # 唯一键：所属部门 + IP（MAC 有值按 IP+MAC，MAC 为空时同一部门同一 IP 只留一条）
     mac = normalize_ledger_mac(body.mac)
     if partial and "mac" not in _provided_fields(body) and existing is not None:
         mac = existing.mac
-    conflict = find_ledger_conflict(db, ip=ip, category_l1=code, mac=mac, exclude_id=exclude_id)
+    conflict = find_ledger_conflict(
+        db, ip=ip, org_node_id=org_id, mac=mac, exclude_id=exclude_id,
+    )
     if conflict:
-        raise _err(409, ledger_conflict_message(conflict, category_l1=code, mac=mac))
+        raise _err(409, ledger_conflict_message(conflict, mac=mac))
 
     fields = {
         "asset_name": name,
         "ip": ip,
+        "ipv6": _validate_ipv6(body.ipv6),
         "org_node_id": org_id,
         "category_l1": code,
         "category_l2": _clean(body.category_l2),
@@ -1615,8 +1677,16 @@ def _apply_claim(db: Session, asset: DepartmentAsset, body: AssetIn, current: Us
     key = _clean(body.claim_key)
     if not key:
         return
+    record = _claim_pool_record(db, key)
+    if record is None:
+        raise _err(404, "这条发现记录已不在待认领池里，请刷新")
+    if (record["ip"] or "") != (asset.ip or ""):
+        raise _err(422, "登记的 IP 必须和待认领记录一致")
+    classified = classify_pool_record(db, ip=record["ip"], mac=record["mac"], ipv6=record["ipv6"])
+    if classified["kind"] == KIND_DONE:
+        raise _err(409, "这条记录已经和总览对齐，不需要认领")
     mark = _upsert_discovery_mark(db, key)
-    if mark.ledger_asset_id:
+    if mark.ledger_asset_id and mark.claim_status == "CLAIMED":
         raise _err(409, "该发现记录已登记为真资产")
     mark.claim_status = "CLAIMED"
     mark.claimed_by = mark.claimed_by or current.id
@@ -1655,22 +1725,21 @@ def _apply_claim(db: Session, asset: DepartmentAsset, body: AssetIn, current: Us
 
 
 def _auto_link_by_ip(db: Session, asset: DepartmentAsset, current: User) -> int:
-    """入库确认后建立弱关联，匹配规则与认领池判断已入库的规则相同。
+    """入库确认后建立弱关联。主机、终端、测绘 IP 用同一套规则：同一 IP 且同一真实 MAC。
 
-    非终端按 IP；终端按 IP+MAC（终端 MAC 为空时对应到同一 IP 的终端记录）。
-    命中的清洗记录逐条写 ``IP_MATCH`` 链接，返回新建链接数。
+    台账 MAC 还空着时不按 IP 把其他 MAC 的发现记录挂过来。命中的清洗记录逐条写
+    ``IP_MATCH`` 链接，返回新建链接数。
     """
+    mac = clean_mac(asset.mac or "")
+    if not mac:
+        return 0
     pool = _discovery_pool_subquery()
     # 清洗表里各来源的 MAC 写法不一，比较前统一成不带分隔符的大写形式
     pool_mac_digits = func.upper(func.replace(func.replace(func.coalesce(pool.c.mac, ""), "-", ""), ":", ""))
-    stmt = select(pool.c.source_code, pool.c.source_table, pool.c.source_id).where(pool.c.ip == asset.ip)
-    if is_terminal_category(asset.category_l1):
-        stmt = stmt.where(pool.c.asset_type == "terminal")
-        mac = normalize_ledger_mac(asset.mac)
-        if mac:
-            stmt = stmt.where(pool_mac_digits == mac.replace(":", ""))
-    else:
-        stmt = stmt.where(pool.c.asset_type != "terminal")
+    stmt = select(pool.c.source_code, pool.c.source_table, pool.c.source_id).where(
+        pool.c.ip == asset.ip,
+        pool_mac_digits == mac.replace(":", ""),
+    )
     # 同一个 IP 下可能有成千上万条来源记录，单个资产最多关联这么多条
     candidates = db.execute(stmt.order_by(pool.c.source_code, pool.c.source_id).limit(AUTO_LINK_LIMIT)).all()
 
@@ -1784,7 +1853,7 @@ def ledger_select_mac(
     asset.version = int(asset.version or 1) + 1
     asset.updated_by = current.id
     _audit(db, current, "mac_select", "department_asset", asset_code, {"mac": asset.mac, "source": source})
-    # MAC 补全后，认领池里对应的来源记录按 IP+MAC 对上台账，回写为已入库
+    # 台账的 MAC 变了：按批回写待认领池和总览的比较结果
     pool_status = sync_pool_inbound_status(db)
     db.commit()
     db.refresh(asset)
@@ -2429,19 +2498,13 @@ DISCOVERY_ASSET_TYPE_LABELS: dict[str, str] = {
     "terminal": "终端",
     "ip": "IP 资产",
 }
-DISCOVERY_CLAIM_LABELS: dict[str, str] = {
-    "UNCLAIMED": "待认领",
-    "CLAIMED": "已认领",
-    "MAC_PENDING": "待补全MAC",
-    "REGISTERED": "已入库",
-    "OUT_OF_USE": "已退库",
-}
+DISCOVERY_CLAIM_LABELS: dict[str, str] = dict(FLOW_LABELS)
+# 筛选参数沿用原来的取值；默认的「待认领」包含所有还需要认领的记录
 DISCOVERY_CLAIM_FILTERS: dict[str, str] = {
-    "unclaimed": "UNCLAIMED",
-    "claimed": "CLAIMED",
-    "mac_pending": "MAC_PENDING",
-    "registered": "REGISTERED",
-    "out_of_use": "OUT_OF_USE",
+    "unclaimed": FLOW_PENDING_CLAIM,
+    "claimed": FLOW_IN_FLOW,
+    "registered": FLOW_IN_STORAGE,
+    "out_of_use": FLOW_OUT_OF_USE,
     "all": "",
 }
 # 兼容来源编码（QT 等）与 asset_center 的完整来源名（qingteng 等）
@@ -2574,7 +2637,7 @@ def _discovery_pool_subquery():
         StdAssetHost.asset_type.label("asset_type"),
         StdAssetHost.updated_at.label("last_seen_at"),
         StdAssetHost.mac.label("mac"),
-    ).where(StdAssetHost.ip != "", _valid_mac_sql(StdAssetHost.mac))
+    ).where(StdAssetHost.ip != "", _single_ipv4_sql(StdAssetHost.ip), _valid_mac_sql(StdAssetHost.mac))
     surface = select(
         StdAssetSurface.source_code.label("source_code"),
         literal("std_asset_surface").label("source_table"),
@@ -2608,37 +2671,25 @@ def list_discovery_pool(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> dict:
-    """待认领清单（V7 API-A13）：发现池记录 + 认领/入库状态派生。"""
+    """待认领清单（V7 API-A13）：发现池记录 + 流转状态（待认领 / 流转中 / 入库 / 退库）。"""
     pool = _discovery_pool_subquery()
     key_expr = func.concat(pool.c.source_code, ":", pool.c.source_id)
     mark_alias = aliased(AssetDiscoveryMark)
     asset_alias = aliased(DepartmentAsset)
     ledger_lifecycle = asset_alias.lifecycle_status
-    ledger_active = or_(ledger_lifecycle.is_(None), ledger_lifecycle != "OUT_OF_USE")
     status_expr = case(
-        # 终端对应到台账里同一条 MAC 还空着的待补全记录：不另开一条认领，MAC 补全后变为已入库
+        # 已退库的原记录：保留对应关系，显示退库
         (
-            and_(
-                mark_alias.ledger_asset_id.is_not(None),
-                ledger_active,
-                ledger_lifecycle == "IN_USE",
-                pool.c.asset_type == "terminal",
-                func.coalesce(asset_alias.mac, "") == "",
-            ),
-            "MAC_PENDING",
+            ledger_lifecycle == "OUT_OF_USE",
+            FLOW_OUT_OF_USE,
         ),
-        (
-            and_(mark_alias.ledger_asset_id.is_not(None), ledger_active, ledger_lifecycle == "IN_USE"),
-            "REGISTERED",
-        ),
-        (
-            and_(mark_alias.ledger_asset_id.is_not(None), ledger_lifecycle == "OUT_OF_USE"),
-            "OUT_OF_USE",
-        ),
-        # 对应到还在审批中的台账记录：已认领，尚未入库
-        (mark_alias.ledger_asset_id.is_not(None), "CLAIMED"),
-        (mark_alias.claim_status == "CLAIMED", "CLAIMED"),
-        else_="UNCLAIMED",
+        # 已认领，并且对应的总览记录已入库：认领审批通过并已写入或补全总览
+        (and_(mark_alias.claim_status == "CLAIMED", ledger_lifecycle == "IN_USE"), FLOW_IN_STORAGE),
+        # 已认领、还在审批中或被退回后未重新提交走完：流转中
+        (mark_alias.claim_status == "CLAIMED", FLOW_IN_FLOW),
+        # 已命中总览，MAC、IPv6 都无需再补：入库
+        (mark_alias.match_kind == KIND_DONE, FLOW_IN_STORAGE),
+        else_=FLOW_PENDING_CLAIM,
     )
     joined = pool.outerjoin(
         mark_alias, mark_alias.discovery_key == key_expr
@@ -2658,6 +2709,8 @@ def list_discovery_pool(
         mark_alias.risk_level.label("risk_level"),
         mark_alias.owner_org_id.label("owner_org_id"),
         mark_alias.ledger_asset_id.label("ledger_asset_id"),
+        mark_alias.match_kind.label("match_kind"),
+        mark_alias.match_org_node_id.label("match_org_node_id"),
         asset_alias.asset_code.label("ledger_asset_code"),
         ledger_lifecycle.label("ledger_lifecycle_status"),
         asset_alias.review_status.label("ledger_review_status"),
@@ -2693,11 +2746,15 @@ def list_discovery_pool(
         .offset((page - 1) * page_size)
         .limit(page_size)
     ).mappings().all()
-    org_names = org_name_map(db, [r["owner_org_id"] for r in rows if r["owner_org_id"]])
+    org_names = org_name_map(
+        db,
+        [r["owner_org_id"] for r in rows if r["owner_org_id"]]
+        + [r["match_org_node_id"] for r in rows if r["match_org_node_id"]],
+    )
     items = []
     for r in rows:
-        pool_status = r["pool_status"] or "UNCLAIMED"
-        # 对应的资产被审批退回：仍是「已认领」，但页面上要和还在审批中的区分开
+        pool_status = r["pool_status"] or FLOW_PENDING_CLAIM
+        # 对应的资产被审批退回：仍是「流转中」，页面上保留「修改」入口
         rejected = r["ledger_asset_id"] is not None and r["ledger_review_status"] == "REJECTED"
         items.append({
             "discovery_key": f"{r['source_code']}:{r['source_id']}",
@@ -2719,11 +2776,18 @@ def list_discovery_pool(
             }.get(r["online_status"] or "unknown", "未知"),
             "risk_level": r["risk_level"],
             "owner_org_id": r["owner_org_id"],
+            # 归属单位：VDC 网段反查出的部门；VDC 给不出时留空，不猜
+            "vdc_org_node_id": r["match_org_node_id"],
+            "vdc_org_name": org_names.get(int(r["match_org_node_id"])) if r["match_org_node_id"] else None,
+            # 和总览的比较结果：是否还需要认领
+            "match_kind": r["match_kind"],
+            "match_kind_label": MATCH_KIND_LABELS.get(r["match_kind"], "") if r["match_kind"] else "",
+            "need_claim": r["match_kind"] in NEED_CLAIM_KINDS if r["match_kind"] else True,
             "owner_org_name": (
                 org_names.get(int(r["owner_org_id"])) if r["owner_org_id"] else None
             ),
             "pool_status": pool_status,
-            "claim_status_label": "已退回" if rejected else DISCOVERY_CLAIM_LABELS.get(pool_status, pool_status),
+            "claim_status_label": DISCOVERY_CLAIM_LABELS.get(pool_status, pool_status),
             "ledger_asset_id": r["ledger_asset_id"],
             "ledger_asset_code": r["ledger_asset_code"],
             "ledger_lifecycle_status": r["ledger_lifecycle_status"],
@@ -2735,13 +2799,114 @@ def list_discovery_pool(
 
 # ============ 发现认领 ============
 
+def _claim_pool_record(db: Session, discovery_key: str) -> dict | None:
+    """待认领池里这条发现记录的当前内容（IP、MAC、IPv6 等）；清洗表里已经没有时返回 None。"""
+    resolved = _resolve_discovery_record(db, discovery_key or "")
+    if resolved is None:
+        return None
+    if resolved["source_table"] == "std_asset_surface":
+        row = db.query(StdAssetSurface).filter(
+            StdAssetSurface.source_code == resolved["source_code"],
+            StdAssetSurface.source_id == resolved["source_record_id"],
+        ).first()
+        if row is None:
+            return None
+        return {"ip": row.ip, "mac": row.mac or "", "ipv6": row.ipv6 or "",
+                "host_name": row.hostname or "", "asset_type": "ip"}
+    row = db.query(StdAssetHost).filter(
+        StdAssetHost.source_code == resolved["source_code"],
+        StdAssetHost.source_id == resolved["source_record_id"],
+    ).first()
+    if row is None:
+        return None
+    return {"ip": row.ip, "mac": row.mac or "", "ipv6": row.ipv6 or "",
+            "host_name": row.asset_name or "", "asset_type": row.asset_type or ""}
+
+
+def _open_claim_order(
+    db: Session, mark: AssetDiscoveryMark, record: dict, current: User,
+) -> tuple[DepartmentAsset, AssetLifecycleOrder]:
+    """认领后开一张入库单：建一条待审批的占位记录，审批通过后才写入或补全总览。
+
+    占位记录不算总览数据（待入库状态）。总览里已有同一匹配键、MAC 相同的记录时
+    （补 IPv6 的情况），占位记录的 MAC 留空，避免和那条记录撞唯一键。
+    """
+    ip = record["ip"]
+    mac = clean_mac(record["mac"])
+    result = classify_pool_record(db, ip=ip, mac=record["mac"], ipv6=record["ipv6"])
+    if result["kind"] == KIND_DONE:
+        raise _err(409, "这条记录已经和总览对齐，不需要认领")
+    dept_id = result["dept_id"]
+    placeholder_mac = "" if result["kind"] == "FILL_IPV6" else mac
+    if dept_id is not None and not assert_in_scope(dept_id, resolve_org_scope(db, current)):
+        raise _err(403, "该记录归属的部门不在你的数据范围内，不能认领")
+    # 同一匹配键下已经有相同的 IP+MAC 记录在审批中：不重复开单
+    pending = (
+        db.query(DepartmentAsset)
+        .filter(
+            DepartmentAsset.ip == ip,
+            DepartmentAsset.lifecycle_status == "PENDING_INBOUND",
+            func.coalesce(DepartmentAsset.org_node_id, 0) == (dept_id or 0),
+            func.coalesce(func.trim(DepartmentAsset.mac), "") == placeholder_mac,
+        )
+        .first()
+    )
+    if pending is not None:
+        raise _err(409, "这条记录已有认领在入库确认中（{}），请等待审批结果".format(pending.asset_code or pending.id))
+
+    code = None
+    for _ in range(5):
+        candidate = _next_asset_code(db)
+        if db.query(DepartmentAsset.id).filter(DepartmentAsset.asset_code == candidate).first() is None:
+            code = candidate
+            break
+    if code is None:
+        raise _err(409, "资产编号生成冲突，请重试")
+    asset = DepartmentAsset(
+        asset_code=code,
+        asset_name=(record["host_name"] or ip)[:64],
+        ip=ip,
+        mac=placeholder_mac or None,
+        # 归属部门：VDC 反查给出的部门；给不出就空着，不猜
+        org_node_id=dept_id,
+        category_l1="TERMINAL" if record["asset_type"] == "terminal" else "UNKNOWN",
+        deploy_env="PROD",
+        lifecycle_status="PENDING_INBOUND",
+        review_status="PENDING",
+        inbound_mode="CLAIM",
+        claim_id=mark.id,
+        remark=f"认领待审批：来源记录 {mark.discovery_key}",
+        layer_business=False,
+        version=1,
+        created_by=current.id,
+        updated_by=current.id,
+    )
+    db.add(asset)
+    db.flush()
+    order = AssetLifecycleOrder(
+        order_no=_next_order_no(db, "INBOUND"),
+        order_type="INBOUND",
+        asset_id=asset.id,
+        status="PENDING",
+        applicant_id=current.id,
+        applied_at=beijing_now(),
+        version=1,
+    )
+    db.add(order)
+    db.flush()
+    return asset, order
+
+
 @router.post("/discovery/claim", dependencies=[Depends(require_permission("asset_list", "edit"))])
 def claim_discovery(
     body: ClaimIn,
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> dict:
-    """认领一条发现记录（V7 §6.1）。标记行不存在时按发现键 upsert 创建。"""
+    """认领一条发现记录：标记为已认领，并开一张入库单进入入库确认。
+
+    审批通过之前不写总览、不补 MAC、不补 IPv6。标记行不存在时按发现键 upsert 创建。
+    """
     mark = (
         db.query(AssetDiscoveryMark)
         .filter(AssetDiscoveryMark.discovery_key == body.discovery_key)
@@ -2751,33 +2916,51 @@ def claim_discovery(
     if mark is None:
         mark = _upsert_discovery_mark(db, body.discovery_key)
         before_status = mark.claim_status
-    if mark.ledger_asset_id:
+    if mark.ledger_asset_id and mark.claim_status == "CLAIMED":
+        # 已认领、在审批中的记录不重复开单；未认领的记录即使对上了总览里的原行，也要认领后才能补全
         raise _err(409, "该发现记录已登记为真资产")
     if mark.claim_status == "CLAIMED":
         raise _err(409, "该发现记录已被认领，请刷新")
     if body.version is not None and int(body.version) != int(mark.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
-    mark.claim_status = "CLAIMED"
-    mark.claimed_by = current.id
-    mark.claimed_at = beijing_now()
-    mark.version = int(mark.version or 1) + 1
-    _write_change(
-        db,
-        entity_type="CLAIM",
-        entity_id=mark.id,
-        asset_id=None,
-        change_type="STATUS",
-        field_name="claim_status",
-        before_value=before_status,
-        after_value="CLAIMED",
-        current=current,
-    )
-    _audit(db, current, "update", "asset_discovery_mark", mark.discovery_key, {"claim": "CLAIMED"})
-    db.commit()
+    record = _claim_pool_record(db, mark.discovery_key)
+    if record is None:
+        raise _err(404, "这条发现记录已不在待认领池里，请刷新")
+    try:
+        asset, order = _open_claim_order(db, mark, record, current)
+        mark.claim_status = "CLAIMED"
+        mark.claimed_by = current.id
+        mark.claimed_at = beijing_now()
+        mark.ledger_asset_id = asset.id
+        mark.registered_by = current.id
+        mark.registered_at = beijing_now()
+        mark.version = int(mark.version or 1) + 1
+        _write_change(
+            db,
+            entity_type="CLAIM",
+            entity_id=mark.id,
+            asset_id=asset.id,
+            change_type="STATUS",
+            field_name="claim_status",
+            before_value=before_status,
+            after_value="CLAIMED",
+            current=current,
+        )
+        _audit(db, current, "update", "asset_discovery_mark", mark.discovery_key,
+               {"claim": "CLAIMED", "order_no": order.order_no})
+        db.commit()
+    except ApiError:
+        db.rollback()
+        raise
+    except Exception as exc:  # noqa: BLE001
+        db.rollback()
+        raise _err(409, "认领失败：这条记录可能已有认领在审批中，请刷新后重试") from exc
     return {
         "discovery_key": mark.discovery_key,
         "claim_status": mark.claim_status,
         "version": mark.version,
+        "order_no": order.order_no,
+        "asset_code": asset.asset_code,
     }
 
 
@@ -3021,6 +3204,91 @@ def _get_order(db: Session, order_no: str, order_type: str) -> AssetLifecycleOrd
     return order
 
 
+def _apply_claim_approval(
+    db: Session, order: AssetLifecycleOrder, asset: DepartmentAsset, current: User,
+) -> dict:
+    """认领的入库单审批通过后，把这条待认领记录写入或补全总览。
+
+    匹配键仍按 VDC 规则。判断顺序：
+    1. 总览已有同匹配键、MAC 为空的记录：原行保留，把本条 MAC 补进原行，有 IPv6 且原行为空也补上。
+    2. 否则总览已有同匹配键、MAC 与本条相同的记录：只补原行空着的 IPv6。
+    3. 否则：审批中的这条记录成为总览里新的一行，写入 IP、MAC、IPv6；匹配用到了部门就写入该部门。
+
+    1、2 两种情况合并进原行：审批中的占位记录和它的入库单一并删除，
+    原行的其他人工字段不动。返回 ``{"target": 总览记录, "merged": 是否合并进原行}``。
+    """
+    mark = db.query(AssetDiscoveryMark).filter(AssetDiscoveryMark.id == asset.claim_id).first()
+    if mark is None:
+        return {"target": asset, "merged": False, "claim": False}
+    record = _claim_pool_record(db, mark.discovery_key)
+    if record is None:
+        # 清洗表里这条来源记录已经没了：没有可写入的 MAC，按普通入库处理
+        return {"target": asset, "merged": False, "claim": False}
+    ip = record["ip"]
+    mac = clean_mac(record["mac"])
+    ipv6 = record["ipv6"] or ""
+    dept_id = lookup_vdc_dept(db, ip)["org_node_id"]
+    # 锁住命中的总览记录：两条不同 MAC 同时审批时，后到的等到先到的提交后再读
+    hits = [hit for hit in ledger_hits(db, ip, dept_id, lock=True) if hit.id != asset.id]
+    empty_hits = [hit for hit in hits if not clean_mac(hit.mac or "")]
+    same_hits = [hit for hit in hits if clean_mac(hit.mac or "") == mac]
+    target = empty_hits[0] if empty_hits else (same_hits[0] if same_hits else None)
+    reason = f"认领审批通过（来源记录 {mark.discovery_key}）"
+
+    if target is None:
+        # 新写一行
+        changes = []
+        if asset.mac != mac:
+            changes.append(("mac", asset.mac, mac))
+            asset.mac = mac
+        if ipv6 and not (asset.ipv6 or ""):
+            changes.append(("ipv6", asset.ipv6, ipv6))
+            asset.ipv6 = ipv6
+        if dept_id is not None and asset.org_node_id != dept_id:
+            changes.append(("org_node_id", asset.org_node_id, dept_id))
+            asset.org_node_id = dept_id
+        for field, before, after in changes:
+            _write_change(
+                db, entity_type="ASSET", entity_id=asset.id, asset_id=asset.id,
+                change_type="UPDATE", field_name=field, before_value=before,
+                after_value=after, current=current, reason=reason,
+            )
+        return {"target": asset, "merged": False, "claim": True}
+
+    # 合并进原行：先删掉占位记录和它的入库单，再改原行，避免唯一键冲突
+    db.query(AssetSystemRel).filter(AssetSystemRel.asset_id == asset.id).delete()
+    db.query(AssetTagRel).filter(AssetTagRel.asset_id == asset.id).delete()
+    from app.models.asset_v7 import AssetApiEndpoint
+
+    db.query(AssetApiEndpoint).filter(AssetApiEndpoint.asset_id == asset.id).delete()
+    db.query(AssetDiscoveryLink).filter(AssetDiscoveryLink.asset_id == asset.id).update(
+        {AssetDiscoveryLink.asset_id: target.id}, synchronize_session=False
+    )
+    mark.ledger_asset_id = target.id
+    db.flush()
+    db.delete(order)
+    db.delete(asset)
+    db.flush()
+
+    changes = []
+    if not clean_mac(target.mac or "") and mac:
+        changes.append(("mac", target.mac, mac))
+        target.mac = mac
+    if ipv6 and not (target.ipv6 or ""):
+        changes.append(("ipv6", target.ipv6, ipv6))
+        target.ipv6 = ipv6
+    for field, before, after in changes:
+        _write_change(
+            db, entity_type="ASSET", entity_id=target.id, asset_id=target.id,
+            change_type="UPDATE", field_name=field, before_value=before,
+            after_value=after, current=current, reason=reason,
+        )
+    target.version = int(target.version or 1) + 1
+    target.updated_by = current.id
+    mark.registered_at = mark.registered_at or beijing_now()
+    return {"target": target, "merged": True, "claim": True}
+
+
 @router.post(
     "/inbound/orders/{order_no}/approve",
     dependencies=[Depends(require_permission("asset_list", "edit"))],
@@ -3031,7 +3299,11 @@ def approve_inbound(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> dict:
-    """确认入库（V7 §6.3）：订单 APPROVED、资产 IN_USE、自动匹配发现链接。"""
+    """确认入库（V7 §6.3）：入库单 APPROVED，资产 IN_USE。
+
+    认领来的入库单：审批通过后才把这条待认领记录写入或补全总览。
+    这里不再自动补 MAC：MAC、IPv6 只来自认领的那条记录；手工录入、导入的记录 MAC 空着就保持空着。
+    """
     order = _get_order(db, order_no, "INBOUND")
     if order.status != "PENDING":
         raise _err(409, "该入库单已被处理，请刷新列表")
@@ -3043,38 +3315,55 @@ def approve_inbound(
     if asset is None:
         raise _err(404, "资产不存在")
     try:
-        order.status = "APPROVED"
-        order.reviewer_id = current.id
-        order.reviewed_at = beijing_now()
-        order.review_comment = _clean(body.comment)
-        order.version = int(order.version or 1) + 1
-        asset.lifecycle_status = "IN_USE"
-        asset.review_status = "APPROVED"
-        asset.inbound_at = beijing_now()
-        asset.version = int(asset.version or 1) + 1
-        # 资产名称以人工登记的值为准，这里不改名称
-        # 按导入补 MAC 的同一套规则补 MAC（台账里没有 MAC 时）；非终端多 MAC 冲突时不自动挑
-        db.flush()
-        mac_stats = backfill_ledger_mac(db, [asset])
-        _write_change(
-            db,
-            entity_type="ASSET",
-            entity_id=asset.id,
-            asset_id=asset.id,
-            change_type="STATUS",
-            field_name="lifecycle_status",
-            before_value="PENDING_INBOUND",
-            after_value="IN_USE",
-            current=current,
-        )
-        linked = _auto_link_by_ip(db, asset, current)
-        # 台账新增了一条已入库记录：按批回写认领池的已入库状态
+        claim_result = _apply_claim_approval(db, order, asset, current)
+        target = claim_result["target"]
+        merged = claim_result["merged"]
+        linked = 0
+        if not merged:
+            order.status = "APPROVED"
+            order.reviewer_id = current.id
+            order.reviewed_at = beijing_now()
+            order.review_comment = _clean(body.comment)
+            order.version = int(order.version or 1) + 1
+            asset.lifecycle_status = "IN_USE"
+            asset.review_status = "APPROVED"
+            asset.inbound_at = beijing_now()
+            asset.version = int(asset.version or 1) + 1
+            # 资产名称以人工登记的值为准，这里不改名称
+            db.flush()
+            _write_change(
+                db,
+                entity_type="ASSET",
+                entity_id=asset.id,
+                asset_id=asset.id,
+                change_type="STATUS",
+                field_name="lifecycle_status",
+                before_value="PENDING_INBOUND",
+                after_value="IN_USE",
+                current=current,
+            )
+            linked = _auto_link_by_ip(db, asset, current)
+        else:
+            # 合并进原行的入库单已经连同占位记录一起删除，审批结论记在审计日志里
+            _write_change(
+                db,
+                entity_type="ASSET",
+                entity_id=target.id,
+                asset_id=target.id,
+                change_type="STATUS",
+                field_name="inbound_order",
+                before_value=order.order_no,
+                after_value="认领合并进原行",
+                current=current,
+            )
+        # 总览有变化：按批回写待认领池和总览的比较结果
         pool_status, pool_status_error = sync_pool_inbound_status_safely(db)
-        _audit(db, current, "update", "asset_lifecycle_order", order_no, {"action": "approve"})
+        _audit(db, current, "update", "asset_lifecycle_order", order_no,
+               {"action": "approve", "merged_into": target.asset_code if merged else None})
         db.commit()
         return {
-            "order_no": order_no, "asset_code": asset.asset_code, "linked": linked,
-            "mac": asset.mac, "mac_backfill": mac_stats,
+            "order_no": order_no, "asset_code": target.asset_code, "linked": linked,
+            "merged": merged, "mac": target.mac,
             "pool_status": pool_status, "pool_status_error": pool_status_error,
         }
     except ApiError:

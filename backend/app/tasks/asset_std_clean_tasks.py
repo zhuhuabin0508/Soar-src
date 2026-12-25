@@ -29,7 +29,6 @@ from datetime import timedelta
 from celery.exceptions import MaxRetriesExceededError, Retry
 from sqlalchemy import text
 
-from app.core.asset_mac import refresh_ledger_mac_safely
 from app.core.asset_pool_status import sync_pool_inbound_status_safely
 from app.core.asset_std_clean import (
     STD_TABLE_LABELS,
@@ -348,17 +347,14 @@ def clean_std_assets_task(self, batch_id: int, user_id: int = 0) -> dict:
         _save_batch(db, batch)
         logger.info("四张公共表清洗完成 batch=%s tables=%s skipped=%s",
                     batch_id, result["tables"], result["skipped"])
-        # 清洗结果变了：先做后续同步的 MAC 更新（跟随选定来源 / 单 MAC 更新 / 待重选），
-        # 再按批回写认领池的已入库状态；两步都在保存点里执行，失败不影响清洗结果
-        mac_refresh, mac_refresh_error = refresh_ledger_mac_safely(db)
+        # 清洗结果变了：按批回写待认领池和总览的比较结果（在保存点里执行，失败不影响清洗结果）。
+        # 清洗完成后不再自动改台账的 MAC：MAC 只在认领审批通过后写入
         pool_status, pool_error = sync_pool_inbound_status_safely(db)
-        batch.stats = {**(batch.stats or {}), "mac_refresh": mac_refresh,
-                       "mac_refresh_error": mac_refresh_error,
+        batch.stats = {**(batch.stats or {}),
                        "pool_status": pool_status, "pool_status_error": pool_error}
         _save_batch(db, batch)
         return {
             "batch_id": batch_id, "status": "success", **result,
-            "mac_refresh": mac_refresh, "mac_refresh_error": mac_refresh_error,
             "pool_status": pool_status, "pool_status_error": pool_error,
         }
     except Retry:

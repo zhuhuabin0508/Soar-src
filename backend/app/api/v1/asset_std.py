@@ -18,7 +18,7 @@ from app.core.asset_std_clean import (
 )
 from app.core.audit import get_client_ip, log_audit
 from app.database import get_db
-from app.dependencies import get_current_user, require_permission
+from app.dependencies import get_current_user, require_any_permission, require_permission
 from app.models.foeye3_host import Foeye3HostAsset
 from app.models.foeye3_service import Foeye3ServiceAsset
 from app.models.jiaotu_asset_item import JiaotuAssetItem
@@ -92,6 +92,52 @@ def _page(query, page: int, page_size: int):
     total = query.count()
     rows = query.offset((page - 1) * page_size).limit(page_size).all()
     return {"total": total, "page": page, "page_size": page_size, "items": [row.to_dict() for row in rows]}
+
+
+def _enters_flow(item: dict) -> bool:
+    """流转只收清洗后同时有单个 IPv4 和真实 MAC 的主机/终端、测绘 IP 行。"""
+    import ipaddress
+
+    from app.core.asset_cleaners import clean_mac
+
+    if "surface_kind" in item and item.get("surface_kind") != "ip":
+        return False
+    try:
+        ipaddress.IPv4Address(str(item.get("ip") or "").strip())
+    except ValueError:
+        return False
+    mac = clean_mac(item.get("mac") or "")
+    return bool(mac) and len(mac) == 17
+
+
+def _attach_flow_status(db: Session, items: list[dict]) -> None:
+    """给主机/终端、测绘 IP 行补上流转状态（待认领 / 流转中 / 入库 / 退库）。
+
+    只读认领标记表里回写的比较结果，不现算。不进入流转的行留空：
+    测绘端口行、缺 IPv4、缺真实 MAC 的行。即使标记表里还有旧记录，这些行也不展示流转状态。
+    """
+    from app.core.asset_pool_status import FLOW_LABELS, flow_status
+    from app.models.asset_v7 import AssetDiscoveryMark
+    from app.models.department_asset import DepartmentAsset
+
+    eligible = [item for item in items if _enters_flow(item)]
+    keys = {f"{item['source_code']}:{item['source_id']}" for item in eligible}
+    marks = {
+        mark.discovery_key: mark
+        for mark in db.query(AssetDiscoveryMark).filter(AssetDiscoveryMark.discovery_key.in_(keys))
+    } if keys else {}
+    ledger_ids = {mark.ledger_asset_id for mark in marks.values() if mark.ledger_asset_id}
+    lifecycles = dict(db.query(DepartmentAsset.id, DepartmentAsset.lifecycle_status).filter(
+        DepartmentAsset.id.in_(ledger_ids)
+    )) if ledger_ids else {}
+    for item in items:
+        code = ""
+        if _enters_flow(item):
+            mark = marks.get(f"{item['source_code']}:{item['source_id']}")
+            if mark is not None:
+                code = flow_status(mark.claim_status, lifecycles.get(mark.ledger_asset_id), mark.match_kind)
+        item["flow_status"] = code
+        item["flow_status_label"] = FLOW_LABELS.get(code, "")
 
 
 @router.post("/clean", status_code=202, dependencies=[Depends(require_permission("asset_list", "edit"))])
@@ -187,7 +233,7 @@ def _count(db: Session, model, condition=None) -> int:
     return query.scalar() or 0
 
 
-@router.get("/summary", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/summary", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
 def std_summary(db: Session = Depends(get_db)):
     """四张公共表行数与对应原始表行数对账。
 
@@ -221,7 +267,7 @@ def std_summary(db: Session = Depends(get_db)):
     return {"tables": tables}
 
 
-@router.get("/by-source", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/by-source", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
 def get_by_source(
     source_code: str = Query(..., min_length=1, max_length=8),
     source_id: str = Query(..., min_length=1, max_length=200),
@@ -239,9 +285,10 @@ def get_by_source(
     raise HTTPException(status_code=404, detail=f"公共表里没有 source_code={code} source_id={source_id} 的记录")
 
 
-@router.get("/hosts", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/hosts", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
 def list_hosts(
     source_code: str | None = None,
+    asset_type: str | None = None,
     ip: str | None = None,
     q: str | None = None,
     page: int = Query(1, ge=1),
@@ -251,15 +298,20 @@ def list_hosts(
     query = db.query(StdAssetHost)
     if source_code:
         query = query.filter(StdAssetHost.source_code == source_code.upper())
+    if asset_type:
+        query = query.filter(StdAssetHost.asset_type == asset_type)
     if ip:
         query = query.filter(StdAssetHost.ip == ip)
     if q:
         like = f"%{q}%"
         query = query.filter(or_(StdAssetHost.asset_name.ilike(like), StdAssetHost.ip.ilike(like), StdAssetHost.mac.ilike(like)))
-    return _page(query.order_by(StdAssetHost.id), page, page_size)
+    result = _page(query.order_by(StdAssetHost.id), page, page_size)
+    # 主机/终端行展示流转状态（不进入流转的行留空）
+    _attach_flow_status(db, result["items"])
+    return result
 
 
-@router.get("/components", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/components", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
 def list_components(
     source_code: str | None = None,
     component_kind: str | None = None,
@@ -282,7 +334,7 @@ def list_components(
     return _page(query.order_by(StdAssetComponent.id), page, page_size)
 
 
-@router.get("/items", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/items", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
 def list_items(
     source_code: str | None = None,
     item_kind: str | None = None,
@@ -305,7 +357,7 @@ def list_items(
     return _page(query.order_by(StdAssetItem.id), page, page_size)
 
 
-@router.get("/surfaces", dependencies=[Depends(require_permission("asset_list", "view"))])
+@router.get("/surfaces", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
 def list_surfaces(
     surface_kind: str | None = None,
     ip: str | None = None,
@@ -322,4 +374,7 @@ def list_surfaces(
     if q:
         like = f"%{q}%"
         query = query.filter(or_(StdAssetSurface.ip.ilike(like), StdAssetSurface.asset_name.ilike(like), StdAssetSurface.domain.ilike(like)))
-    return _page(query.order_by(StdAssetSurface.id), page, page_size)
+    result = _page(query.order_by(StdAssetSurface.id), page, page_size)
+    # 测绘 IP 行展示流转状态；端口行不进入流转，留空
+    _attach_flow_status(db, result["items"])
+    return result

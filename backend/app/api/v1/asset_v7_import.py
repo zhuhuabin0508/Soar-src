@@ -41,11 +41,9 @@ from app.api.v1.asset_v7 import (
     CATEGORY_LABELS,
     _next_asset_code,
     _next_system_code,
-    find_ledger_conflict,
+    find_ledger_duplicate_by_dept_ip,
     is_terminal_category,
-    ledger_conflict_message,
 )
-from app.core.asset_mac import backfill_ledger_mac_safely
 from app.core.asset_pool_status import sync_pool_inbound_status_safely
 from app.core.audit import log_audit
 from app.core.timezone import beijing_now, to_beijing_iso
@@ -1808,6 +1806,11 @@ def _require_system_in_file(db: Session, system_name: str, file_systems: set[str
         raise RowError("E-SYS-404", f"系统不存在：{system_name}")
 
 
+def _asset_file_key(normalized: dict) -> str:
+    """资产行在文件内的判重键：所属部门 + 内网 IP，不看 MAC。"""
+    return f"{normalized.get('org_node_id') or 0}|{normalized['ip']}"
+
+
 def _validate_row(
     db: Session, template_code: str, sheet_name: str, values: dict,
     file_systems: set[str], file_subsystems: set[tuple[str, str]],
@@ -1829,14 +1832,14 @@ def _validate_row(
             )
             return normalized, f"{normalized['system_name'].lower()}|{normalized['subsystem_name'].lower()}"
         normalized = _validate_link_ip_row(db, values, file_systems, file_subsystems, file_sub_envs, file_envs)
-        return normalized, normalized["ip"]
+        return normalized, _asset_file_key(normalized)
     if template_code == "TPL-03":
         normalized = _validate_terminal_row(db, values)
-        # 终端按 IP+MAC 区分：同一 IP 不同 MAC 是两条不同资产，不能按同文件重复处理
-        return normalized, f"{normalized['ip']}|{normalized.get('mac') or ''}"
+        # 终端同样按所属部门 + IP 判重：同一 IP 不同 MAC 的行在这里不算不同资产
+        return normalized, _asset_file_key(normalized)
     if template_code == "TPL-04":
         normalized = _validate_device_row(db, values)
-        return normalized, normalized["ip"]
+        return normalized, _asset_file_key(normalized)
     if template_code == "TPL-05":
         normalized = _validate_tpl05(db, values)
         return normalized, normalized["cidr"]
@@ -1845,7 +1848,7 @@ def _validate_row(
         return normalized, normalized["room_code"]
     if template_code == "TPL-08":
         normalized = _validate_tpl08(db, values)
-        return normalized, normalized["ip"]
+        return normalized, _asset_file_key(normalized)
     # TPL-07：模板之外多出来的列按扩展字段保存
     extra_cols = [c for c in values.keys() if c not in TPL07_COLUMNS]
     normalized = _validate_tpl07(db, values, extra_cols)
@@ -1922,21 +1925,29 @@ def _build_rows(db: Session, template_code: str, template: dict, parsed: dict[st
                             "subsystem_name": normalized.get("subsystem_name"),
                         })
                         add_result(sheet_name, row_no, values, None, "SKIPPED", "E-ASSET-MERGE",
-                                   f"与第 {first['row_no']} 行是同一个 IP，已合并到该资产（一并挂载这里的系统）")
+                                   f"与第 {first['row_no']} 行是同一个部门下的同一个 IP，已合并到该资产（一并挂载这里的系统）")
                         continue
 
-            # 同文件重复：内容完全相同按重复处理，内容不同才是错误
+            # 同文件重复：内容完全相同按重复处理，内容不同才是错误。
+            # 资产行按所属部门 + 内网 IP 判断，不看 MAC；提示里写明是哪一项重复。
             dedup_key = f"{sheet_name}|{key}"
             first = seen.get(dedup_key)
             if first is not None:
                 # 比较时不算后来合并进去的其他系统
                 comparable = lambda data: {k: v for k, v in data.items() if k != "extra_systems"}  # noqa: E731
+                first_no = first["row_no"]
+                if is_asset_row:
+                    same_text = f"与第 {first_no} 行的所属部门和内网 IP 重复"
+                    diff_text = f"与第 {first_no} 行的所属部门和内网 IP 相同，但内容不一致"
+                else:
+                    same_text = f"与第 {first_no} 行重复"
+                    diff_text = f"与第 {first_no} 行是同一条数据，但内容不一致"
                 if comparable(first["normalized"]) == comparable(normalized):
                     add_result(sheet_name, row_no, values, normalized, "DUPLICATE", "E-VAL-DUP",
-                               f"与第 {first['row_no']} 行重复", row_key=key)
+                               same_text, row_key=key)
                 else:
                     add_result(sheet_name, row_no, values, normalized, "ERROR", "E-VAL-DUP",
-                               f"与第 {first['row_no']} 行是同一条数据，但内容不一致", row_key=key)
+                               diff_text, row_key=key)
                 continue
 
             # 库内重复检查（按模板）
@@ -1976,11 +1987,11 @@ def _apply_duplicate_strategy(row_results: list[dict], strategy: str) -> dict[st
 
 def _check_db_duplicate(db: Session, template_code: str, sheet_name: str, normalized: dict) -> str | None:
     if template_code in ("TPL-03", "TPL-04", "TPL-08") or "asset_name" in normalized:
-        if find_ledger_conflict(
+        # 导入判重只看所属部门 + 内网 IP，不看 MAC：台账已有同部门同 IP 的未退库记录即重复
+        if find_ledger_duplicate_by_dept_ip(
             db,
             ip=normalized["ip"],
-            category_l1=normalized.get("category_l1"),
-            mac=normalized.get("mac"),
+            org_node_id=normalized.get("org_node_id"),
         ):
             return "E-ASSET-IP-DUP"
         if normalized.get("serial_no"):
@@ -2039,14 +2050,10 @@ def _check_db_duplicate(db: Session, template_code: str, sheet_name: str, normal
 
 def _dup_message(code: str, normalized: dict | None = None) -> str:
     if code == "E-ASSET-IP-DUP" and normalized is not None:
-        # 与台账唯一键同一套规则：非终端按 IP，终端按 IP+MAC
-        if is_terminal_category(normalized.get("category_l1")):
-            if normalized.get("mac"):
-                return "该终端 IP+MAC 在台账中已存在（非退库记录）"
-            return "该 IP 已有一条 MAC 为空的终端记录（非退库记录）"
-        return "该 IP 在台账中已存在（非退库记录）"
+        # 与导入判重同一口径：所属部门 + 内网 IP，不看 MAC
+        return f"所属部门和内网 IP 重复：该部门下 IP {normalized.get('ip') or ''} 在台账中已存在（非退库记录）"
     return {
-        "E-ASSET-IP-DUP": "该 IP 在台账中已存在（非退库记录）",
+        "E-ASSET-IP-DUP": "所属部门和内网 IP 在台账中已存在（非退库记录）",
         "E-ASSET-MERGE": "同一个 IP 合并为一项资产",
         "E-VAL-DUP": "与文件中另一行重复",
         "E-DEV-SN-DUP": "序列号已存在",
@@ -2994,12 +3001,8 @@ def confirm_import(
             row.error_code = "E-WRITE-001"
             row.error_message = f"写入失败：{exc}"[:500]
             failed += 1
-    # 这一批资产写完后统一补 MAC：只查清洗主机表；能确定的直接补上，有冲突的标成待选定
-    # 同样在保存点里执行：补 MAC 出错只回滚补 MAC 这一步，已经写入的资产照常导入
-    mac_stats, mac_error = backfill_ledger_mac_safely(
-        db, db.query(DepartmentAsset).filter(DepartmentAsset.id.in_(written_asset_ids)).all()
-    ) if written_asset_ids else ({"auto_filled": 0, "pending_select": 0, "no_candidate": 0}, "")
-    # 台账有变化：按批回写认领池的已入库状态，页面打开时不再逐条现算；
+    # 导入不自动补 MAC：MAC 空着就保持空着，等对应的待认领记录认领、审批通过后再补
+    # 台账有变化：按批回写待认领池和总览的比较结果，页面打开时不再逐条现算；
     # 回写在保存点里执行，失败不影响已经写入的资产
     pool_status, pool_status_error = sync_pool_inbound_status_safely(db)
     batch.imported_rows = imported
@@ -3007,12 +3010,11 @@ def confirm_import(
     batch.status = "COMPLETED" if failed == 0 else "COMPLETED_WITH_ERRORS"
     batch.finished_at = beijing_now()
     _audit(db, current, "import_confirm", batch_no,
-           {"imported": imported, "failed": failed, "mac": mac_stats, "mac_error": mac_error,
-            "pool_status": pool_status})
+           {"imported": imported, "failed": failed, "pool_status": pool_status})
     db.commit()
     db.refresh(batch)
     return {
-        **_serialize_batch(batch), "mac_backfill": mac_stats, "mac_backfill_error": mac_error,
+        **_serialize_batch(batch),
         "pool_status": pool_status, "pool_status_error": pool_status_error,
     }
 
@@ -3198,21 +3200,17 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
 
     资产直接写成已入库（``IN_USE`` / ``APPROVED``），不生成入库审批单，并挂载到业务系统。
     """
-    # 写入前再按唯一键校验一次（保存点内，捕获并发写入）
-    conflict = find_ledger_conflict(
+    # 写入前再判一次重（保存点内，捕获并发写入）：所属部门 + 内网 IP，不看 MAC
+    duplicate = find_ledger_duplicate_by_dept_ip(
         db,
         ip=normalized["ip"],
-        category_l1=normalized.get("category_l1"),
-        mac=normalized.get("mac"),
+        org_node_id=normalized.get("org_node_id"),
     )
-    if conflict:
+    if duplicate:
         raise RowError(
             "E-ASSET-IP-DUP",
-            ledger_conflict_message(
-                conflict,
-                category_l1=normalized.get("category_l1"),
-                mac=normalized.get("mac"),
-            ),
+            f"所属部门和内网 IP 重复：该部门下 IP {normalized['ip']} 在台账中已存在"
+            f"（{duplicate.asset_code or duplicate.id}）",
         )
     code = None
     for _ in range(5):
@@ -3226,7 +3224,7 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
     if normalized.get("terminal_user"):
         extra["terminal_user"] = normalized["terminal_user"]
     if is_terminal_category(normalized.get("category_l1")) and not normalized.get("mac"):
-        # 终端没带 MAC：按 IP 写入一条待补全记录，之后由补 MAC 或人工选定
+        # 终端没带 MAC：按 IP 直接入库，MAC 保持空着，等对应认领审批通过后再补
         extra["mac_pending"] = True
     extra.update(normalized.get("extra_fields") or {})
     now = beijing_now()
