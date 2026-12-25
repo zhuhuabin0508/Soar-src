@@ -17,9 +17,9 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.api.v1 import asset_v7_import as imp
 from app.api.v1.asset_v7_import import RowError, TEMPLATES
-from app.core import asset_mac
 from app.database import Base
 from app.models.asset_v7 import (
+    AssetDiscoveryMark,
     AssetImportBatch,
     AssetImportDeptBinding,
     AssetImportRow,
@@ -30,12 +30,13 @@ from app.models.asset_v7 import (
     BusinessSubsystem,
     BusinessSystem,
     BusinessSystemAlias,
+    NetworkSegment,
     ServerRoom,
 )
 from app.models.audit_log import AuditLog
 from app.models.department_asset import DepartmentAsset
 from app.models.org_node import OrgNode
-from app.models.std_asset import StdAssetHost
+from app.models.std_asset import StdAssetHost, StdAssetSurface
 from tests.test_asset_import_templates_v2 import DEVICE_ROW, LINK_ROW, SUBSYSTEM_ROW, SYSTEM_ROW, TERMINAL_ROW
 
 _TABLES = [
@@ -43,7 +44,9 @@ _TABLES = [
     BusinessSystemAlias.__table__, BusinessSubsystem.__table__, ServerRoom.__table__,
     DepartmentAsset.__table__, AssetSystemRel.__table__, AssetTagDict.__table__, AssetTagRel.__table__,
     AssetLifecycleOrder.__table__, AssetImportBatch.__table__, AssetImportRow.__table__,
-    AuditLog.__table__, StdAssetHost.__table__,
+    AuditLog.__table__, StdAssetHost.__table__, StdAssetSurface.__table__,
+    # 导入确认后会回写待认领池的比较结果：用到认领标记表、测绘表和 VDC 网段表
+    AssetDiscoveryMark.__table__, NetworkSegment.__table__,
 ]
 _USER = SimpleNamespace(id=1, username="tester")
 
@@ -226,21 +229,18 @@ def _host(ip, mac, status="offline"):
     _DB.commit()
 
 
-def test_confirm_import_fills_single_mac_and_marks_ambiguous():
-    """走真实的确认导入入口：单 MAC 自动补上，多 MAC 标成待选定，结果里带出统计。"""
+def test_confirm_import_does_not_fill_mac():
+    """走真实的确认导入入口：清洗主机表里同一 IP 只有一个 MAC，导入记录的 MAC 也保持空着。
+
+    MAC 要等这条 API 记录在待认领清单里认领、审批通过后才补；比较结果在导入确认后回写。
+    """
     _host("10.0.0.9", "AA:BB:CC:DD:EE:91")
-    _host("10.0.0.12", "AA:BB:CC:DD:EE:01")
-    _host("10.0.0.12", "AA:BB:CC:DD:EE:02")
-    sheets = {"IP资产信息": [
-        {"row_no": 5, "values": dict(DEVICE_ROW)},
-        {"row_no": 6, "values": {**DEVICE_ROW, "内网IP": "10.0.0.12", "资产名称": "第二台防火墙"}},
-    ]}
     batch = AssetImportBatch(batch_no="IMP-MAC-0001", template_code="TPL-04", template_version=imp.TEMPLATE_VERSION,
                              file_name="mac.xlsx", file_size=1, file_hash="mac", operator_id=_USER.id,
                              started_at=imp.beijing_now(), status="VALIDATED")
     _DB.add(batch)
     _DB.flush()
-    for row in imp._build_rows(_DB, "TPL-04", TEMPLATES["TPL-04"], sheets):
+    for row in imp._build_rows(_DB, "TPL-04", TEMPLATES["TPL-04"], {"IP资产信息": [{"row_no": 5, "values": dict(DEVICE_ROW)}]}):
         assert row["status"] == "VALID", row["error_message"]
         _DB.add(AssetImportRow(batch_id=batch.id, sheet_name="IP资产信息", row_no=row["row_no"],
                                raw_data=row["raw"], normalized_data=row["normalized"],
@@ -249,38 +249,13 @@ def test_confirm_import_fills_single_mac_and_marks_ambiguous():
 
     result = imp.confirm_import("IMP-MAC-0001", _DB, _USER)
 
-    assert result["status"] == "COMPLETED"
-    assert result["mac_backfill"] == {"auto_filled": 1, "pending_select": 1, "no_candidate": 0}
-    filled = _ledger("10.0.0.9")[0]
-    assert filled.mac == "AA:BB:CC:DD:EE:91" and filled.extra_fields["mac_status"] == "AUTO_FILLED"
-    pending = _ledger("10.0.0.12")[0]
-    assert pending.mac is None and pending.extra_fields["mac_status"] == "PENDING_SELECT"
-    assert pending.extra_fields["mac_candidate_count"] == 2
-
-
-def test_confirm_import_survives_mac_backfill_failure(monkeypatch):
-    """补 MAC 出错只回滚这一步：已经写入的资产照常导入，批次正常结束，失败原因随结果带回。"""
-    batch = AssetImportBatch(batch_no="IMP-MAC-0002", template_code="TPL-04", template_version=imp.TEMPLATE_VERSION,
-                             file_name="mac.xlsx", file_size=1, file_hash="mac2", operator_id=_USER.id,
-                             started_at=imp.beijing_now(), status="VALIDATED")
-    _DB.add(batch)
-    _DB.flush()
-    for row in imp._build_rows(_DB, "TPL-04", TEMPLATES["TPL-04"], {"IP资产信息": [{"row_no": 5, "values": dict(DEVICE_ROW)}]}):
-        _DB.add(AssetImportRow(batch_id=batch.id, sheet_name="IP资产信息", row_no=row["row_no"],
-                               raw_data=row["raw"], normalized_data=row["normalized"],
-                               validation_status="VALID", row_key=row["row_key"]))
-    _DB.commit()
-
-    def _boom(*_args, **_kwargs):
-        raise RuntimeError("清洗主机表读取失败")
-
-    monkeypatch.setattr(asset_mac, "backfill_ledger_mac", _boom)
-
-    result = imp.confirm_import("IMP-MAC-0002", _DB, _USER)
-
-    assert result["status"] == "COMPLETED" and result["imported_rows"] == 1
-    assert result["mac_backfill"] == {} and "清洗主机表读取失败" in result["mac_backfill_error"]
-    written = _ledger("10.0.0.9")
-    assert len(written) == 1 and written[0].lifecycle_status == "IN_USE"
-    _DB.expire_all()
-    assert _DB.query(AssetImportBatch).filter(AssetImportBatch.batch_no == "IMP-MAC-0002").one().status == "COMPLETED"
+    assert result["status"] == "COMPLETED" and "mac_backfill" not in result
+    imported = _ledger("10.0.0.9")[0]
+    assert imported.mac is None and imported.lifecycle_status == "IN_USE"
+    # 没有写入任何自动补 MAC 的标记
+    assert not {"mac_status", "mac_mode", "mac_pending", "mac_candidate_count"} & set(imported.extra_fields or {})
+    # 这条清洗记录对上了刚才导入的记录：需要认领，审批通过后才补 MAC
+    assert result["pool_status"]["by_kind"] == {"FILL_MAC": 1}
+    mark = _DB.query(AssetDiscoveryMark).filter(AssetDiscoveryMark.source_code == "QT").one()
+    assert mark.match_kind == "FILL_MAC" and mark.ledger_asset_id == imported.id
+    assert _DB.query(AssetLifecycleOrder).count() == 0

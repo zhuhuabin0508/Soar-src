@@ -12,7 +12,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from sqlalchemy import JSON, create_engine, event
+from sqlalchemy import JSON, create_engine, event, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
@@ -60,6 +60,10 @@ def _db_session():
     for column, _ in swapped:
         column.type = JSON()
     Base.metadata.create_all(engine, tables=_TABLES)
+    with engine.begin() as conn:
+        # SQLite 不认 postgresql_where，部分唯一索引会被建成不带条件的普通唯一索引；这里只测导入规则
+        for name in ("ux_asset_org_ip_mac", "ux_asset_org_ip_nomac"):
+            conn.execute(text(f"DROP INDEX {name}"))
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
     session.add(OrgNode(name="运维部", status="active"))
     session.add(BusinessSystem(system_code="ERP-1", system_name="ERP系统", status="ACTIVE", version=1,
@@ -441,13 +445,15 @@ def test_terminal_row_missing_required_is_rejected(column):
     assert _error("TPL-03", "IP资产信息", {**TERMINAL_ROW, column: ""}).code == "E-VAL-001"
 
 
-def test_terminal_same_ip_different_mac_are_both_valid():
+def test_terminal_same_ip_different_mac_in_one_file_fails():
+    # 文件内部重复按所属部门 + IP 判断：同一 IP 的第二行即使 MAC 不同也判重复
     rows = _build("TPL-03", {"IP资产信息": [
         {"row_no": 5, "values": {**TERMINAL_ROW, "MAC地址": "AA:BB:CC:DD:EE:01"}},
         {"row_no": 6, "values": {**TERMINAL_ROW, "MAC地址": "AA:BB:CC:DD:EE:02"}},
         {"row_no": 7, "values": {**TERMINAL_ROW, "MAC地址": "AA:BB:CC:DD:EE:01"}},
     ]})
-    assert [row["status"] for row in rows] == ["VALID", "VALID", "DUPLICATE"]
+    assert [row["status"] for row in rows] == ["VALID", "ERROR", "DUPLICATE"]
+    assert rows[1]["error_code"] == "E-VAL-DUP" and "所属部门和内网 IP" in rows[1]["error_message"]
 
 
 @pytest.mark.parametrize("code, sheet, row", [
@@ -527,18 +533,39 @@ def test_ambiguous_department_fails_the_row():
 
 
 def test_non_terminal_ip_duplicate_in_ledger_is_reported():
-    _DB.add(DepartmentAsset(asset_code="ZA-T-1", asset_name="已有设备", ip="10.0.0.9", category_l1="NETWORK",
-                           lifecycle_status="IN_USE", review_status="APPROVED", version=1))
+    # 导入判重只看所属部门 + 内网 IP，不看 MAC
+    _DB.add(DepartmentAsset(asset_code="ZA-T-1", asset_name="已有设备", ip="10.0.0.9", org_node_id=_ops_dept_id(),
+                            category_l1="NETWORK", lifecycle_status="IN_USE", review_status="APPROVED", version=1))
     _DB.commit()
     rows = _build("TPL-04", {"IP资产信息": [{"row_no": 5, "values": DEVICE_ROW}]})
     assert rows[0]["status"] == "DUPLICATE" and rows[0]["error_code"] == "E-ASSET-IP-DUP"
+    assert "所属部门和内网 IP 重复" in rows[0]["error_message"] and "10.0.0.9" in rows[0]["error_message"]
 
 
-def test_terminal_ip_mac_duplicate_in_ledger_is_reported():
+def test_terminal_same_dept_ip_is_duplicate_whatever_the_mac():
+    # 同一部门同一 IP：MAC 相同或不同、台账里有 MAC 或没有 MAC，都算重复
     _DB.add(DepartmentAsset(asset_code="ZA-T-2", asset_name="已有终端", ip="10.0.0.8", mac="AA:BB:CC:DD:EE:08",
-                           category_l1="TERMINAL", lifecycle_status="IN_USE", review_status="APPROVED", version=1))
+                            org_node_id=_ops_dept_id(),
+                            category_l1="TERMINAL", lifecycle_status="IN_USE", review_status="APPROVED", version=1))
     _DB.commit()
     same = _build("TPL-03", {"IP资产信息": [{"row_no": 5, "values": {**TERMINAL_ROW, "MAC地址": "AA-BB-CC-DD-EE-08"}}]})
     other = _build("TPL-03", {"IP资产信息": [{"row_no": 5, "values": {**TERMINAL_ROW, "MAC地址": "AA:BB:CC:DD:EE:99"}}]})
-    assert same[0]["status"] == "DUPLICATE" and "IP+MAC" in same[0]["error_message"]
-    assert other[0]["status"] == "VALID"
+    no_mac = _build("TPL-03", {"IP资产信息": [{"row_no": 5, "values": dict(TERMINAL_ROW)}]})
+    assert [row["status"] for row in same + other + no_mac] == ["DUPLICATE"] * 3
+
+
+def test_same_ip_in_another_dept_can_be_imported():
+    _DB.add(OrgNode(name="教育局", status="active"))
+    _DB.commit()
+    _DB.expire_all()
+    _DB.add(DepartmentAsset(asset_code="ZA-T-3", asset_name="运维部的设备", ip="10.0.0.9", org_node_id=_ops_dept_id(),
+                            category_l1="NETWORK", lifecycle_status="IN_USE", review_status="APPROVED", version=1))
+    _DB.commit()
+    rows = _build("TPL-04", {"IP资产信息": [
+        {"row_no": 5, "values": {**DEVICE_ROW, "应用运维单位/部门": "教育局"}},
+    ]})
+    assert rows[0]["status"] == "VALID", rows[0]["error_message"]
+
+
+def _ops_dept_id():
+    return _DB.query(OrgNode).filter(OrgNode.name == "运维部").first().id

@@ -1,7 +1,12 @@
-"""台账唯一键规则测试（非终端按 IP，终端按 IP+MAC，终端 MAC 为空时同一 IP 只留一条）。
+"""台账唯一键与导入判重测试。
+
+唯一键（只约束未退库记录，不再按终端 / 非终端拆分）：
+- 同一所属部门 + 同一 IP + 同一 MAC（MAC 有值）唯一
+- 同一所属部门 + 同一 IP，MAC 为空时最多一条
+导入判重只看所属部门 + 内网 IP，不看 MAC；文件内部重复同样按部门 + IP。
 
 覆盖：应用层冲突判断、提示文案、MAC 归一、索引定义、导入的库内重复检查与确认写入、
-终端同文件去重键。
+文件内去重键、IPv6 字段的校验。
 """
 import sys
 from pathlib import Path
@@ -14,11 +19,10 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
-from app.api.v1 import asset_v7_import
+from app.api.v1 import asset_v7, asset_v7_import
 from app.api.v1.asset_v7 import (
-    TERMINAL_CATEGORY_VALUES,
     find_ledger_conflict,
-    is_terminal_category,
+    find_ledger_duplicate_by_dept_ip,
     ledger_conflict_message,
     normalize_ledger_mac,
 )
@@ -30,8 +34,8 @@ from app.models.department_asset import DepartmentAsset
 from app.models.org_node import OrgNode
 from app.models.std_asset import StdAssetHost
 
-# 三条部分唯一索引的名称
-PARTIAL_UNIQUE_INDEXES = ("ux_asset_ip_nonterminal", "ux_asset_terminal_ip_mac", "ux_asset_terminal_ip_nomac")
+# 两张部分唯一索引的名称
+PARTIAL_UNIQUE_INDEXES = ("ux_asset_org_ip_mac", "ux_asset_org_ip_nomac")
 
 
 @pytest.fixture()
@@ -48,22 +52,26 @@ def db():
     finally:
         for column, original_type in swapped:
             column.type = original_type
-    # SQLite 不认 postgresql_where，三条部分唯一索引会被建成不带条件的普通唯一索引；
+    # SQLite 不认 postgresql_where，部分唯一索引会被建成不带条件的普通唯一索引；
     # 数据库层约束在真实 PostgreSQL 上验证，这里只测应用层规则
     with engine.begin() as conn:
         for name in PARTIAL_UNIQUE_INDEXES:
             conn.execute(text(f"DROP INDEX {name}"))
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
+    session.add(OrgNode(id=1, name="运维部", status="active"))
+    session.add(OrgNode(id=2, name="教育局", status="active"))
+    session.commit()
     yield session
     session.close()
     engine.dispose()
 
 
-def _asset(db, ip, category_l1, mac=None, lifecycle_status="IN_USE", asset_code=None):
+def _asset(db, ip, org_node_id=1, mac=None, category_l1="VM", lifecycle_status="IN_USE", asset_code=None):
     row = DepartmentAsset(
         asset_code=asset_code or f"ZA-TEST-{len(db.query(DepartmentAsset).all()) + 1:06d}",
         asset_name=f"asset-{ip}",
         ip=ip,
+        org_node_id=org_node_id,
         mac=mac,
         category_l1=category_l1,
         lifecycle_status=lifecycle_status,
@@ -78,88 +86,82 @@ def _asset(db, ip, category_l1, mac=None, lifecycle_status="IN_USE", asset_code=
 
 # ---------- 应用层冲突判断 ----------
 
-def test_non_terminal_same_ip_rejected(db):
-    _asset(db, "10.0.0.1", "VM")
-    assert find_ledger_conflict(db, ip="10.0.0.1", category_l1="PHYSICAL").ip == "10.0.0.1"
+def test_same_dept_same_ip_same_mac_rejected(db):
+    row = _asset(db, "10.0.0.1", mac="AA:BB:CC:DD:EE:01")
+    hit = find_ledger_conflict(db, ip="10.0.0.1", org_node_id=1, mac="aa-bb-cc-dd-ee-01")
+    assert hit is not None and hit.id == row.id
 
 
-def test_terminal_same_ip_different_mac_allowed(db):
-    _asset(db, "10.0.0.2", "TERMINAL", "AA:BB:CC:DD:EE:01")
-    assert find_ledger_conflict(db, ip="10.0.0.2", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:02") is None
+def test_same_dept_same_ip_different_mac_allowed(db):
+    _asset(db, "10.0.0.2", mac="AA:BB:CC:DD:EE:02")
+    assert find_ledger_conflict(db, ip="10.0.0.2", org_node_id=1, mac="AA:BB:CC:DD:EE:03") is None
 
 
-def test_terminal_same_ip_mac_rejected(db):
-    _asset(db, "10.0.0.3", "TERMINAL", "AA:BB:CC:DD:EE:03")
-    hit = find_ledger_conflict(db, ip="10.0.0.3", category_l1="TERMINAL",
-                               mac="aabb.ccdd.ee03")
-    assert hit is not None and hit.mac == "AA:BB:CC:DD:EE:03"
+def test_same_dept_same_ip_two_empty_mac_rejected(db):
+    _asset(db, "10.0.0.4", mac=None)
+    assert find_ledger_conflict(db, ip="10.0.0.4", org_node_id=1, mac=None) is not None
+    assert find_ledger_conflict(db, ip="10.0.0.4", org_node_id=1, mac="") is not None
+    # 已有一条 MAC 为空的记录，还可以再写一条带 MAC 的
+    assert find_ledger_conflict(db, ip="10.0.0.4", org_node_id=1, mac="AA:BB:CC:DD:EE:04") is None
 
 
-def test_terminal_same_ip_two_empty_mac_rejected(db):
-    _asset(db, "10.0.0.4", "TERMINAL", None)
-    assert find_ledger_conflict(db, ip="10.0.0.4", category_l1="TERMINAL", mac=None) is not None
-    assert find_ledger_conflict(db, ip="10.0.0.4", category_l1="TERMINAL", mac="") is not None
-    assert find_ledger_conflict(db, ip="10.0.0.4", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:04") is None
+def test_empty_mac_row_does_not_block_mac_row_and_vice_versa(db):
+    _asset(db, "10.0.0.5", mac="AA:BB:CC:DD:EE:05")
+    # 已有一条带 MAC 的记录，还可以再写一条 MAC 为空的
+    assert find_ledger_conflict(db, ip="10.0.0.5", org_node_id=1, mac=None) is None
 
 
-def test_terminal_and_non_terminal_same_ip_coexist(db):
-    # 已有主机：同 IP 的终端可以再写入，主机不能再写第二条
-    _asset(db, "10.0.0.5", "VM")
-    assert find_ledger_conflict(db, ip="10.0.0.5", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:05") is None
-    assert find_ledger_conflict(db, ip="10.0.0.5", category_l1="PHYSICAL") is not None
-    # 已有终端：同 IP 的主机可以再写入，终端按 IP+MAC 判断
-    _asset(db, "10.0.0.5", "TERMINAL", "AA:BB:CC:DD:EE:05")
-    assert find_ledger_conflict(db, ip="10.0.0.5", category_l1="PHYSICAL") is not None
-    assert find_ledger_conflict(db, ip="10.0.0.6", category_l1="PHYSICAL") is None
-    _asset(db, "10.0.0.6", "TERMINAL", "AA:BB:CC:DD:EE:06")
-    assert find_ledger_conflict(db, ip="10.0.0.6", category_l1="PHYSICAL") is None
-    assert find_ledger_conflict(db, ip="10.0.0.6", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:06") is not None
+def test_different_dept_same_ip_allowed(db):
+    _asset(db, "10.0.0.6", mac="AA:BB:CC:DD:EE:06")
+    _asset(db, "10.0.0.7", mac=None)
+    assert find_ledger_conflict(db, ip="10.0.0.6", org_node_id=2, mac="AA:BB:CC:DD:EE:06") is None
+    assert find_ledger_conflict(db, ip="10.0.0.6", org_node_id=2, mac=None) is None
+    assert find_ledger_conflict(db, ip="10.0.0.7", org_node_id=2, mac=None) is None
+
+
+def test_terminal_and_non_terminal_follow_same_rule(db):
+    # 不再按终端 / 非终端拆两套规则：同部门同 IP 同 MAC，类别不同也算重复
+    _asset(db, "10.0.0.8", mac="AA:BB:CC:DD:EE:08", category_l1="TERMINAL")
+    assert find_ledger_conflict(db, ip="10.0.0.8", org_node_id=1, mac="AA:BB:CC:DD:EE:08") is not None
+    assert find_ledger_conflict(db, ip="10.0.0.8", org_node_id=1, mac="AA:BB:CC:DD:EE:09") is None
+    # 同部门同 IP 两条 MAC 为空的记录，一条终端一条主机也不允许
+    _asset(db, "10.0.0.9", mac=None, category_l1="终端设备")
+    assert find_ledger_conflict(db, ip="10.0.0.9", org_node_id=1, mac=None) is not None
+    assert find_ledger_conflict(db, ip="10.0.0.9", org_node_id=1, mac="AA:BB:CC:DD:EE:09") is None
 
 
 def test_out_of_use_records_ignored(db):
-    _asset(db, "10.0.0.6", "VM", lifecycle_status="OUT_OF_USE")
-    assert find_ledger_conflict(db, ip="10.0.0.6", category_l1="VM") is None
-    _asset(db, "10.0.0.7", "TERMINAL", "AA:BB:CC:DD:EE:07", lifecycle_status="OUT_OF_USE")
-    assert find_ledger_conflict(db, ip="10.0.0.7", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:07") is None
+    _asset(db, "10.0.1.1", mac=None, lifecycle_status="OUT_OF_USE")
+    assert find_ledger_conflict(db, ip="10.0.1.1", org_node_id=1, mac=None) is None
+    _asset(db, "10.0.1.2", mac="AA:BB:CC:DD:EE:12", lifecycle_status="OUT_OF_USE")
+    assert find_ledger_conflict(db, ip="10.0.1.2", org_node_id=1, mac="AA:BB:CC:DD:EE:12") is None
 
 
 def test_exclude_id_skips_the_edited_record(db):
-    row = _asset(db, "10.0.0.8", "VM")
-    assert find_ledger_conflict(db, ip="10.0.0.8", category_l1="VM", exclude_id=row.id) is None
+    row = _asset(db, "10.0.1.3", mac="AA:BB:CC:DD:EE:13")
+    assert find_ledger_conflict(db, ip="10.0.1.3", org_node_id=1, mac="AA:BB:CC:DD:EE:13",
+                                exclude_id=row.id) is None
 
 
-def test_terminal_category_match_is_exact_like_the_index(db):
-    # 与索引的 IN (...) 一样精确匹配：小写 terminal 不算终端，按非终端规则处理
-    _asset(db, "10.0.0.9", "TERMINAL", "AA:BB:CC:DD:EE:09")
-    assert find_ledger_conflict(db, ip="10.0.0.9", category_l1="terminal",
-                                mac="AA:BB:CC:DD:EE:09") is None
-    assert find_ledger_conflict(db, ip="10.0.0.9", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:09") is not None
+def test_empty_dept_is_compared_as_zero(db):
+    _asset(db, "10.0.1.4", org_node_id=None, mac=None)
+    assert find_ledger_conflict(db, ip="10.0.1.4", org_node_id=None, mac=None) is not None
+    assert find_ledger_conflict(db, ip="10.0.1.4", org_node_id=1, mac=None) is None
 
 
 def test_mac_normalized_before_compare(db):
-    _asset(db, "10.0.1.1", "TERMINAL", "AA:BB:CC:DD:EE:11")
-    assert find_ledger_conflict(db, ip="10.0.1.1", category_l1="TERMINAL",
-                                mac="aa-bb-cc-dd-ee-11") is not None
+    _asset(db, "10.0.1.5", mac="AA:BB:CC:DD:EE:15")
+    assert find_ledger_conflict(db, ip="10.0.1.5", org_node_id=1, mac="aabbccddee15") is not None
     assert normalize_ledger_mac("aabbccddee11") == "AA:BB:CC:DD:EE:11"
     assert normalize_ledger_mac("00:00:00:00:00:00") is None
     assert normalize_ledger_mac("") is None
 
 
 def test_conflict_message_follows_rule(db):
-    vm = _asset(db, "10.0.1.2", "VM", asset_code="ZA-VM-1")
-    term = _asset(db, "10.0.1.3", "TERMINAL", "AA:BB:CC:DD:EE:13", asset_code="ZA-T-1")
-    term_empty = _asset(db, "10.0.1.4", "TERMINAL", None, asset_code="ZA-T-0")
-    assert ledger_conflict_message(vm, category_l1="VM", mac=None) == "该 IP 已在台账中存在（ZA-VM-1）"
-    assert ledger_conflict_message(term, category_l1="TERMINAL",
-                                  mac="AA:BB:CC:DD:EE:13") == "该终端 IP+MAC 已在台账中存在（ZA-T-1）"
-    assert ledger_conflict_message(term_empty, category_l1="TERMINAL",
-                                  mac=None) == "该 IP 已有一条 MAC 为空的终端记录（ZA-T-0）"
+    with_mac = _asset(db, "10.0.1.6", mac="AA:BB:CC:DD:EE:16", asset_code="ZA-A-1")
+    no_mac = _asset(db, "10.0.1.7", mac=None, asset_code="ZA-B-1")
+    assert ledger_conflict_message(with_mac, mac="AA:BB:CC:DD:EE:16") == "该所属部门下此 IP + MAC 已在台账中存在（ZA-A-1）"
+    assert ledger_conflict_message(no_mac, mac=None) == "该所属部门下此 IP 已有一条 MAC 为空的记录（ZA-B-1）"
 
 
 # ---------- 索引定义 ----------
@@ -171,73 +173,25 @@ def _index(name):
     raise AssertionError(f"缺少索引 {name}")
 
 
-def test_old_ip_unique_index_removed():
-    assert [i for i in DepartmentAsset.__table__.indexes if i.name == "ux_asset_ip_active"] == []
+def test_old_unique_indexes_removed():
+    names = {i.name for i in DepartmentAsset.__table__.indexes}
+    assert not names & {"ux_asset_ip_active", "ux_asset_ip_nonterminal",
+                        "ux_asset_terminal_ip_mac", "ux_asset_terminal_ip_nomac"}
 
 
 @pytest.mark.parametrize("name, columns, where", [
-    ("ux_asset_ip_nonterminal", ["ip"],
-     "lifecycle_status <> 'OUT_OF_USE' AND (category_l1 IS NULL OR btrim(category_l1) "
-     "NOT IN ('TERMINAL', '终端资产', '终端设备'))"),
-    ("ux_asset_terminal_ip_mac", ["ip", "mac"],
-     "lifecycle_status <> 'OUT_OF_USE' AND btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备') "
-     "AND mac IS NOT NULL AND mac <> ''"),
-    ("ux_asset_terminal_ip_nomac", ["ip"],
-     "lifecycle_status <> 'OUT_OF_USE' AND btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备') "
-     "AND (mac IS NULL OR mac = '')"),
+    ("ux_asset_org_ip_mac", ["ip", "mac"],
+     "lifecycle_status <> 'OUT_OF_USE' AND mac IS NOT NULL AND btrim(mac) <> ''"),
+    ("ux_asset_org_ip_nomac", ["ip"],
+     "lifecycle_status <> 'OUT_OF_USE' AND (mac IS NULL OR btrim(mac) = '')"),
 ])
 def test_partial_unique_index_definitions(name, columns, where):
     index = _index(name)
     assert index.unique is True
+    # 部门列是表达式 COALESCE(org_node_id, 0)，其余是普通列
     assert [c.name for c in index.columns] == columns
+    assert str(index.expressions[0]) == "COALESCE(org_node_id, 0)"
     assert " ".join(str(index.dialect_options["postgresql"]["where"]).split()) == where
-
-
-TERMINAL_SQL = "btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备')"
-
-
-def test_terminal_categories_are_same_set_in_index_and_app():
-    # 索引生效条件里的终端类别，必须与应用层 is_terminal_category 认的是同一组
-    index_categories = {item.strip().strip("'") for item in TERMINAL_SQL.split("IN (")[1].rstrip(")").split(",")}
-    assert index_categories == set(TERMINAL_CATEGORY_VALUES)
-    assert set(TERMINAL_CATEGORY_VALUES) == {"TERMINAL", "终端资产", "终端设备"}
-
-
-@pytest.mark.parametrize("value", ["TERMINAL", "终端资产", "终端设备", " 终端设备 "])
-def test_is_terminal_category_accepts_code_and_legacy_names(value):
-    assert is_terminal_category(value) is True
-
-
-@pytest.mark.parametrize("value", ["VM", "业务系统", "终端", "终端设备类", "terminal", "", None])
-def test_is_terminal_category_rejects_others(value):
-    assert is_terminal_category(value) is False
-
-
-def test_legacy_chinese_terminal_follows_terminal_rule(db):
-    # 历史记录「终端设备」MAC 为空：同 IP 不能再写一条 MAC 为空的终端，但可以写主机
-    legacy = _asset(db, "10.230.41.60", "终端设备", None, asset_code="ZA-LEGACY-1")
-    assert find_ledger_conflict(db, ip="10.230.41.60", category_l1="TERMINAL", mac=None) is legacy
-    assert find_ledger_conflict(db, ip="10.230.41.60", category_l1="终端设备", mac="") is legacy
-    assert find_ledger_conflict(db, ip="10.230.41.60", category_l1="VM") is None
-    assert find_ledger_conflict(db, ip="10.230.41.60", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:60") is None
-    assert "MAC 为空" in ledger_conflict_message(legacy, category_l1="终端设备", mac=None)
-
-
-def test_legacy_chinese_terminal_with_mac_conflicts_by_ip_mac(db):
-    legacy = _asset(db, "10.230.41.61", "终端资产", "AA:BB:CC:DD:EE:61", asset_code="ZA-LEGACY-2")
-    assert find_ledger_conflict(db, ip="10.230.41.61", category_l1="TERMINAL",
-                                mac="aabbccddee61") is legacy
-    assert find_ledger_conflict(db, ip="10.230.41.61", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:62") is None
-    assert find_ledger_conflict(db, ip="10.230.41.61", category_l1="PHYSICAL") is None
-
-
-def test_other_legacy_chinese_categories_follow_non_terminal_rule(db):
-    legacy = _asset(db, "10.230.41.62", "业务系统", None, asset_code="ZA-LEGACY-3")
-    assert find_ledger_conflict(db, ip="10.230.41.62", category_l1="VM") is legacy
-    assert find_ledger_conflict(db, ip="10.230.41.62", category_l1="TERMINAL",
-                                mac="AA:BB:CC:DD:EE:62") is None
 
 
 def test_std_host_has_ip_mac_index():
@@ -246,55 +200,84 @@ def test_std_host_has_ip_mac_index():
     assert [c.name for c in index.columns] == ["ip", "mac"]
 
 
+def test_ledger_has_ipv6_column():
+    column = DepartmentAsset.__table__.columns["ipv6"]
+    assert column.nullable is False and column.default.arg == ""
+
+
+# ---------- IPv6 校验 ----------
+
+@pytest.mark.parametrize("raw, expected", [
+    (None, ""), ("", ""), ("fe80::1", "fe80::1"), ("FE80::0001", "fe80::1"),
+    ("fe80::1,2001:db8::2", "fe80::1,2001:db8::2"), (" fe80::1 ， fe80::1 ", "fe80::1"),
+])
+def test_ipv6_kept_as_written(raw, expected):
+    assert asset_v7._validate_ipv6(raw) == expected
+
+
+@pytest.mark.parametrize("raw", ["not-an-address", "fe80::1,10.0.0.1", "fe80::1/64"])
+def test_invalid_ipv6_rejected(raw):
+    with pytest.raises(asset_v7.ApiError) as exc:
+        asset_v7._validate_ipv6(raw)
+    assert exc.value.status_code == 422
+
+
 # ---------- 导入：库内重复检查、确认写入、同文件去重键 ----------
 
-def _term_row(ip, mac=""):
+def _term_row(ip, mac="", org_node_id=1):
     return {
         "asset_name": f"terminal-{ip}",
         "ip": ip,
         "category_l1": "TERMINAL",
         "category_l2": "信创",
-        "org_node_id": 1,
+        "org_node_id": org_node_id,
         "deploy_env": "PROD",
         "mac": mac,
     }
 
 
-def _device_row(ip):
+def _device_row(ip, org_node_id=1):
     return {
         "asset_name": f"device-{ip}",
         "ip": ip,
         "category_l1": "NETWORK",
         "category_l2": "交换机",
-        "org_node_id": 1,
+        "org_node_id": org_node_id,
         "deploy_env": "PROD",
     }
 
 
-def test_check_db_duplicate_follows_rule(db):
-    _asset(db, "10.0.2.1", "NETWORK")
-    assert asset_v7_import._check_db_duplicate(db, "TPL-04", "IP资产信息", _device_row("10.0.2.1")) \
+def test_import_duplicate_is_dept_plus_ip_regardless_of_mac(db):
+    # 同一部门同一 IP：台账里的 MAC 与导入行不同，也算重复
+    _asset(db, "10.0.2.1", mac="AA:BB:CC:DD:EE:21")
+    assert asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息", _term_row("10.0.2.1", "AABBCCDDEE22")) \
         == "E-ASSET-IP-DUP"
-    _asset(db, "10.0.2.2", "TERMINAL", "AA:BB:CC:DD:EE:22")
-    same = asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息",
-                                               _term_row("10.0.2.2", "AABBCCDDEE22"))
-    other = asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息",
-                                                 _term_row("10.0.2.2", "AA:BB:CC:DD:EE:23"))
-    assert same == "E-ASSET-IP-DUP" and other is None
-    _asset(db, "10.0.2.3", "TERMINAL", None)
-    assert asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息", _term_row("10.0.2.3")) \
+    # 同一部门同一 IP：台账里 MAC 为空，导入行带 MAC，同样算重复
+    _asset(db, "10.0.2.2", mac=None)
+    assert asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息", _term_row("10.0.2.2", "AABBCCDDEE22")) \
         == "E-ASSET-IP-DUP"
+    # 已退库记录不算
+    _asset(db, "10.0.2.3", mac=None, lifecycle_status="OUT_OF_USE")
+    assert asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息", _term_row("10.0.2.3")) is None
 
 
-def test_dup_message_follows_rule():
-    assert "IP+MAC" in asset_v7_import._dup_message("E-ASSET-IP-DUP", _term_row("1.1.1.1", "AA"))
-    assert "MAC 为空" in asset_v7_import._dup_message("E-ASSET-IP-DUP", _term_row("1.1.1.1"))
+def test_import_same_ip_in_other_dept_is_not_duplicate(db):
+    _asset(db, "10.0.2.4", mac=None)
+    assert asset_v7_import._check_db_duplicate(db, "TPL-03", "IP资产信息", _term_row("10.0.2.4", org_node_id=2)) is None
+    assert asset_v7_import._check_db_duplicate(db, "TPL-04", "IP资产信息", _device_row("10.0.2.4", org_node_id=2)) is None
+    assert find_ledger_duplicate_by_dept_ip(db, ip="10.0.2.4", org_node_id=2) is None
+    assert find_ledger_duplicate_by_dept_ip(db, ip="10.0.2.4", org_node_id=1) is not None
+
+
+def test_dup_message_says_dept_and_ip():
+    message = asset_v7_import._dup_message("E-ASSET-IP-DUP", _term_row("1.1.1.1", "AA"))
+    assert "所属部门和内网 IP 重复" in message and "1.1.1.1" in message
     assert asset_v7_import._dup_message("E-ASSET-IP-DUP", _device_row("1.1.1.1")) \
-        == "该 IP 在台账中已存在（非退库记录）"
+        == "所属部门和内网 IP 重复：该部门下 IP 1.1.1.1 在台账中已存在（非退库记录）"
 
 
 @pytest.mark.parametrize("code, expected", [
-    ("E-ASSET-IP-DUP", "该 IP 在台账中已存在（非退库记录）"),
+    ("E-ASSET-IP-DUP", "所属部门和内网 IP 在台账中已存在（非退库记录）"),
     ("E-ASSET-MERGE", "同一个 IP 合并为一项资产"),
     ("E-VAL-DUP", "与文件中另一行重复"),
     ("E-DEV-SN-DUP", "序列号已存在"),
@@ -313,7 +296,7 @@ def test_unknown_dup_code_falls_back_to_generic_message():
 
 
 def test_check_db_serial_duplicate_message(db):
-    existing = _asset(db, "10.0.5.2", "NETWORK")
+    existing = _asset(db, "10.0.5.2")
     existing.serial_no = "SN-STEP1-001"
     db.commit()
     row = _device_row("10.0.5.1")
@@ -323,28 +306,52 @@ def test_check_db_serial_duplicate_message(db):
     assert asset_v7_import._dup_message(code, row) == "序列号已存在"
 
 
-def test_confirm_asset_import_rejects_conflicts(db):
-    _asset(db, "10.0.3.1", "NETWORK")
-    _asset(db, "10.0.3.2", "TERMINAL", "AA:BB:CC:DD:EE:32")
-    _asset(db, "10.0.3.3", "TERMINAL", None)
-    for row in (_device_row("10.0.3.1"), _term_row("10.0.3.2", "AA:BB:CC:DD:EE:32"), _term_row("10.0.3.3")):
+def test_confirm_asset_import_rejects_dept_ip_duplicates(db):
+    _asset(db, "10.0.3.1", mac="AA:BB:CC:DD:EE:31")
+    _asset(db, "10.0.3.2", mac=None)
+    for row in (
+        _device_row("10.0.3.1"),
+        _term_row("10.0.3.1", "AA:BB:CC:DD:EE:32"),
+        _term_row("10.0.3.2", "AA:BB:CC:DD:EE:32"),
+        _term_row("10.0.3.2"),
+    ):
         with pytest.raises(RowError) as exc:
             asset_v7_import._confirm_asset_import(db, row, None, None)
         assert exc.value.code == "E-ASSET-IP-DUP"
+        assert "所属部门和内网 IP 重复" in exc.value.message
 
 
-def test_terminal_file_key_distinguishes_mac(db):
-    db.add(OrgNode(name="运维部", status="active"))
-    db.commit()
+def test_terminal_file_key_is_dept_plus_ip(db):
     base = {"资产一级分类": "终端资产", "资产二级分类": "信创", "资产名称": "终端A", "内网IP": "10.0.4.1",
             "所属单位/部门": "运维部", "终端分组": "运营中心"}
-    _, key_a = asset_v7_import._validate_row(
-        db, "TPL-03", "IP资产信息", {**base, "MAC地址": "AA:BB:CC:DD:EE:41"}, set(), set())
-    _, key_b = asset_v7_import._validate_row(
-        db, "TPL-03", "IP资产信息", {**base, "MAC地址": "AA:BB:CC:DD:EE:42"}, set(), set())
-    _, key_empty = asset_v7_import._validate_row(
-        db, "TPL-03", "IP资产信息", dict(base), set(), set())
-    assert key_a == "10.0.4.1|AA:BB:CC:DD:EE:41"
-    assert key_b == "10.0.4.1|AA:BB:CC:DD:EE:42"
-    assert key_empty == "10.0.4.1|"
-    assert len({key_a, key_b, key_empty}) == 3
+    keys = set()
+    for mac in ("AA:BB:CC:DD:EE:41", "AA:BB:CC:DD:EE:42", None):
+        row = dict(base) if mac is None else {**base, "MAC地址": mac}
+        _, key = asset_v7_import._validate_row(db, "TPL-03", "IP资产信息", row, set(), set())
+        keys.add(key)
+    # 同一部门同一 IP，MAC 不同也是同一个键
+    assert keys == {"1|10.0.4.1"}
+
+    _, other_dept = asset_v7_import._validate_row(
+        db, "TPL-03", "IP资产信息", {**base, "所属单位/部门": "教育局"}, set(), set())
+    assert other_dept == "2|10.0.4.1"
+
+
+def test_file_rows_with_same_dept_and_ip_fail(db):
+    base = {"资产一级分类": "终端资产", "资产二级分类": "信创", "资产名称": "终端A", "内网IP": "10.0.4.2",
+            "所属单位/部门": "运维部", "终端分组": "运营中心"}
+    rows = [
+        {"row_no": 5, "values": dict(base)},
+        {"row_no": 6, "values": {**base, "MAC地址": "AA:BB:CC:DD:EE:42"}},
+        {"row_no": 7, "values": {**base, "所属单位/部门": "教育局"}},
+    ]
+    template = {"code": "TPL-03", "sheets": ["IP资产信息"]}
+    results = asset_v7_import._build_rows(
+        db, "TPL-03", template, {"IP资产信息": rows},
+    )
+    by_row = {r["row_no"]: r for r in results}
+    # 第 5 行有效；第 6 行与第 5 行是同部门同 IP，判为重复；第 7 行是另一个部门，可以导入
+    assert by_row[5]["status"] == "VALID"
+    assert by_row[6]["status"] == "ERROR" and by_row[6]["error_code"] == "E-VAL-DUP"
+    assert "所属部门和内网 IP" in by_row[6]["error_message"]
+    assert by_row[7]["status"] == "VALID"

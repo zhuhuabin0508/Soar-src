@@ -1,14 +1,17 @@
-"""未入库记录走认领和现有审批，通过后写入台账的测试。
+"""待认领入池后的匹配、认领、审批通过后写入或补全总览。
 
-覆盖：认领后出现在入库审批里（状态是已认领，不是已入库）；审批通过后已入库并回写认领池；
-非终端按 IP、终端按 IP+MAC 不能审批出第二条未退库记录；提交人不能审批自己提交的入库；
-审批通过后按导入补 MAC 的同一套规则补 MAC，多 MAC 冲突不自动挑；资产名称以人工值为准；
-自动关联改用与认领池相同的匹配规则。
+覆盖：
+- 比较规则：VDC 有部门按部门 + IP 匹配；VDC 查不到部门只比 IP；只比 IP 命中多条不猜；
+  空 MAC 原行补充 MAC；MAC 相同只补 IPv6；已经齐了不再要求认领；多 MAC；另一条；测绘 IP 行同一套规则。
+- 认领：认领即开入库单进入入库确认；审批通过前不写总览、不补 MAC、不补 IPv6；退回不写总览。
+- 审批通过后：补进空 MAC 原行、只补 IPv6、新写一行；多 MAC 先补原行再增行。
+- 不再自动补 MAC：入库确认通过后不自动补 MAC；提交人不能审批自己的入库。
 """
 import sys
 from pathlib import Path
 
 import pytest
+from fastapi import HTTPException
 from sqlalchemy import JSON, Integer, create_engine, event, text
 from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import sessionmaker
@@ -17,8 +20,7 @@ from sqlalchemy.pool import StaticPool
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.api.v1 import asset_v7
-from app.api.v1.asset_v7 import ClaimIn, AssetIn, OrderActionIn, normalize_ledger_mac
-from app.core.asset_mac import select_ledger_mac
+from app.api.v1.asset_v7 import AssetIn, ClaimIn, OrderActionIn
 from app.core.asset_pool_status import sync_pool_inbound_status
 from app.database import Base
 from app.models.asset_v7 import (
@@ -31,6 +33,7 @@ from app.models.asset_v7 import (
     AssetSystemRel,
     AssetTagDict,
     AssetTagRel,
+    NetworkSegment,
 )
 from app.models.audit_log import AuditLog
 from app.models.department_asset import DepartmentAsset
@@ -38,7 +41,6 @@ from app.models.org_node import OrgNode, UserOrgGrant
 from app.models.role import Role
 from app.models.std_asset import StdAssetHost, StdAssetSurface
 from app.models.user import User
-from fastapi import HTTPException
 
 _TABLES = [
     User.__table__, Role.__table__, UserOrgGrant.__table__,
@@ -46,8 +48,12 @@ _TABLES = [
     AssetDiscoveryMark.__table__, AssetDiscoveryLink.__table__, AssetLifecycleOrder.__table__,
     AssetFieldChange.__table__, AssetSystemRel.__table__, AssetTagDict.__table__, AssetTagRel.__table__,
     AssetSourceSyncState.__table__, OrgNode.__table__, AuditLog.__table__, AssetApiEndpoint.__table__,
+    NetworkSegment.__table__,
 ]
 _DB = None
+_DEPT = 1
+_OTHER_DEPT = 2
+_SEQ = [0]
 
 
 @pytest.fixture(autouse=True)
@@ -71,12 +77,14 @@ def db():
                 column.type = Integer()
     Base.metadata.create_all(engine, tables=_TABLES)
     with engine.begin() as conn:
-        for name in ("ux_asset_ip_nonterminal", "ux_asset_terminal_ip_mac", "ux_asset_terminal_ip_nomac"):
+        for name in ("ux_asset_org_ip_mac", "ux_asset_org_ip_nomac"):
             conn.execute(text(f"DROP INDEX {name}"))
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
-    session.add(OrgNode(name="运维部", status="active"))
+    session.add(OrgNode(id=_DEPT, name="运维部", status="active"))
+    session.add(OrgNode(id=_OTHER_DEPT, name="教育局", status="active"))
     session.commit()
     _DB = session
+    _SEQ[0] = 0
     yield session
     _DB = None
     session.close()
@@ -85,235 +93,451 @@ def db():
         column.type = original_type
 
 
-# 提交人和审批人是两个不同的账号，都有数据范围内的写权限
-APPLICANT = User(id=1, username="applicant", password_hash="x", role="admin", is_active=True, data_scope_all=True)
+# 认领人和审批人是两个不同的账号，都有数据范围内的全部权限
+CLAIMER = User(id=1, username="claimer", password_hash="x", role="admin", is_active=True, data_scope_all=True)
 APPROVER = User(id=2, username="approver", password_hash="x", role="admin", is_active=True, data_scope_all=True)
+ADMIN = User(id=3, username="admin", password_hash="x", role="admin", is_active=True, data_scope_all=True)
 
 
-def _host(source, source_id, ip, mac, asset_type="server"):
+def _host(source, source_id, ip, mac, asset_type="server", ipv6=""):
     _DB.add(StdAssetHost(source_code=source, source_id=source_id, device_id=1, host_key=source_id, ip=ip, mac=mac,
-                         status="online", asset_type=asset_type))
+                         ipv6=ipv6, asset_name=f"host-{source_id}", status="online", asset_type=asset_type))
     _DB.commit()
     return f"{source}:{source_id}"
 
 
-def _pool_status(key):
+def _surface(source_id, ip, mac, ipv6=""):
+    _DB.add(StdAssetSurface(source_code="FY", source_id=source_id, device_id=2, surface_kind="ip", ip=ip,
+                            mac=mac, ipv6=ipv6, hostname=f"ip-{source_id}", state="online"))
+    _DB.commit()
+    return f"FY:{source_id}"
+
+
+def _vdc(cidr, org_node_id):
+    """VDC 网段和它绑定的部门（组织节点）。"""
+    _DB.add(NetworkSegment(segment_name=f"VDC-{cidr}", segment_type="VDC_SAFETY", cidr=cidr,
+                           org_node_id=org_node_id, status="ACTIVE", source="VDC_MIGRATION", version=1))
+    _DB.commit()
+
+
+def _ledger(ip, mac=None, *, org_node_id=_DEPT, ipv6="", category_l1="VM", lifecycle="IN_USE", name=None):
+    _SEQ[0] += 1
+    asset = DepartmentAsset(
+        asset_code=f"ZA-TEST-{_SEQ[0]:06d}", asset_name=name or f"台账-{ip}", ip=ip, mac=mac, ipv6=ipv6,
+        org_node_id=org_node_id, category_l1=category_l1, lifecycle_status=lifecycle,
+        review_status="APPROVED" if lifecycle == "IN_USE" else "PENDING", inbound_mode="BATCH_IMPORT",
+        version=1,
+    )
+    _DB.add(asset)
+    _DB.commit()
+    return asset
+
+
+def _rows(ip):
+    return _DB.query(DepartmentAsset).filter(DepartmentAsset.ip == ip).order_by(DepartmentAsset.id).all()
+
+
+def _synced(key):
+    """回写一次比较结果后，按接口读取这条待认领池记录。"""
+    sync_pool_inbound_status(_DB)
+    _DB.commit()
     result = asset_v7.list_discovery_pool(
         keyword="", source=None, claim_status="all", risk=None, asset_type=None, online_status=None,
-        page=1, page_size=100, db=_DB, current=APPROVER,
+        page=1, page_size=100, db=_DB, current=ADMIN,
     )
     return next(item for item in result["items"] if item["discovery_key"] == key)
 
 
-def _claim(key):
-    asset_v7.claim_discovery(ClaimIn(discovery_key=key), db=_DB, current=APPLICANT)
-
-
-def _register(key, ip, category, mac=None, name="人工登记的资产名称"):
-    """登记资产：生成待入库资产和入库审批单。返回 (资产, 入库单号)。"""
-    body = AssetIn(asset_name=name, ip=ip, org_node_id=_DB.query(OrgNode).first().id, category_l1=category,
-                   mac=mac, claim_key=key)
-    asset_v7.create_asset(body, db=_DB, current=APPLICANT)
-    asset = _DB.query(DepartmentAsset).filter(
-        DepartmentAsset.ip == ip, DepartmentAsset.mac == normalize_ledger_mac(mac)
-    ).one()
-    order = _DB.query(AssetLifecycleOrder).filter(AssetLifecycleOrder.asset_id == asset.id).one()
-    return asset, order.order_no
+def _claim(key, user=CLAIMER):
+    return asset_v7.claim_discovery(ClaimIn(discovery_key=key), db=_DB, current=user)
 
 
 def _approve(order_no, user=APPROVER):
     return asset_v7.approve_inbound(order_no, OrderActionIn(), db=_DB, current=user)
 
 
-# ---------- 非终端 ----------
+def _order_of(key):
+    mark = _DB.query(AssetDiscoveryMark).filter_by(discovery_key=key).one()
+    return _DB.query(AssetLifecycleOrder).filter_by(asset_id=mark.ledger_asset_id).one()
 
-def test_non_terminal_claim_then_approval_fills_ledger_and_pool(db):
+
+# ---------- 比较规则 ----------
+
+def test_vdc_dept_matches_ledger_by_dept_and_ip():
+    # VDC 给出部门 1：只和同部门的记录比
+    _vdc("10.0.0.0/24", _DEPT)
+    _ledger("10.0.0.1", "AA:BB:CC:DD:EE:01", org_node_id=_DEPT)
+    _ledger("10.0.0.1", "AA:BB:CC:DD:EE:01", org_node_id=_OTHER_DEPT)
     key = _host("QT", "qt-1", "10.0.0.1", "AA:BB:CC:DD:EE:01")
-    assert _pool_status(key)["pool_status"] == "UNCLAIMED"
-
-    _claim(key)
-    assert _pool_status(key)["pool_status"] == "CLAIMED"
-    asset, order_no = _register(key, "10.0.0.1", "NETWORK")
-    # 认领后出现在入库审批里；此时还没入库，认领池不显示已入库
-    assert asset.lifecycle_status == "PENDING_INBOUND" and asset.inbound_mode == "CLAIM"
-    assert _DB.query(AssetLifecycleOrder).filter_by(order_no=order_no).one().status == "PENDING"
-    assert _pool_status(key)["pool_status"] == "CLAIMED"
-
-    result = _approve(order_no)
-
-    assert _DB.query(DepartmentAsset).filter_by(id=asset.id).one().lifecycle_status == "IN_USE"
-    item = _pool_status(key)
-    assert item["pool_status"] == "REGISTERED" and item["ledger_asset_code"] == asset.asset_code
-    assert result["asset_code"] == asset.asset_code
-    # 认领登记和自动关联都记下了发现键与台账的对应关系
-    assert _DB.query(AssetDiscoveryMark).filter_by(discovery_key=key).one().ledger_asset_id == asset.id
-    assert _DB.query(AssetDiscoveryLink).filter_by(discovery_key=key, is_active=True).count() >= 1
+    item = _synced(key)
+    assert item["match_kind"] == "DONE" and item["pool_status"] == "IN_STORAGE"
+    assert item["vdc_org_node_id"] == _DEPT and item["vdc_org_name"] == "运维部"
 
 
-def test_non_terminal_second_asset_with_same_ip_cannot_be_registered(db):
+def test_vdc_dept_is_not_matched_by_ledger_row_in_another_dept():
+    # VDC 给出部门 1，总览里只有部门 2 的同 IP 同 MAC 记录：对不上，按新增处理
+    _vdc("10.0.0.0/24", _DEPT)
+    _ledger("10.0.0.1", "AA:BB:CC:DD:EE:01", org_node_id=_OTHER_DEPT)
     key = _host("QT", "qt-1", "10.0.0.1", "AA:BB:CC:DD:EE:01")
-    _, order_no = _register(key, "10.0.0.1", "NETWORK")
-    _approve(order_no)
-    other = _host("JT", "jt-1", "10.0.0.1", "AA:BB:CC:DD:EE:02")
-    _claim(other)
-    with pytest.raises(HTTPException) as exc:
-        _register(other, "10.0.0.1", "SECURITY")
-    assert exc.value.status_code == 409
-    assert _DB.query(DepartmentAsset).count() == 1
+    item = _synced(key)
+    assert item["match_kind"] == "NEW" and item["pool_status"] == "PENDING_CLAIM"
 
 
-def test_submitter_cannot_approve_own_inbound(db):
-    key = _host("QT", "qt-1", "10.0.0.1", "AA:BB:CC:DD:EE:01")
-    _, order_no = _register(key, "10.0.0.1", "NETWORK")
-    with pytest.raises(HTTPException) as exc:
-        _approve(order_no, user=APPLICANT)
-    assert exc.value.status_code == 409
-    assert _DB.query(DepartmentAsset).one().lifecycle_status == "PENDING_INBOUND"
+def test_without_vdc_dept_matches_by_ip_only():
+    # VDC 查不到部门：只比 IP，总览记录在哪个部门都算对上
+    _ledger("10.0.0.2", "AA:BB:CC:DD:EE:02", org_node_id=_OTHER_DEPT)
+    key = _host("QT", "qt-2", "10.0.0.2", "AA:BB:CC:DD:EE:02")
+    item = _synced(key)
+    assert item["match_kind"] == "DONE" and item["vdc_org_node_id"] is None and item["vdc_org_name"] is None
 
 
-def test_rejected_claim_can_be_resubmitted_and_approved(db):
-    """退回后发现记录不再卡住：同一张入库单重开为待确认，确认后显示已入库。"""
-    key = _host("QT", "qt-again", "10.0.0.5", "AA:BB:CC:DD:EE:05")
-    _claim(key)
-    asset, order_no = _register(key, "10.0.0.5", "NETWORK")
-    asset_v7.reject_inbound(order_no, OrderActionIn(reason="归属单位填错了"), db=_DB, current=APPROVER)
-    assert asset.review_status == "REJECTED"
-    rejected_row = _pool_status(key)
-    assert rejected_row["pool_status"] == "CLAIMED" and rejected_row["claim_status_label"] == "已退回"
-    assert rejected_row["ledger_review_status"] == "REJECTED" and rejected_row["ledger_asset_code"] == asset.asset_code
+def test_ip_matching_multiple_ledger_rows_is_treated_as_no_hit():
+    # 只比 IP 时命中两条：不猜是哪一条，按未命中处理，继续待认领
+    _ledger("10.0.0.3", "AA:BB:CC:DD:EE:31", org_node_id=_DEPT)
+    _ledger("10.0.0.3", "AA:BB:CC:DD:EE:31", org_node_id=_OTHER_DEPT)
+    key = _host("QT", "qt-3", "10.0.0.3", "AA:BB:CC:DD:EE:31")
+    item = _synced(key)
+    assert item["match_kind"] == "NEW" and item["pool_status"] == "PENDING_CLAIM"
 
-    # 已退回的旧单不能再批
-    with pytest.raises(HTTPException) as exc:
-        _approve(order_no)
-    assert exc.value.status_code == 409
 
-    # 别人不能替提交人重新提交
-    with pytest.raises(HTTPException) as exc:
-        asset_v7.resubmit_inbound(order_no, OrderActionIn(), db=_DB, current=APPROVER)
-    assert exc.value.status_code == 403
+def test_empty_mac_ledger_row_is_fill_mac_and_other_mac_row_is_other():
+    _vdc("10.0.0.0/24", _DEPT)
+    _ledger("10.0.0.4", None)
+    _ledger("10.0.0.5", "AA:BB:CC:DD:EE:50")
+    fill = _synced(_host("QT", "qt-4", "10.0.0.4", "AA:BB:CC:DD:EE:04"))
+    other = _synced(_host("QT", "qt-5", "10.0.0.5", "AA:BB:CC:DD:EE:51"))
+    assert fill["match_kind"] == "FILL_MAC" and fill["need_claim"] is True
+    assert other["match_kind"] == "OTHER" and other["need_claim"] is True
+    # 需要认领的记录都还在待认领清单里（「待补全MAC」这个状态名过渡使用）
+    assert fill["pool_status"] == other["pool_status"] == "PENDING_CLAIM"
 
-    result = asset_v7.resubmit_inbound(order_no, OrderActionIn(), db=_DB, current=APPLICANT)
 
+def test_same_mac_with_ipv6_needed_is_fill_ipv6_and_otherwise_done():
+    _ledger("10.0.0.6", "AA:BB:CC:DD:EE:06", ipv6="")
+    _ledger("10.0.0.7", "AA:BB:CC:DD:EE:07", ipv6="fe80::7")
+    fill = _synced(_host("QT", "qt-6", "10.0.0.6", "AA:BB:CC:DD:EE:06", ipv6="fe80::6"))
+    done = _synced(_host("QT", "qt-7", "10.0.0.7", "aa-bb-cc-dd-ee-07", ipv6="fe80::7"))
+    assert fill["match_kind"] == "FILL_IPV6" and fill["need_claim"] is True
+    assert done["match_kind"] == "DONE" and done["need_claim"] is False and done["pool_status"] == "IN_STORAGE"
+
+
+def test_surface_ip_row_follows_the_same_rule():
+    _vdc("10.0.0.0/24", _DEPT)
+    _ledger("10.0.0.8", None)
+    item = _synced(_surface("fy-8", "10.0.0.8", "AA:BB:CC:DD:EE:08"))
+    assert item["match_kind"] == "FILL_MAC"
+
+
+def test_terminal_follows_the_same_rule_as_host():
+    _vdc("10.0.0.0/24", _DEPT)
+    _ledger("10.0.0.9", "AA:BB:CC:DD:EE:09", category_l1="TERMINAL")
+    key = _host("TQ", "tq-9", "10.0.0.9", "AA:BB:CC:DD:EE:09", asset_type="terminal")
+    assert _synced(key)["match_kind"] == "DONE"
+
+
+# ---------- 认领、审批、写入 ----------
+
+def test_fill_mac_into_empty_mac_row_only_after_approval():
+    # 导入时 MAC 空着；清洗表随后出现同一 IP 的一个真实 MAC
+    _vdc("10.0.1.0/24", _DEPT)
+    original = _ledger("10.0.1.1", None, name="人工填写的名称")
+    key = _host("QT", "qt-11", "10.0.1.1", "AA:BB:CC:DD:EE:11", ipv6="fe80::11")
     _DB.expire_all()
-    assert result["order_no"] == order_no and result["resubmit_count"] == 1
-    # 每条资产只有一张入库单：重开的是原单，不另开新单；提交人仍是原来那位
-    reopened = _DB.query(AssetLifecycleOrder).filter(AssetLifecycleOrder.asset_id == asset.id).one()
-    assert reopened.order_no == order_no and reopened.status == "PENDING"
-    assert reopened.applicant_id == APPLICANT.id and reopened.review_comment is None
-    assert _DB.query(DepartmentAsset).filter(DepartmentAsset.id == asset.id).one().review_status == "PENDING"
-    assert _pool_status(key)["pool_status"] == "CLAIMED"
+    item = _synced(key)
+    assert item["match_kind"] == "FILL_MAC" and item["pool_status"] == "PENDING_CLAIM"
+    assert _rows("10.0.1.1") == [original] and original.mac is None
 
-    # 重开后的单不能再当作已退回的单提交一次
-    with pytest.raises(HTTPException) as exc:
-        asset_v7.resubmit_inbound(order_no, OrderActionIn(), db=_DB, current=APPLICANT)
-    assert exc.value.status_code == 409
+    result = _claim(key)
+    _DB.expire_all()
+    # 认领后进入入库确认，审批前总览没有被写入
+    assert result["order_no"].startswith("RK-")
+    order = _order_of(key)
+    assert order.status == "PENDING"
+    assert _synced(key)["pool_status"] == "IN_FLOW"
+    original = _DB.query(DepartmentAsset).filter_by(id=original.id).one()
+    assert original.mac is None and original.ipv6 == ""
 
-    # 重开后提交人没变：提交人仍然不能确认本人提交的入库
-    with pytest.raises(HTTPException) as exc:
-        _approve(order_no, user=APPLICANT)
-    assert exc.value.status_code == 409
-
-    _approve(order_no)
-    assert _pool_status(key)["pool_status"] == "REGISTERED"
-
-
-def test_pending_order_cannot_be_resubmitted(db):
-    key = _host("QT", "qt-pending", "10.0.0.6", "AA:BB:CC:DD:EE:06")
-    _, order_no = _register(key, "10.0.0.6", "NETWORK")
-    with pytest.raises(HTTPException) as exc:
-        asset_v7.resubmit_inbound(order_no, OrderActionIn(), db=_DB, current=APPLICANT)
-    assert exc.value.status_code == 409
+    approved = _approve(order.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.1.1")
+    # MAC 补进原来那条导入记录，不另起一行；清洗表有 IPv6 也补上；人工字段不变
+    assert len(rows) == 1 and rows[0].id == original.id
+    assert rows[0].mac == "AA:BB:CC:DD:EE:11" and rows[0].ipv6 == "fe80::11"
+    assert rows[0].asset_name == "人工填写的名称" and rows[0].inbound_mode == "BATCH_IMPORT"
+    assert approved["merged"] is True and approved["asset_code"] == rows[0].asset_code
+    # 合并进原行的入库单连同占位记录一起删除
+    assert _DB.query(AssetLifecycleOrder).filter_by(order_no=order.order_no).count() == 0
+    assert _synced(key)["pool_status"] == "IN_STORAGE"
 
 
-# ---------- 终端 ----------
-
-def test_terminal_matches_by_ip_and_mac(db):
-    key = _host("TQ", "tq-1", "10.0.0.2", "AA:BB:CC:DD:EE:01", asset_type="terminal")
-    same_ip_other_mac = _host("TQ", "tq-2", "10.0.0.2", "AA:BB:CC:DD:EE:02", asset_type="terminal")
-    server_same_ip = _host("QT", "qt-2", "10.0.0.2", "AA:BB:CC:DD:EE:01")
+def test_same_mac_only_fills_empty_ipv6():
+    _ledger("10.0.2.1", "AA:BB:CC:DD:EE:21", ipv6="")
+    key = _host("QT", "qt-21", "10.0.2.1", "AA:BB:CC:DD:EE:21", ipv6="fe80::21")
+    assert _synced(key)["match_kind"] == "FILL_IPV6"
     _claim(key)
-    asset, order_no = _register(key, "10.0.0.2", "TERMINAL", mac="aa-bb-cc-dd-ee-01", name="终端-人工命名")
-    _approve(order_no)
+    order = _order_of(key)
+    _approve(order.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.2.1")
+    assert len(rows) == 1
+    assert rows[0].mac == "AA:BB:CC:DD:EE:21" and rows[0].ipv6 == "fe80::21"
 
-    assert _pool_status(key)["pool_status"] == "REGISTERED"
-    assert _pool_status(same_ip_other_mac)["pool_status"] == "UNCLAIMED"
-    assert _pool_status(server_same_ip)["pool_status"] == "UNCLAIMED"
-    # 资产名称是人工登记的值
-    assert _DB.query(DepartmentAsset).filter_by(id=asset.id).one().asset_name == "终端-人工命名"
-    # 自动关联只关联同一 IP+MAC 的终端记录
-    linked = {link.discovery_key for link in _DB.query(AssetDiscoveryLink).filter_by(asset_id=asset.id, is_active=True)}
-    assert key in linked and same_ip_other_mac not in linked and server_same_ip not in linked
-    # 同一终端 IP+MAC 不能再登记第二条
-    dup = _host("TQ", "tq-3", "10.0.0.2", "AA:BB:CC:DD:EE:01", asset_type="terminal")
-    _claim(dup)
+
+def test_existing_ipv6_is_not_overwritten_when_mac_is_filled():
+    # 补 MAC 时原行已经有 IPv6：保留原值，不用清洗表的覆盖
+    _vdc("10.0.2.0/24", _DEPT)
+    _ledger("10.0.2.2", None, ipv6="fe80::old")
+    key = _host("QT", "qt-22", "10.0.2.2", "AA:BB:CC:DD:EE:22", ipv6="fe80::new")
+    _claim(key)
+    _approve(_order_of(key).order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.2.2")
+    assert len(rows) == 1 and rows[0].mac == "AA:BB:CC:DD:EE:22" and rows[0].ipv6 == "fe80::old"
+
+
+def test_new_row_is_written_only_after_approval():
+    _vdc("10.0.3.0/24", _DEPT)
+    key = _host("QT", "qt-31", "10.0.3.1", "AA:BB:CC:DD:EE:31", ipv6="fe80::31")
+    assert _synced(key)["match_kind"] == "NEW"
+    _claim(key)
+    order = _order_of(key)
+    # 认领后只有一条待审批的占位记录，总览（已入库）里还没有这个 IP
+    pending = _rows("10.0.3.1")
+    assert len(pending) == 1 and pending[0].lifecycle_status == "PENDING_INBOUND"
+    _approve(order.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.3.1")
+    # 新写一行：IP、MAC、IPv6，匹配用到了部门就写入该部门
+    assert len(rows) == 1 and rows[0].id == pending[0].id and rows[0].lifecycle_status == "IN_USE"
+    assert (rows[0].mac, rows[0].ipv6, rows[0].org_node_id) == ("AA:BB:CC:DD:EE:31", "fe80::31", _DEPT)
+    assert _synced(key)["pool_status"] == "IN_STORAGE"
+
+
+def test_new_row_without_vdc_dept_has_no_department():
+    key = _host("QT", "qt-32", "10.0.3.2", "AA:BB:CC:DD:EE:32")
+    _claim(key)
+    _approve(_order_of(key).order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.3.2")
+    assert len(rows) == 1 and rows[0].org_node_id is None and rows[0].ipv6 == ""
+
+
+def test_other_mac_is_written_as_a_new_row():
+    _vdc("10.0.4.0/24", _DEPT)
+    original = _ledger("10.0.4.1", "AA:BB:CC:DD:EE:41")
+    key = _host("JT", "jt-41", "10.0.4.1", "AA:BB:CC:DD:EE:42")
+    assert _synced(key)["match_kind"] == "OTHER"
+    _claim(key)
+    _approve(_order_of(key).order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.4.1")
+    assert [row.mac for row in rows] == ["AA:BB:CC:DD:EE:41", "AA:BB:CC:DD:EE:42"]
+    assert rows[0].id == original.id and rows[1].org_node_id == _DEPT
+
+
+def test_multi_mac_first_fills_original_then_adds_row():
+    # 同一 IP 两个真实 MAC，总览先有一条 MAC 空着的导入记录
+    _vdc("10.0.5.0/24", _DEPT)
+    original = _ledger("10.0.5.1", None)
+    key_a = _host("QT", "qt-a", "10.0.5.1", "AA:BB:CC:DD:EE:A1")
+    key_b = _host("JT", "jt-b", "10.0.5.1", "AA:BB:CC:DD:EE:B1")
+    assert _synced(key_a)["match_kind"] == "MULTI_MAC"
+    assert _synced(key_b)["match_kind"] == "MULTI_MAC"
+
+    _claim(key_a)
+    order_a = _order_of(key_a)
+    _approve(order_a.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.5.1")
+    # 先审批通过的补进原来那条空 MAC 记录
+    assert len(rows) == 1 and rows[0].id == original.id and rows[0].mac == "AA:BB:CC:DD:EE:A1"
+
+    _claim(key_b)
+    _approve(_order_of(key_b).order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.5.1")
+    # 后面审批通过的其他 MAC：总览再增一行，没有留下空 MAC 的旧行
+    assert [(row.id, row.mac) for row in rows] == [
+        (original.id, "AA:BB:CC:DD:EE:A1"), (rows[1].id, "AA:BB:CC:DD:EE:B1"),
+    ]
+    assert all(row.mac for row in rows)
+    assert _synced(key_a)["pool_status"] == _synced(key_b)["pool_status"] == "IN_STORAGE"
+
+
+def test_second_mac_approved_while_original_still_empty_fills_original():
+    # 两条不同 MAC 的认领，后审批的那条先到：补进原行的是它，先到的那条另起一行
+    _vdc("10.0.6.0/24", _DEPT)
+    original = _ledger("10.0.6.1", None)
+    key_a = _host("QT", "qt-a", "10.0.6.1", "AA:BB:CC:DD:EE:A2")
+    key_b = _host("JT", "jt-b", "10.0.6.1", "AA:BB:CC:DD:EE:B2")
+    _claim(key_a)
+    order_a = _order_of(key_a)
+    _claim(key_b)
+    _approve(_order_of(key_b).order_no)
+    _approve(order_a.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.6.1")
+    assert len(rows) == 2
+    assert [(row.id, row.mac) for row in rows] == sorted(
+        [(original.id, "AA:BB:CC:DD:EE:B2"), (rows[1].id, "AA:BB:CC:DD:EE:A2")]
+    )
+
+
+def test_rejection_does_not_write_ledger():
+    _vdc("10.0.7.0/24", _DEPT)
+    original = _ledger("10.0.7.1", None)
+    key = _host("QT", "qt-71", "10.0.7.1", "AA:BB:CC:DD:EE:71")
+    _claim(key)
+    order = _order_of(key)
+    asset_v7.reject_inbound(order.order_no, OrderActionIn(reason="归属单位填错了"), db=_DB, current=APPROVER)
+    _DB.expire_all()
+    original = _DB.query(DepartmentAsset).filter_by(id=original.id).one()
+    # 被退回的占位记录还在审批里，总览里已入库的记录没有被写入
+    assert original.mac is None
+    assert [row for row in _rows("10.0.7.1") if row.lifecycle_status == "IN_USE"] == [original]
+    assert _synced(key)["pool_status"] == "IN_FLOW"
+
+    # 原提交人重新提交，审批通过后才写入
+    asset_v7.resubmit_inbound(order.order_no, OrderActionIn(), db=_DB, current=CLAIMER)
+    _approve(order.order_no)
+    _DB.expire_all()
+    assert len(_rows("10.0.7.1")) == 1 and _rows("10.0.7.1")[0].mac == "AA:BB:CC:DD:EE:71"
+
+
+def test_already_aligned_record_cannot_be_claimed():
+    _ledger("10.0.8.1", "AA:BB:CC:DD:EE:81")
+    key = _host("QT", "qt-81", "10.0.8.1", "AA:BB:CC:DD:EE:81")
+    assert _synced(key)["need_claim"] is False
     with pytest.raises(HTTPException) as exc:
-        _register(dup, "10.0.0.2", "TERMINAL", mac="AA:BB:CC:DD:EE:01")
+        _claim(key)
     assert exc.value.status_code == 409
-    assert _DB.query(DepartmentAsset).count() == 1
-    # 同一 IP 不同 MAC 可以再登记
-    other = _host("TQ", "tq-4", "10.0.0.2", "AA:BB:CC:DD:EE:03", asset_type="terminal")
-    _claim(other)
-    _register(other, "10.0.0.2", "TERMINAL", mac="AA:BB:CC:DD:EE:03")
-    assert _DB.query(DepartmentAsset).count() == 2
 
 
-def test_terminal_registered_without_mac_becomes_pending_until_selected(db):
-    key = _host("TQ", "tq-1", "10.0.0.3", "AA:BB:CC:DD:EE:31", asset_type="terminal")
-    _host("TQ", "tq-2", "10.0.0.3", "AA:BB:CC:DD:EE:32", asset_type="terminal")
+def test_record_cannot_be_claimed_twice():
+    key = _host("QT", "qt-91", "10.0.9.1", "AA:BB:CC:DD:EE:91")
     _claim(key)
-    _, order_no = _register(key, "10.0.0.3", "TERMINAL")
-    _approve(order_no)
-    # 这个 IP 有两个 MAC，不能自动挑：记录对应到待补全记录，选定后才算已入库
-    assert _pool_status(key)["pool_status"] == "MAC_PENDING"
-    assert _pool_status("TQ:tq-2")["pool_status"] == "MAC_PENDING"
-    asset = _DB.query(DepartmentAsset).one()
-    select_ledger_mac(_DB, asset, "AA:BB:CC:DD:EE:31")
-    sync_pool_inbound_status(_DB)
-    _DB.commit()
-    assert _pool_status(key)["pool_status"] == "REGISTERED"
-    assert _pool_status("TQ:tq-2")["pool_status"] == "UNCLAIMED"
+    with pytest.raises(HTTPException) as exc:
+        _claim(key)
+    assert exc.value.status_code == 409
+    assert _DB.query(AssetLifecycleOrder).count() == 1
 
 
-# ---------- 审批通过后补 MAC ----------
-
-def test_approval_fills_mac_when_ip_has_single_mac(db):
-    key = _host("QT", "qt-1", "10.0.0.4", "AA:BB:CC:DD:EE:41")
+def test_submitter_cannot_approve_own_inbound():
+    key = _host("QT", "qt-92", "10.0.9.2", "AA:BB:CC:DD:EE:92")
     _claim(key)
-    asset, order_no = _register(key, "10.0.0.4", "NETWORK")
-    assert asset.mac is None
-    result = _approve(order_no)
-    assert result["mac"] == "AA:BB:CC:DD:EE:41" and result["mac_backfill"]["auto_filled"] == 1
-    assert _DB.query(DepartmentAsset).filter_by(id=asset.id).one().mac == "AA:BB:CC:DD:EE:41"
+    with pytest.raises(HTTPException) as exc:
+        _approve(_order_of(key).order_no, user=CLAIMER)
+    assert exc.value.status_code == 409
+    # 提交人审批被拒绝后，占位记录还在待入库，没有写进总览
+    assert [row.lifecycle_status for row in _rows("10.0.9.2")] == ["PENDING_INBOUND"]
 
 
-def test_approval_does_not_pick_mac_when_conflicting(db):
-    _host("QT", "qt-a", "10.0.0.5", "AA:BB:CC:DD:EE:51")
-    _host("QT", "qt-b", "10.0.0.5", "AA:BB:CC:DD:EE:52")
-    _claim("QT:qt-a")
-    _, order_no = _register("QT:qt-a", "10.0.0.5", "NETWORK")
-    result = _approve(order_no)
-    assert result["mac"] is None and result["mac_backfill"]["pending_select"] == 1
-    assert _DB.query(DepartmentAsset).one().extra_fields["mac_status"] == "PENDING_SELECT"
-
-
-# ---------- 认领与回写 ----------
-
-def test_claim_requires_record_in_cleaned_tables(db):
+def test_claim_requires_record_in_cleaned_tables():
     with pytest.raises(HTTPException) as exc:
         _claim("QT:not-exist")
     assert exc.value.status_code == 404
-    with pytest.raises(HTTPException) as exc:
-        _claim("GC:cloud-host-1")
-    assert exc.value.status_code == 404
 
 
-def test_sync_keeps_link_to_pending_asset_and_does_not_auto_match_it(db):
-    key = _host("QT", "qt-1", "10.0.0.6", "AA:BB:CC:DD:EE:61")
-    other = _host("JT", "jt-1", "10.0.0.6", "AA:BB:CC:DD:EE:62")
-    _claim(key)
-    _register(key, "10.0.0.6", "NETWORK")
+def test_manual_entry_approval_does_not_fill_mac():
+    # 手工录入（不是认领来的）入库单审批通过：清洗表里有同一 IP 的 MAC 也不自动补
+    _host("QT", "qt-93", "10.0.9.3", "AA:BB:CC:DD:EE:93")
+    asset_v7.create_asset(
+        AssetIn(asset_name="手工录入的资产", ip="10.0.9.3", org_node_id=_DEPT, category_l1="VM"),
+        db=_DB, current=CLAIMER,
+    )
+    order = _DB.query(AssetLifecycleOrder).one()
+    _approve(order.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.9.3")
+    assert len(rows) == 1 and rows[0].lifecycle_status == "IN_USE" and rows[0].mac is None
+
+
+def test_registration_form_with_claim_key_is_approved_by_the_same_rule():
+    # 带着发现键去登记页提交入库单：审批通过后按同一套规则写入
+    key = _host("QT", "qt-94", "10.0.9.4", "AA:BB:CC:DD:EE:94", ipv6="fe80::94")
+    asset_v7.create_asset(
+        AssetIn(asset_name="登记的资产", ip="10.0.9.4", org_node_id=_OTHER_DEPT, category_l1="VM",
+                mac="AA:BB:CC:DD:EE:94", claim_key=key),
+        db=_DB, current=CLAIMER,
+    )
+    order = _DB.query(AssetLifecycleOrder).one()
+    assert _rows("10.0.9.4")[0].lifecycle_status == "PENDING_INBOUND"
+    _approve(order.order_no)
+    _DB.expire_all()
+    rows = _rows("10.0.9.4")
+    assert len(rows) == 1 and rows[0].lifecycle_status == "IN_USE"
+    assert (rows[0].mac, rows[0].ipv6, rows[0].org_node_id) == ("AA:BB:CC:DD:EE:94", "fe80::94", _OTHER_DEPT)
+    assert _DB.query(AssetDiscoveryMark).filter_by(discovery_key=key).one().ledger_asset_id == rows[0].id
+def _synced_status(claim_status):
+    """按接口读取指定筛选下的待认领清单（只读回写结果）。"""
+    return asset_v7.list_discovery_pool(
+        keyword="", source=None, claim_status=claim_status, risk=None, asset_type=None, online_status=None,
+        page=1, page_size=100, db=_DB, current=ADMIN,
+    )["items"]
+
+def test_rejected_claim_is_still_in_flow_until_approved():
+    # 已退回、还没有重新提交走完：流转中；审批通过后才算入库
+    _ledger("10.0.0.12", mac=None)
+    key = _host("QT", "qt-12", "10.0.0.12", "AA:BB:CC:DD:EE:12")
     sync_pool_inbound_status(_DB)
     _DB.commit()
-    # 认领登记建立的对应对应到审批中的记录，保留；其他来源的记录不会因为台账里有待审批记录而显示已入库
-    assert _pool_status(key)["pool_status"] == "CLAIMED"
-    assert _pool_status(other)["pool_status"] == "UNCLAIMED"
+    admin = User(id=1, username="admin", password_hash="x", role="admin", is_active=True, data_scope_all=True)
+    other = User(id=2, username="other", password_hash="x", role="admin", is_active=True, data_scope_all=True)
+    from app.api.v1.asset_v7 import ClaimIn, OrderActionIn
+    order_no = asset_v7.claim_discovery(ClaimIn(discovery_key=key), db=_DB, current=admin)["order_no"]
+    assert _synced_status("claimed")[0]["discovery_key"] == key
+    asset_v7.reject_inbound(order_no, OrderActionIn(reason="归属单位填错了"), db=_DB, current=other)
+    _DB.commit()
+    assert _synced_status("claimed")[0]["discovery_key"] == key
+    assert _DB.query(DepartmentAsset).filter(DepartmentAsset.lifecycle_status == "IN_USE").one().mac is None
+    asset_v7.resubmit_inbound(order_no, OrderActionIn(), db=_DB, current=admin)
+    _DB.commit()
+    assert _synced_status("claimed")[0]["discovery_key"] == key
+    _approve(order_no, user=other)
+    _DB.commit()
+    assert _synced_status("claimed") == []
+    assert _synced_status("registered")[0]["discovery_key"] == key
+
+
+def test_registration_rejects_done_or_mismatched_claim_key():
+    done = _host("QT", "qt-95", "10.0.9.5", "AA:BB:CC:DD:EE:95")
+    _ledger("10.0.9.5", "AA:BB:CC:DD:EE:95")
+    sync_pool_inbound_status(_DB)
+    _DB.commit()
+    with pytest.raises(HTTPException) as done_exc:
+        asset_v7.create_asset(
+            AssetIn(asset_name="已对齐还登记", ip="10.0.9.5", org_node_id=_DEPT, category_l1="VM",
+                    mac="AA:BB:CC:DD:EE:95", claim_key=done),
+            db=_DB, current=CLAIMER,
+        )
+    assert done_exc.value.status_code == 409
+
+    key = _host("QT", "qt-96", "10.0.9.6", "AA:BB:CC:DD:EE:96")
+    with pytest.raises(HTTPException) as ip_exc:
+        asset_v7.create_asset(
+            AssetIn(asset_name="IP不一致", ip="10.0.9.7", org_node_id=_DEPT, category_l1="VM",
+                    mac="AA:BB:CC:DD:EE:96", claim_key=key),
+            db=_DB, current=CLAIMER,
+        )
+    assert ip_exc.value.status_code == 422
+
+
+def test_inbound_auto_link_uses_ip_and_mac_for_host_and_surface():
+    key = _host("QT", "qt-97", "10.0.9.7", "AA:BB:CC:DD:EE:97")
+    _host("JT", "jt-97", "10.0.9.7", "AA:BB:CC:DD:EE:97")
+    _host("TQ", "tq-97", "10.0.9.7", "AA:BB:CC:DD:EE:98", asset_type="terminal")
+    _surface("fy-97", "10.0.9.7", "AA:BB:CC:DD:EE:97")
+    asset_v7.claim_discovery(ClaimIn(discovery_key=key), db=_DB, current=CLAIMER)
+    _approve(_order_of(key).order_no)
+    _DB.expire_all()
+    asset = _rows("10.0.9.7")[0]
+    linked = {
+        row.discovery_key
+        for row in _DB.query(AssetDiscoveryLink).filter_by(asset_id=asset.id, is_active=True)
+    }
+    assert "QT:qt-97" in linked
+    assert "JT:jt-97" in linked
+    assert "FY:fy-97" in linked
+    assert "TQ:tq-97" not in linked
+
+

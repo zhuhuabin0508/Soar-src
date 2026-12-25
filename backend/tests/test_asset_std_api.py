@@ -22,7 +22,7 @@ from fastapi import FastAPI, HTTPException
 from fastapi.testclient import TestClient
 import pytest
 from sqlalchemy import JSON, BigInteger, Integer, create_engine, event
-from sqlalchemy.dialects.postgresql import JSONB
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -30,6 +30,7 @@ from app.api.v1 import asset_std as asset_std_api
 from app.api.v1.asset_std import router as std_router
 from celery.exceptions import Retry
 from app.core import asset_std_clean
+from app.core.asset_pool_status import sync_pool_inbound_status
 from app.core.timezone import beijing_now
 from app.database import Base, get_db
 from app.dependencies import get_current_user
@@ -37,6 +38,8 @@ from app.models.audit_log import AuditLog
 from app.models.device import Device
 from app.models.foeye3_host import Foeye3HostAsset
 from app.models.foeye3_service import Foeye3ServiceAsset
+from app.models.asset_v7 import AssetDiscoveryMark, NetworkSegment
+from app.models.department_asset import DepartmentAsset
 from app.models.govcloud_asset import GovCloudImportBatch
 from app.models.jiaotu_asset_item import JiaotuAssetItem
 from app.models.jiaotu_host import JiaotuHostAsset
@@ -57,6 +60,7 @@ _TABLES = [
     QingtengComponentAsset.__table__, TianqingSoftwareAsset.__table__, JiaotuAssetItem.__table__,
     QingtengAssetItem.__table__, Foeye3HostAsset.__table__, Foeye3ServiceAsset.__table__,
     StdAssetHost.__table__, StdAssetComponent.__table__, StdAssetItem.__table__, StdAssetSurface.__table__,
+    DepartmentAsset.__table__, AssetDiscoveryMark.__table__, NetworkSegment.__table__,
 ]
 
 _engine = create_engine("sqlite://", connect_args={"check_same_thread": False}, poolclass=StaticPool)
@@ -82,10 +86,10 @@ def _reset_tables(tmp_path):
     _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
     # SQLite 渲染不了 PostgreSQL 的 JSONB，建表期间把这些列临时按普通 JSON 处理
     swapped = [(column, column.type) for table in _TABLES for column in table.columns
-               if isinstance(column.type, (JSONB, BigInteger))]
+               if isinstance(column.type, (JSONB, BigInteger, ARRAY))]
     for column, _ in swapped:
         # SQLite 的自增主键只认 INTEGER，公共表的 BIGSERIAL 主键在测试里按 INTEGER 建表
-        column.type = JSON() if isinstance(column.type, JSONB) else Integer()
+        column.type = Integer() if isinstance(column.type, BigInteger) else JSON()
     try:
         Base.metadata.drop_all(_engine, tables=_TABLES)
         Base.metadata.create_all(_engine, tables=_TABLES)
@@ -189,6 +193,27 @@ def test_lists_paginate_with_page_size_cap():
     assert client.get("/asset/v7/std/components", params={"page_size": 200}).json()["page_size"] == 200
     assert client.get("/asset/v7/std/items", params={"item_kind": "account"}).json()["total"] == 1
     assert client.get("/asset/v7/std/items", params={"item_kind": "process"}).json()["total"] == 0
+
+
+def test_host_lists_filter_by_source_type_and_keyword():
+    db = _SessionLocal()
+    _seed(db)
+    db.add(StdAssetHost(id=2, source_code="TQ", source_id="3:pc-b", device_id=3, host_key="pc-b",
+                        asset_type="terminal", ip="10.0.0.2", mac="AA:BB:CC:DD:EE:FF"))
+    db.commit()
+    db.close()
+    client = _client(_admin())
+    path = "/asset/v7/std/hosts"
+
+    assert client.get(path).json()["total"] == 2
+    assert client.get(path, params={"asset_type": "terminal"}).json()["total"] == 1
+    assert client.get(path, params={"asset_type": "server"}).json()["total"] == 1
+    assert client.get(path, params={"source_code": "tq"}).json()["total"] == 1
+    # 来源、类型、关键字可以叠加
+    assert client.get(path, params={"source_code": "TQ", "asset_type": "terminal", "q": "10.0.0.2"}).json()["total"] == 1
+    assert client.get(path, params={"source_code": "TQ", "asset_type": "server"}).json()["total"] == 0
+    # 组件、明细没有 MAC 列
+    assert "mac" not in client.get("/asset/v7/std/components").json()["items"][0]
 
 
 # ============================================================================
@@ -903,3 +928,51 @@ def test_sync_task_dispatches_clean_for_its_tables_after_success(monkeypatch):
     before = len(dispatched)
     run_sync("failed")
     assert len(dispatched) == before
+
+
+def test_flow_status_is_only_on_host_and_surface_ip_rows():
+    # 主机行：清洗后有 IPv4 和真实 MAC 的才进入流转；缺 MAC 的行流转状态留空
+    db = _SessionLocal()
+    _seed(db)
+    db.add(StdAssetHost(id=2, source_code="QT", source_id="1:agent-b", device_id=1, host_key="agent-b", ip="10.0.0.2", asset_type="server"))
+    db.add(StdAssetHost(id=3, source_code="QT", source_id="1:agent-c", device_id=1, host_key="agent-c", ip="10.0.0.3",
+                         mac="FA:16:3E:24:C3:E3", asset_type="server"))
+    db.add(StdAssetSurface(id=1, source_code="FY", source_id="4:10.0.0.9", device_id=4, surface_kind="ip", ip="10.0.0.9", mac="FA:16:3E:24:C3:E3"))
+    db.add(StdAssetSurface(id=2, source_code="FY", source_id="4:10.0.0.9:443:tcp", device_id=4, surface_kind="service", ip="10.0.0.9", mac="FA:16:3E:24:C3:E3"))
+    db.commit()
+    sync_pool_inbound_status(db)
+    db.commit()
+    db.close()
+    client = _client(_admin())
+
+    hosts = {r["source_id"]: r for r in client.get("/asset/v7/std/hosts").json()["items"]}
+    assert hosts["1:agent-a"]["flow_status"] == ""
+    assert hosts["1:agent-c"]["flow_status"] == "PENDING_CLAIM" and hosts["1:agent-c"]["flow_status_label"] == "待认领"
+    assert hosts["1:agent-b"]["flow_status"] == "" and hosts["1:agent-b"]["flow_status_label"] == ""
+
+    surfaces = {r["surface_kind"]: r for r in client.get("/asset/v7/std/surfaces").json()["items"]}
+    assert surfaces["ip"]["flow_status"] == "PENDING_CLAIM"
+    # 测绘端口行不进入流转，留空
+    assert surfaces["service"]["flow_status"] == ""
+
+    # 组件、明细没有流转状态
+    for path in ("/asset/v7/std/components", "/asset/v7/std/items"):
+        assert all("flow_status" not in r for r in client.get(path).json()["items"])
+
+
+def test_stale_marks_do_not_show_flow_on_rows_outside_the_pool():
+    # 标记表里即使留着旧记录，缺 MAC 的主机行和测绘端口行也不展示流转状态
+    db = _SessionLocal()
+    _seed(db)
+    db.add(StdAssetHost(id=2, source_code="QT", source_id="1:agent-b", device_id=1, host_key="agent-b", ip="10.0.0.2", asset_type="server"))
+    db.add(StdAssetSurface(id=2, source_code="FY", source_id="4:10.0.0.9:443:tcp", device_id=4, surface_kind="service", ip="10.0.0.9", mac="FA:16:3E:24:C3:E3"))
+    db.add(AssetDiscoveryMark(discovery_key="QT:1:agent-b", source_code="QT", source_table="std_asset_host", source_record_id="1:agent-b", match_kind="NEW", version=1))
+    db.add(AssetDiscoveryMark(discovery_key="FY:4:10.0.0.9:443:tcp", source_code="FY", source_table="std_asset_surface", source_record_id="4:10.0.0.9:443:tcp", match_kind="NEW", version=1))
+    db.commit()
+    db.close()
+    client = _client(_admin())
+
+    hosts = {r["source_id"]: r for r in client.get("/asset/v7/std/hosts").json()["items"]}
+    assert hosts["1:agent-b"]["flow_status"] == "" and hosts["1:agent-b"]["flow_status_label"] == ""
+    surfaces = {r["surface_kind"]: r for r in client.get("/asset/v7/std/surfaces").json()["items"]}
+    assert surfaces["service"]["flow_status"] == "" and surfaces["service"]["flow_status_label"] == ""

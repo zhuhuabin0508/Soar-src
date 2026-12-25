@@ -1,6 +1,6 @@
 """总览 IPv6 展示测试。
 
-匹配仍只用 IPv4。这里只核对：按台账 IPv4 从清洗表取出 IPv6；终端有 MAC 时按 IPv4+MAC 取；
+匹配仍只用 IPv4。这里只核对：台账有 MAC 时按 IPv4+MAC 取 IPv6；MAC 空着且这个 IP 只有一种 IPv6 才取；
 没有 IPv6 就留空，不编造。
 """
 import sys
@@ -36,7 +36,7 @@ def db():
                 column.type = Integer()
     Base.metadata.create_all(engine, tables=_TABLES)
     with engine.begin() as conn:
-        for name in ("ux_asset_ip_nonterminal", "ux_asset_terminal_ip_mac", "ux_asset_terminal_ip_nomac"):
+        for name in ("ux_asset_org_ip_mac", "ux_asset_org_ip_nomac"):
             conn.execute(text(f"DROP INDEX IF EXISTS {name}"))
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
     yield session
@@ -76,11 +76,25 @@ def test_non_terminal_shows_ipv6_by_ipv4(db):
     assert ledger_ipv6_map(db, [asset])[asset.id] == "fe80::1"
 
 
-def test_terminal_with_mac_does_not_take_other_mac_ipv6(db):
+def test_ledger_with_mac_does_not_take_other_mac_ipv6(db):
     asset = _ledger(db, "10.0.0.2", "TERMINAL", "AA:BB:CC:DD:EE:02")
     _host(db, "tq-a", "10.0.0.2", "AA:BB:CC:DD:EE:02", "fe80::2", asset_type="terminal")
     _host(db, "tq-b", "10.0.0.2", "AA:BB:CC:DD:EE:99", "fe80::99", asset_type="terminal")
     assert ledger_ipv6_map(db, [asset])[asset.id] == "fe80::2"
+
+
+def test_non_terminal_with_mac_does_not_take_other_mac_ipv6(db):
+    asset = _ledger(db, "10.0.0.5", "NETWORK", "AA:BB:CC:DD:EE:05")
+    _host(db, "qt-5a", "10.0.0.5", "AA:BB:CC:DD:EE:05", "fe80::5")
+    _host(db, "qt-5b", "10.0.0.5", "AA:BB:CC:DD:EE:55", "fe80::55")
+    assert ledger_ipv6_map(db, [asset])[asset.id] == "fe80::5"
+
+
+def test_empty_mac_leaves_ipv6_empty_when_ip_has_multiple_values(db):
+    asset = _ledger(db, "10.0.0.6", "VM")
+    _host(db, "qt-6a", "10.0.0.6", "AA:BB:CC:DD:EE:06", "fe80::6")
+    _host(db, "qt-6b", "10.0.0.6", "AA:BB:CC:DD:EE:66", "fe80::66")
+    assert ledger_ipv6_map(db, [asset])[asset.id] == ""
 
 
 def test_missing_ipv6_stays_empty(db):

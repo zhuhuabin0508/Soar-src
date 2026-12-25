@@ -65,7 +65,7 @@ def db():
                 column.type = Integer()
     Base.metadata.create_all(engine, tables=_TABLES)
     with engine.begin() as conn:
-        for name in ("ux_asset_ip_nonterminal", "ux_asset_terminal_ip_mac", "ux_asset_terminal_ip_nomac"):
+        for name in ("ux_asset_org_ip_mac", "ux_asset_org_ip_nomac"):
             conn.execute(text(f"DROP INDEX {name}"))
     session = sessionmaker(bind=engine, autoflush=False, autocommit=False)()
     yield session
