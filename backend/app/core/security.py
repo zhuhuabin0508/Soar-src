@@ -614,6 +614,8 @@ def _ensure_asset_v7_migrations(engine) -> None:
             "ip_external": "VARCHAR(256)",
             "ip_internal": "VARCHAR(256)",
             "mac": "VARCHAR(32)",
+            # IPv6 只保存、只展示：不参与导入判重，不参与唯一键
+            "ipv6": "VARCHAR(512) NOT NULL DEFAULT ''",
             "lifecycle_status": "VARCHAR(24) NOT NULL DEFAULT 'PENDING_INBOUND'",
             "review_status": "VARCHAR(16) NOT NULL DEFAULT 'PENDING'",
             "inbound_mode": "VARCHAR(16) NOT NULL DEFAULT 'MANUAL'",
@@ -736,49 +738,37 @@ def _ensure_asset_v7_migrations(engine) -> None:
             except Exception as exc:  # noqa: BLE001
                 logger.warning("资产 V7 索引创建失败（忽略）: %s", exc)
 
-    # 部分唯一索引单独处理：历史脏数据（重复 IP/序列号）会导致失败，
+    # 部分唯一索引单独处理：历史数据冲突会导致建索引失败，
     # 按约定只输出冲突清单，不自动改值。
-    # 旧的「未退库资产一律按 IP 唯一」索引已废弃：终端允许同一 IP 不同 MAC 并存。
-    # 终端判断同时认编码和历史中文类别：TERMINAL / 终端资产 / 终端设备。
-    terminal_in = "btrim(category_l1) IN ('TERMINAL', '终端资产', '终端设备')"
-    terminal_not_in = "(category_l1 IS NULL OR btrim(category_l1) NOT IN ('TERMINAL', '终端资产', '终端设备'))"
-    # 用于判断已有索引的定义是否还是旧口径
-    outdated_marker = "'终端设备'"
+    # 唯一键 = 所属部门 + IP（不再按是否终端拆分）：
+    #   MAC 有值：同一部门同一 IP 同一 MAC 唯一；MAC 为空：同一部门同一 IP 最多一条。
+    # 部门为空按 0 比较，与应用层 find_ledger_conflict 同口径。
     with engine.begin() as conn:
-        conn.execute(text("DROP INDEX IF EXISTS ux_asset_ip_active"))
         # 认领标记：一条台账记录允许对应多条来源记录（不同来源报到同一个匹配身份都算已入库）
+        conn.execute(text("DROP INDEX IF EXISTS ux_asset_ip_active"))
         conn.execute(text("DROP INDEX IF EXISTS ux_mark_ledger"))
+    active = "lifecycle_status <> 'OUT_OF_USE'"
+    org_key_marker = "COALESCE(org_node_id, 0)"
     partial_unique = (
         (
-            "ux_asset_ip_nonterminal",
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_ip_nonterminal "
-            f"ON department_assets (ip) WHERE lifecycle_status <> 'OUT_OF_USE' AND {terminal_not_in}",
-            "SELECT ip, COUNT(*) FROM department_assets "
-            f"WHERE lifecycle_status <> 'OUT_OF_USE' AND ip IS NOT NULL AND {terminal_not_in} "
-            "GROUP BY ip HAVING COUNT(*) > 1 LIMIT 20",
-            outdated_marker,
+            "ux_asset_org_ip_mac",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_org_ip_mac "
+            "ON department_assets (COALESCE(org_node_id, 0), ip, mac) "
+            f"WHERE {active} AND mac IS NOT NULL AND btrim(mac) <> ''",
+            "SELECT COALESCE(org_node_id, 0), ip, mac, COUNT(*) FROM department_assets "
+            f"WHERE {active} AND ip IS NOT NULL AND mac IS NOT NULL AND btrim(mac) <> '' "
+            "GROUP BY 1, 2, 3 HAVING COUNT(*) > 1 LIMIT 20",
+            org_key_marker,
         ),
         (
-            "ux_asset_terminal_ip_mac",
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_terminal_ip_mac "
-            "ON department_assets (ip, mac) WHERE lifecycle_status <> 'OUT_OF_USE' "
-            f"AND {terminal_in} AND mac IS NOT NULL AND mac <> ''",
-            "SELECT ip, mac, COUNT(*) FROM department_assets "
-            f"WHERE lifecycle_status <> 'OUT_OF_USE' AND {terminal_in} "
-            "AND mac IS NOT NULL AND mac <> '' "
-            "GROUP BY ip, mac HAVING COUNT(*) > 1 LIMIT 20",
-            outdated_marker,
-        ),
-        (
-            "ux_asset_terminal_ip_nomac",
-            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_terminal_ip_nomac "
-            "ON department_assets (ip) WHERE lifecycle_status <> 'OUT_OF_USE' "
-            f"AND {terminal_in} AND (mac IS NULL OR mac = '')",
-            "SELECT ip, COUNT(*) FROM department_assets "
-            f"WHERE lifecycle_status <> 'OUT_OF_USE' AND {terminal_in} "
-            "AND (mac IS NULL OR mac = '') "
-            "GROUP BY ip HAVING COUNT(*) > 1 LIMIT 20",
-            outdated_marker,
+            "ux_asset_org_ip_nomac",
+            "CREATE UNIQUE INDEX IF NOT EXISTS ux_asset_org_ip_nomac "
+            "ON department_assets (COALESCE(org_node_id, 0), ip) "
+            f"WHERE {active} AND (mac IS NULL OR btrim(mac) = '')",
+            "SELECT COALESCE(org_node_id, 0), ip, COUNT(*) FROM department_assets "
+            f"WHERE {active} AND ip IS NOT NULL AND (mac IS NULL OR btrim(mac) = '') "
+            "GROUP BY 1, 2 HAVING COUNT(*) > 1 LIMIT 20",
+            org_key_marker,
         ),
         (
             "ux_asset_serial",
@@ -807,6 +797,58 @@ def _ensure_asset_v7_migrations(engine) -> None:
                     logger.warning("资产 V7 迁移冲突清单 %s（前 20 条）: %s", name, rows)
             except Exception:  # noqa: BLE001
                 pass
+
+    # 旧的三套「按 IP / 终端 IP+MAC / 终端 IP 无 MAC」唯一索引：新索引建好后再删除，
+    # 避免新索引因历史数据冲突建不出来时，库里连唯一约束都没有。
+    with engine.begin() as conn:
+        for stale in ("ux_asset_ip_nonterminal", "ux_asset_terminal_ip_mac", "ux_asset_terminal_ip_nomac"):
+            conn.execute(text(f"DROP INDEX IF EXISTS {stale}"))
+
+    # ---- 总览 IPv6 一次性回填 ----
+    # 按台账 IPv4 到清洗主机表、测绘 IP 行取 IPv6 写入台账。回填后以台账字段为准，
+    # 页面不再现查清洗表。用 system_configs 的标记保证只回填一次。
+    try:
+        with engine.begin() as conn:
+            row = conn.execute(text(
+                "SELECT value FROM system_configs WHERE key = 'asset_ledger_ipv6_backfilled'"
+            )).first()
+            if not row:
+                from sqlalchemy.orm import Session
+
+                from app.core.asset_ipv6_display import ledger_ipv6_map
+                from app.models.department_asset import DepartmentAsset
+
+                session = Session(bind=conn)
+                try:
+                    assets = (
+                        session.query(DepartmentAsset)
+                        .filter(
+                            DepartmentAsset.ip.isnot(None),
+                            DepartmentAsset.ip != "",
+                            DepartmentAsset.ipv6 == "",
+                        )
+                        .all()
+                    )
+                    ipv6s = ledger_ipv6_map(session, assets)
+                    filled = 0
+                    for asset in assets:
+                        value = ipv6s.get(int(asset.id)) or ""
+                        if value:
+                            conn.execute(
+                                text("UPDATE department_assets SET ipv6 = :ipv6 WHERE id = :id"),
+                                {"ipv6": value, "id": asset.id},
+                            )
+                            filled += 1
+                    conn.execute(text(
+                        "INSERT INTO system_configs (key, value, description) "
+                        "VALUES ('asset_ledger_ipv6_backfilled', '1', "
+                        "'资产总览 IPv6 一次性回填标记：按台账 IPv4 从清洗表取 IPv6 写入台账')"
+                    ))
+                    logger.info("轻量迁移: 总览 IPv6 回填 %d / %d 条 (一次性)", filled, len(assets))
+                finally:
+                    session.close()
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("总览 IPv6 回填失败: %s", exc)
 
     # ---- M-03 既有真资产回填 ----
     try:
@@ -972,6 +1014,49 @@ def _ensure_asset_v7_migrations(engine) -> None:
             ))
     except Exception as exc:  # noqa: BLE001
         logger.warning("VDC 网段迁移失败（忽略）: %s", exc)
+
+    # ---- VDC 网段对组织架构 ----
+    # 用 VDC 原始行的三级 / 二级单位名称和组织节点名称精确对，对上的网段写入 org_node_id。
+    # 只补还没有部门的网段，已有绑定不覆盖，每次启动都可以执行。
+    try:
+        with engine.begin() as conn:
+            from sqlalchemy.orm import Session
+
+            from app.core.vdc_segment_dept import bind_vdc_segments_to_org
+
+            session = Session(bind=conn)
+            try:
+                stats = bind_vdc_segments_to_org(session)
+            finally:
+                session.close()
+        if stats["bound"]:
+            logger.info("轻量迁移: VDC 网段绑定部门 %s", stats)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("VDC 网段绑定部门失败（忽略）: %s", exc)
+
+    # ---- 待认领池和总览的比较结果：认领标记表补列，启动时按批回写一次 ----
+    ensure_columns(
+        engine,
+        "asset_discovery_marks",
+        {
+            "match_kind": "VARCHAR(16)",
+            "match_org_node_id": "INTEGER",
+        },
+    )
+    try:
+        with engine.begin() as conn:
+            from sqlalchemy.orm import Session
+
+            from app.core.asset_pool_status import sync_pool_inbound_status
+
+            session = Session(bind=conn)
+            try:
+                stats = sync_pool_inbound_status(session)
+            finally:
+                session.close()
+        logger.info("轻量迁移: 待认领池比较结果回写 %s", stats)
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("待认领池比较结果回写失败（忽略）: %s", exc)
 
 
 def run_lightweight_migrations(engine) -> None:

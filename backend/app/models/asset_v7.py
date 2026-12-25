@@ -231,6 +231,10 @@ class AssetDiscoveryMark(Base):
     # 对应的台账记录：一条发现记录只能对应一条台账记录；反过来一条台账记录可以对应多条来源记录
     # （不同来源报到同一个匹配身份时都显示已入库），因此不限制本列唯一
     ledger_asset_id = Column(Integer, ForeignKey("department_assets.id"), nullable=True)
+    # 和总览的比较结果：NEW / MULTI_MAC / FILL_MAC / FILL_IPV6 / DONE / OTHER（见 asset_pool_status）
+    match_kind = Column(String(16), nullable=True)
+    # VDC 网段反查出的部门（组织节点 id）；查不到网段或给不出部门时为空
+    match_org_node_id = Column(Integer, nullable=True)
     registered_by = Column(Integer, nullable=True)
     registered_at = Column(DateTime, nullable=True)
     remark = Column(String(200), nullable=True)
