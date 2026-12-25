@@ -19,11 +19,12 @@ const STATUS_VARIANT = {
   OUT_OF_USE: 'neutral',
 }
 
-function Field({ label, value }) {
+function Field({ label, value, emptyText = '—' }) {
+  const text = value || ''
   return (
     <div className="min-w-0">
       <div className="text-xs text-muted-foreground">{label}</div>
-      <div className="truncate text-sm text-foreground" title={value || '—'}>{value || '—'}</div>
+      <div className="truncate text-sm text-foreground" title={text}>{text || emptyText}</div>
     </div>
   )
 }
@@ -83,7 +84,8 @@ export default function AssetDetailDrawer({ assetCode, onClose, onChanged }) {
           {!loading && !error && tab === 'overview' && (
             <div className="grid grid-cols-2 gap-x-6 gap-y-4">
               <Field label="IP" value={asset.ip} />
-              <Field label="IPv6" value={asset.ipv6} />
+              {/* IPv6 以台账字段为准：有值显示原值，没有就空着 */}
+              <Field label="IPv6" value={asset.ipv6} emptyText="" />
               <Field label="外网 IP" value={asset.ip_external} />
               <Field label="云内 IP" value={asset.ip_internal} />
               <Field label="MAC" value={asset.mac} />

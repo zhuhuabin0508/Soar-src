@@ -65,7 +65,7 @@ export default function AssetTrend() {
               { label: '本月新增入库', value: kpi.current_month_inbound },
               { label: '本月退库', value: kpi.current_month_outbound },
               { label: '本月净增', value: kpi.current_month_net },
-              { label: '待入库数', value: kpi.pending_inbound },
+              { label: '流转中（待入库确认）', value: kpi.pending_inbound },
               { label: '数据完整率', value: kpi.completeness == null ? '—' : `${kpi.completeness}%` },
             ].map((item) => (
               <Card key={item.label}>

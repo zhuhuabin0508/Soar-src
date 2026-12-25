@@ -63,6 +63,13 @@ export const assetCenterApi = {
       `asset_discovery_${new Date().toISOString().slice(0, 10)}.csv`,
     ),
 
+  // 资产发现中心：四张清洗表（一行一个来源，不按 IP 合并）
+  stdSummary: () => request('/asset/v7/std/summary'),
+  stdHosts: (params) => request(`/asset/v7/std/hosts${buildQuery(params)}`),
+  stdComponents: (params) => request(`/asset/v7/std/components${buildQuery(params)}`),
+  stdItems: (params) => request(`/asset/v7/std/items${buildQuery(params)}`),
+  stdSurfaces: (params) => request(`/asset/v7/std/surfaces${buildQuery(params)}`),
+
   protectionHosts: (params) => request(`/asset-center/protection/hosts${buildQuery(params)}`),
   protectionTerminals: (params) => request(`/asset-center/protection/terminals${buildQuery(params)}`),
   exportProtection: (tab, params = {}) =>

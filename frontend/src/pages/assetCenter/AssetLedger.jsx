@@ -9,11 +9,11 @@ import {
 import AssetDetailDrawer from './AssetDetailDrawer'
 
 const STATUS_OPTIONS = [
-  { value: 'IN_USE', label: '已入库' },
-  { value: 'PENDING_INBOUND', label: '待入库' },
-  { value: 'REJECTED', label: '已退回' },
-  { value: 'OUTBOUND_PENDING', label: '退库审批中' },
-  { value: 'OUT_OF_USE', label: '已退库' },
+  { value: 'IN_USE', label: '入库' },
+  { value: 'PENDING_INBOUND', label: '流转中（待入库确认）' },
+  { value: 'REJECTED', label: '流转中（已退回）' },
+  { value: 'OUTBOUND_PENDING', label: '流转中（退库审批中）' },
+  { value: 'OUT_OF_USE', label: '退库' },
   { value: 'ALL', label: '全部' },
 ]
 
@@ -109,7 +109,8 @@ export default function AssetLedger() {
       header: 'IPv6',
       width: '220px',
       className: 'font-mono tabular-nums',
-      render: (r) => <span title={r.ipv6 || ''}>{r.ipv6 || '—'}</span>,
+      // IPv6 以台账字段为准：有值显示原值，没有就空着
+      render: (r) => <span title={r.ipv6 || ''}>{r.ipv6 || ''}</span>,
     },
     {
       key: 'mac',
@@ -183,17 +184,17 @@ export default function AssetLedger() {
   }
 
   const summaryItems = stats ? [
-    { key: 'in_use', label: '已入库', value: stats.total },
-    { key: 'pending', label: '待入库', value: stats.pending_inbound },
-    { key: 'outbound_pending', label: '退库审批中', value: stats.outbound_pending },
-    { key: 'out', label: '已退库', value: stats.out_of_use },
+    { key: 'in_use', label: '入库', value: stats.total },
+    { key: 'pending', label: '流转中（待入库确认）', value: stats.pending_inbound },
+    { key: 'outbound_pending', label: '流转中（退库审批中）', value: stats.outbound_pending },
+    { key: 'out', label: '退库', value: stats.out_of_use },
   ] : []
 
   return (
     <PageContainer>
       <PageHeader
         title="资产信息总览"
-        extra={<span className="text-xs text-muted-foreground">已入库资产都在这里</span>}
+        extra={<span className="text-xs text-muted-foreground">入库的资产都在这里</span>}
         actions={
           <>
             {canCreate && (
@@ -210,8 +211,8 @@ export default function AssetLedger() {
 
       {status === 'REJECTED' ? (
         <div className="mt-4 rounded-xl border border-warning/30 bg-warning/5 px-4 py-3 text-sm text-foreground">
-          当前筛选：已退回 {total} 条
-          <span className="ml-2 text-xs text-muted-foreground">已退回的资产不在已入库列表里，改好后由原提交人在入库确认页重新提交</span>
+          当前筛选：流转中（已退回） {total} 条
+          <span className="ml-2 text-xs text-muted-foreground">被退回的资产不在入库列表里，改好后由原提交人在入库确认页重新提交</span>
         </div>
       ) : stats && (
         <div className="mt-4 grid grid-cols-4 gap-3">

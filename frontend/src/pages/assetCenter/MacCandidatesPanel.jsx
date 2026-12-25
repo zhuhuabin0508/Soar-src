@@ -3,7 +3,7 @@ import { assetV7Api } from '../../api/assetV7'
 import { hasPermission } from '../../utils/permissions'
 import { Badge, Pagination } from '../../components/ui'
 
-const STATUS_LABEL = { online: '在线', offline: '离线', disabled: '已禁用', unknown: '未知' }
+const STATUS_LABEL = { online: '在线', offline: '离线', disabled: '停用', unknown: '未知' }
 const PAGE_SIZE = 10
 
 // 资产详情里的 MAC 候选：来自清洗主机表，一个来源一行；多个候选没有自动选定时由人在这里选

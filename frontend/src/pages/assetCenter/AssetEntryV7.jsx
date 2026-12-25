@@ -15,7 +15,7 @@ const CATEGORY_OPTIONS = [
 ]
 
 const EMPTY_FORM = {
-  asset_name: '', ip: '', org_node_id: '', category_l1: '', category_l2: '',
+  asset_name: '', ip: '', ipv6: '', org_node_id: '', category_l1: '', category_l2: '',
   ip_external: '', ip_internal: '', mac: '', deploy_env: 'PROD',
   app_ops_owner: '', app_ops_owner_phone: '', security_owner: '', security_owner_phone: '',
   biz_owner: '', ops_owner: '', os_name: '', database_name: '', device_vendor: '',
@@ -59,7 +59,6 @@ export default function AssetEntryV7() {
   const prefillMac = params.get('mac') || ''
   const prefillCategory = params.get('category') || ''
 
-  const [displayIpv6, setDisplayIpv6] = useState('')
   const [form, setForm] = useState({
     ...EMPTY_FORM, ip: prefillIp, asset_name: prefillName, mac: prefillMac, category_l1: prefillCategory,
   })
@@ -87,11 +86,11 @@ export default function AssetEntryV7() {
       if (mode === 'edit' && assetCode) {
         const detail = await assetV7Api.ledgerDetail(assetCode)
         const asset = detail.asset || {}
-        setDisplayIpv6(asset.ipv6 || '')
         setForm({
           ...EMPTY_FORM,
           asset_name: asset.asset_name || '',
           ip: asset.ip || '',
+          ipv6: asset.ipv6 || '',
           org_node_id: asset.org_node_id || '',
           category_l1: asset.category_l1 || '',
           category_l2: asset.category_l2 || '',
@@ -211,7 +210,7 @@ export default function AssetEntryV7() {
     ? assetCode
     : claimKey
       ? `认领登记：${claimKey}`
-      : '提交后进入待入库，确认后计入资产信息总览'
+      : '提交后为流转中，确认后入库，计入资产信息总览'
 
   return (
     <PageContainer>
@@ -252,7 +251,13 @@ export default function AssetEntryV7() {
             <input className={`${INPUT_CLS} font-mono`} value={form.ip} onChange={(e) => setField('ip', e.target.value)} placeholder="IPv4" />
           </Field>
           <Field label="IPv6">
-            <input className={`${INPUT_CLS} font-mono`} value={displayIpv6} readOnly placeholder="清洗数据有值时显示，不参与匹配" />
+            <input
+              className={`${INPUT_CLS} font-mono`}
+              maxLength={512}
+              value={form.ipv6}
+              onChange={(e) => setField('ipv6', e.target.value)}
+              placeholder="多个地址用逗号分隔，可留空；不参与判重"
+            />
           </Field>
           <Field label="所属单位/部门" required>
             <CompactSelect

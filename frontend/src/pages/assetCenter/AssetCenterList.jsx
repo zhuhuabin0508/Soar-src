@@ -13,10 +13,9 @@ import {
 const RISK_LABEL = { HIGH: '高', MEDIUM: '中', LOW: '低' }
 const RISK_VARIANT = { HIGH: 'danger', MEDIUM: 'warning', LOW: 'success' }
 const STATUS_VARIANT = {
-  UNCLAIMED: 'warning',
-  CLAIMED: 'info',
-  MAC_PENDING: 'info',
-  REGISTERED: 'success',
+  PENDING_CLAIM: 'warning',
+  IN_FLOW: 'info',
+  IN_STORAGE: 'success',
   OUT_OF_USE: 'neutral',
 }
 // 认领池只收清洗后有 IP+MAC 的主机、终端、测绘；综合运管、政务云不进认领池
@@ -89,8 +88,9 @@ export default function AssetCenterList() {
     if (!canEdit || !row) return
     setBusyKey(row.discovery_key)
     try {
-      await assetV7Api.claim(row.discovery_key)
-      toast.success('已认领')
+      // 认领后直接开入库单，进入入库确认；审批通过后才写入或补全总览
+      const res = await assetV7Api.claim(row.discovery_key)
+      toast.success(`已认领，进入入库确认（${res.order_no || ''}）`)
       load()
     } catch (e) {
       toast.error(e.message || '认领失败')
@@ -103,18 +103,15 @@ export default function AssetCenterList() {
     if (!canEdit || !row) return
     setBusyKey(row.discovery_key)
     try {
-      // V7 §4.5.3 步骤 6：待认领时先自动认领再跳转登记
-      if (row.pool_status === 'UNCLAIMED') {
-        await assetV7Api.claim(row.discovery_key)
-      }
+      // 带着发现键去登记页，填好资产信息后提交入库单；提交入库单时才算认领
       const params = new URLSearchParams({
         mode: 'claim',
         claim_key: row.discovery_key,
       })
-      if (row.ip) params.set('ip', row.ip)
       // 资产名称先用清洗后的名称；之后有人导入或编辑时以人工填写的值为准
+      if (row.ip) params.set('ip', row.ip)
       if (row.host_name) params.set('name', row.host_name.slice(0, 64))
-      // 终端按 IP+MAC 对应台账，登记时带上清洗记录里的 MAC 和终端类别
+      // 登记时带上清洗记录里的 MAC；终端类别带终端
       if (row.mac) params.set('mac', row.mac)
       if (row.asset_type === 'terminal') params.set('category', 'TERMINAL')
       navigate(`/assets/center/entry-v7?${params.toString()}`)
@@ -169,10 +166,10 @@ export default function AssetCenterList() {
   }, [selectedKeys, markForm, load])
 
   const handleSelectChange = useCallback((keys) => {
-    // 仅「待认领 / 已认领」行可勾选；跨页已选保留
+    // 仅「待认领 / 流转中」行可勾选；跨页已选保留
     const allowedNow = new Set(
       rows
-        .filter((row) => row.pool_status === 'UNCLAIMED' || row.pool_status === 'CLAIMED')
+        .filter((row) => row.pool_status === 'PENDING_CLAIM' || row.pool_status === 'IN_FLOW')
         .map((row) => row.discovery_key),
     )
     setSelectedKeys((prev) => {
@@ -190,7 +187,8 @@ export default function AssetCenterList() {
       ) },
       { key: 'mac', header: 'MAC', width: '150px', className: 'font-mono tabular-nums', render: (r) => r.mac || '—' },
       { key: 'asset_type_label', header: '类型', width: '90px', render: (r) => r.asset_type_label || '—' },
-      { key: 'owner_org_name', header: '归属单位', width: '160px', render: (r) => r.owner_org_name || '—' },
+      // 归属单位只认 VDC 网段反查出的部门；VDC 给不出部门就留空，不猜
+      { key: 'owner_org_name', header: '归属单位', width: '160px', render: (r) => r.vdc_org_name || '' },
       { key: 'source_label', header: '来源', width: '110px', render: (r) => r.source_label || '—' },
       {
         key: 'claim_status_label',
@@ -218,7 +216,7 @@ export default function AssetCenterList() {
         sticky: 'right',
         render: (r) => {
           const busy = busyKey === r.discovery_key
-          if (r.pool_status === 'REGISTERED' || r.pool_status === 'OUT_OF_USE') {
+          if (r.pool_status === 'IN_STORAGE' || r.pool_status === 'OUT_OF_USE') {
             return r.ledger_asset_code ? (
               <button
                 type="button"
@@ -229,21 +227,9 @@ export default function AssetCenterList() {
               </button>
             ) : '—'
           }
-          // 对应到台账里同一条 MAC 还空着的待补全记录：不另开一条认领，到台账详情里选定 MAC
-          if (r.pool_status === 'MAC_PENDING') {
-            return r.ledger_asset_code ? (
-              <button
-                type="button"
-                className="text-xs text-brand hover:underline"
-                onClick={() => navigate(`/assets/center?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
-              >
-                补全MAC
-              </button>
-            ) : '—'
-          }
-          // 已经登记过（在审批中或被退回）的记录不再提供「取消认领」「登记资产」：
+          // 流转中（审批中或被退回）的记录不再提供「认领」「登记资产」：
           // 被退回的去修改原资产，改完由原提交人在入库确认页重新提交；审批中的没有可做的操作
-          if (r.pool_status === 'CLAIMED') {
+          if (r.pool_status === 'IN_FLOW') {
             return r.ledger_review_status === 'REJECTED' && r.ledger_asset_code ? (
               <button
                 type="button"
@@ -264,6 +250,8 @@ export default function AssetCenterList() {
               >
                 <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />认领
               </button>
+              {/* 补充 MAC、补充 IPv6 的记录只认领，不另开登记表单；其余记录可以先填资产信息再提交入库单 */}
+              {!['FILL_MAC', 'FILL_IPV6'].includes(r.match_kind) && (
               <button
                 type="button"
                 className="text-xs text-brand hover:underline"
@@ -272,6 +260,7 @@ export default function AssetCenterList() {
               >
                 <FilePlus2 className="mr-0.5 inline h-3.5 w-3.5" />登记资产
               </button>
+              )}
             </div>
           )
         },
@@ -288,7 +277,7 @@ export default function AssetCenterList() {
     <PageContainer>
       <PageHeader
         title="待认领清单"
-        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 与台账对得上的显示已入库，对不上的认领后走入库审批</span>}
+        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 与总览对齐的显示入库，其余认领后进入入库确认</span>}
         actions={
           <>
             {canEdit && (
@@ -362,10 +351,9 @@ export default function AssetCenterList() {
           </CompactSelect>
           <CompactSelect value={claimStatus} onChange={(e) => { setClaimStatus(e.target.value); setPage(1) }}>
             <option value="unclaimed">待认领</option>
-            <option value="claimed">已认领</option>
-            <option value="registered">已入库</option>
-            <option value="mac_pending">待补全MAC</option>
-            <option value="out_of_use">已退库</option>
+            <option value="claimed">流转中</option>
+            <option value="registered">入库</option>
+            <option value="out_of_use">退库</option>
             <option value="all">全部状态</option>
           </CompactSelect>
           <CompactSelect value={risk} onChange={(e) => { setRisk(e.target.value); setPage(1) }}>

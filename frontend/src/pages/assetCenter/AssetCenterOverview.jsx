@@ -29,7 +29,7 @@ function cellText(row, key) {
   return row[key] || '—'
 }
 
-// 总览里的已入库台账：导入或审批通过后的资产在这里能看到，点行进入台账详情
+// 总览里的入库台账：导入或审批通过后的资产在这里能看到，点行进入台账详情
 function LedgerSnapshot() {
   const navigate = useNavigate()
   const [rows, setRows] = useState([])
@@ -57,7 +57,7 @@ function LedgerSnapshot() {
   return (
     <Card className="mt-4">
       <div className="flex flex-wrap items-center gap-3 border-b border-border px-5 py-3">
-        <h3 className="text-sm font-semibold text-foreground">已入库台账</h3>
+        <h3 className="text-sm font-semibold text-foreground">入库台账</h3>
         <span className="text-xs text-muted-foreground">共 {total} 条</span>
         <SearchInput
           className="ml-auto min-w-[220px]"
@@ -86,7 +86,7 @@ function LedgerSnapshot() {
                 <tr><td colSpan={LEDGER_COLUMNS.length} className="px-5 py-6 text-xs text-muted-foreground">加载中…</td></tr>
               )}
               {!loading && rows.length === 0 && (
-                <tr><td colSpan={LEDGER_COLUMNS.length} className="px-5 py-6 text-xs text-muted-foreground">暂无已入库资产</td></tr>
+                <tr><td colSpan={LEDGER_COLUMNS.length} className="px-5 py-6 text-xs text-muted-foreground">暂无入库资产</td></tr>
               )}
               {!loading && rows.map((row) => (
                 <tr
@@ -221,7 +221,7 @@ export default function AssetCenterOverview() {
     <PageContainer>
       <PageHeader
         title="资产信息总览"
-        extra={<span className="text-xs text-muted-foreground">已入库台账 · 资产发现口径按同步来源分门别类</span>}
+        extra={<span className="text-xs text-muted-foreground">入库台账 · 资产发现口径按同步来源分门别类</span>}
         actions={
           <>
             <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
