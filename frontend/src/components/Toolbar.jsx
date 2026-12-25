@@ -549,14 +549,14 @@ function Toolbar({ isFullscreen = false, onToggleFullscreen }) {
                   onClick={() => { autoLayout('horizontal'); setLayoutOpen(false) }}
                   className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition hover:bg-accent"
                 >
-                  <Columns3 className="h-3.5 w-3.5 text-primary" /> 横向布局
+                  <Columns3 className="h-3.5 w-3.5 text-primary" /> 一键排版 · 横向
                 </button>
                 <button
                   type="button"
                   onClick={() => { autoLayout('vertical'); setLayoutOpen(false) }}
                   className="flex w-full items-center gap-2 rounded px-2.5 py-1.5 text-xs text-foreground transition hover:bg-accent"
                 >
-                  <Rows3 className="h-3.5 w-3.5 text-primary" /> 纵向布局
+                  <Rows3 className="h-3.5 w-3.5 text-primary" /> 一键排版 · 纵向
                 </button>
                 <button
                   type="button"

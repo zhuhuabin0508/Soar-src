@@ -784,7 +784,7 @@ export function VariableBindField({
       )}
       <div className={`flex min-w-0 overflow-hidden rounded-lg border border-input bg-background ${rows && rows > 1 ? 'items-stretch' : 'h-8 items-center'}`}>
         <select
-          className="h-8 w-[68px] shrink-0 border-0 border-r border-input bg-transparent px-1.5 text-xs text-foreground outline-none"
+          className="h-8 w-auto min-w-[84px] shrink-0 border-0 border-r border-input bg-transparent px-1.5 text-xs text-foreground outline-none"
           value={constMode ? 'constant' : 'variable'}
           onChange={(e) => {
             const nextConst = e.target.value === 'constant'
@@ -806,6 +806,7 @@ export function VariableBindField({
               currentNodeId={currentNodeId}
               insertStyle={insertStyle}
               embedded
+              showPicker={false}
             />
           ) : (
             <VariablePicker
@@ -838,6 +839,7 @@ export function VariableField({
   multiline = false,
   insertStyle = 'mustache',
   embedded = false,
+  showPicker = true,
 }) {
   const inputRef = useRef(null)
   const isMultiline = multiline || (rows && rows > 1)
@@ -890,9 +892,11 @@ export function VariableField({
             />
           )}
         </div>
-        <div className={isMultiline ? 'pt-[2px]' : ''}>
-          <VariablePicker currentNodeId={currentNodeId} insertStyle={insertStyle} onPick={insertVariable} embedded={embedded} />
-        </div>
+        {showPicker !== false && (
+          <div className={isMultiline ? 'pt-[2px]' : ''}>
+            <VariablePicker currentNodeId={currentNodeId} insertStyle={insertStyle} onPick={insertVariable} embedded={embedded} />
+          </div>
+        )}
       </div>
       {hint && <p className="mt-1 text-xs leading-relaxed text-muted-foreground">{hint}</p>}
     </div>

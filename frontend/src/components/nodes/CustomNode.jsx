@@ -315,6 +315,8 @@ function CustomNode({ id, type, data, selected, width, height, parentId }) {
   const hasChildren = useWorkflowStore((s) => s.nodes.some((n) => n.parentId === id))
   // ReactFlow 的 parentId prop 有时不传，从 store 兜底查询当前节点的父容器
   const actualParentId = parentId ?? useWorkflowStore((s) => s.nodes.find((n) => n.id === id)?.parentId)
+  // 当前节点在 store 里的完整数据（容器用它读取动态 width/height）
+  const selfNode = useWorkflowStore((s) => s.nodes.find((n) => n.id === id))
 
   // 单节点运行状态
   const [running, setRunning] = useState(false)
@@ -442,8 +444,8 @@ function CustomNode({ id, type, data, selected, width, height, parentId }) {
       <div
         className="relative rounded-lg"
         style={{
-          width: 860,
-          height: 336,
+          width: (selfNode?.width || 920),
+          height: (selfNode?.height || 336),
           pointerEvents: 'none',
           background: `${accent}10`,
           border: `2px solid ${selected ? accent : `${accent}66`}`,

@@ -21,6 +21,10 @@ const CHILD_START_Y = 70
 const CHILD_COL_GAP = 250 // 列间距 250 - 节点宽 220 = 30px 空隙，连线可点
 const CHILD_ROW_GAP = 110
 
+const LAYOUT_NODE_W = 240, LAYOUT_NODE_H = 110, LAYOUT_GAP = 80, LAYOUT_ORIGIN_X = 80, LAYOUT_ORIGIN_Y = 80
+const LAYOUT_CHILD_ROW_GAP = 150   // 容器内子节点行距（比原来的 110 大）
+const CONTAINER_W = 920            // 容器统一宽度：3 列子节点最右 x=604+280=884，留边到 920
+
 // 旧版本布局迁移：早期 addChildNode 把第一个子节点放在 x=64，紧贴起始点（间距 1px），
 // 该条连线无可点击区域。加载工作流时检测这种布局并重新排列，修复已保存的历史数据。
 function migrateContainerChildLayout(nodes) {
@@ -105,12 +109,53 @@ function migrateSendNotificationTypedFields(nodes) {
   })
 }
 
+// 容器内子节点按连线顺序（拓扑）排
+function orderChildren(kids, edges) {
+  const ids = new Set(kids.map((k) => k.id))
+  const indeg = {}, adj = {}
+  kids.forEach((k) => { indeg[k.id] = 0; adj[k.id] = [] })
+  edges.forEach((e) => {
+    if (ids.has(e.source) && ids.has(e.target) && e.source !== e.target) {
+      adj[e.source].push(e.target)
+      indeg[e.target] = (indeg[e.target] || 0) + 1
+    }
+  })
+  const out = [], seen = new Set()
+  const queue = kids.filter((k) => (indeg[k.id] || 0) === 0).map((k) => k.id)
+  while (queue.length) {
+    const id = queue.shift()
+    if (seen.has(id)) continue
+    seen.add(id); out.push(id)
+    ;(adj[id] || []).forEach((t) => { indeg[t] -= 1; if (indeg[t] === 0) queue.push(t) })
+  }
+  kids.forEach((k) => { if (!seen.has(k.id)) out.push(k.id) })
+  return out
+}
+
+// 排一个容器的子节点：起点在 x=24，其余按拓扑顺序 3 列网格；返回位置和容器高度
+function layoutContainerChildren(container, children, edges) {
+  const start = children.find((c) => c.type === 'iteration-start')
+  const others = children.filter((c) => c.type !== 'iteration-start')
+  const order = orderChildren(others, edges)
+  const pos = {}
+  if (start) pos[start.id] = { x: 24, y: CHILD_START_Y }
+  order.forEach((id, i) => {
+    pos[id] = { x: CHILD_START_X + (i % 3) * CHILD_COL_GAP, y: CHILD_START_Y + Math.floor(i / 3) * LAYOUT_CHILD_ROW_GAP }
+  })
+  const rows = Math.max(1, Math.ceil(order.length / 3))
+  return { pos, height: Math.max(336, CHILD_START_Y + rows * LAYOUT_CHILD_ROW_GAP + 100) }
+}
+
 // 容器固定尺寸（对齐 Dify：容器较大，子节点正常尺寸、阶梯状排列在容器内）
+// 高度按子节点行数计算：3 列网格 + 上下留白
 function recalcContainers(nodes) {
   return nodes.map((n) => {
     if (!CONTAINER_TYPES.includes(n.type)) return n
-    if (n.width === 860 && n.height === 336) return n
-    return { ...n, width: 860, height: 336 }
+    const others = nodes.filter((c) => c.parentId === n.id && c.type !== 'iteration-start')
+    const rows = Math.max(1, Math.ceil(others.length / 3))
+    const height = Math.max(336, CHILD_START_Y + rows * LAYOUT_CHILD_ROW_GAP + 100)
+    if (n.width === CONTAINER_W && n.height === height) return n
+    return { ...n, width: CONTAINER_W, height }
   })
 }
 
@@ -127,114 +172,61 @@ function loadFavoriteNodes() {
   }
 }
 
-// 自动布局：横向分层排列（基于拓扑层级）
-// 简化实现：BFS 分层后按层等距分布
-function autoLayoutHorizontal(nodes, edges) {
+// 一键排版：容器子节点按拓扑排、顶层节点按拓扑分层，层与层之间按最高/最宽块推进
+function autoLayoutTidy(nodes, edges, direction = 'horizontal') {
   if (!nodes.length) return nodes
-  // 构建邻接表（source -> [target]）
-  const adj = {}
-  const inDeg = {}
+  // 1) 先排每个容器里的子节点（子节点坐标是相对容器的，不要加容器偏移）
+  const childPos = {}, contH = {}
   nodes.forEach((n) => {
-    adj[n.id] = []
-    inDeg[n.id] = 0
+    if (!CONTAINER_TYPES.includes(n.type)) return
+    const children = nodes.filter((c) => c.parentId === n.id)
+    const { pos, height } = layoutContainerChildren(n, children, edges)
+    Object.assign(childPos, pos); contH[n.id] = height
   })
+  // 2) 顶层节点（无 parentId）按拓扑分层（BFS，只算顶层之间的边）
+  const tops = nodes.filter((n) => !n.parentId)
+  const topIds = new Set(tops.map((n) => n.id))
+  const adj = {}, indeg = {}
+  tops.forEach((n) => { adj[n.id] = []; indeg[n.id] = 0 })
   edges.forEach((e) => {
-    if (adj[e.source] && inDeg[e.target] !== undefined) {
-      adj[e.source].push(e.target)
-      inDeg[e.target] = (inDeg[e.target] || 0) + 1
-    }
+    if (topIds.has(e.source) && topIds.has(e.target)) { adj[e.source].push(e.target); indeg[e.target] += 1 }
   })
-  // BFS 分层（Kahn 算法）
-  const layers = {} // nodeId -> layer
-  let queue = nodes.filter((n) => inDeg[n.id] === 0).map((n) => n.id)
-  queue.forEach((id) => (layers[id] = 0))
-  let idx = 0
-  while (queue.length && idx < nodes.length * 2) {
-    const next = []
-    queue.forEach((id) => {
-      (adj[id] || []).forEach((tid) => {
-        if (layers[tid] === undefined) {
-          layers[tid] = (layers[id] || 0) + 1
-          next.push(tid)
-        }
-      })
-    })
-    queue = next
-    idx++
-  }
-  // 孤立节点（无连线）放在第 0 层
-  nodes.forEach((n) => {
-    if (layers[n.id] === undefined) layers[n.id] = 0
-  })
-  // 按层分组
-  const byLayer = {}
-  nodes.forEach((n) => {
-    const l = layers[n.id]
-    if (!byLayer[l]) byLayer[l] = []
-    byLayer[l].push(n)
-  })
-  // 布局参数
-  const xGap = 280, yGap = 120, xStart = 80, yStart = 80
-  const result = nodes.map((n) => {
-    const l = layers[n.id]
-    const group = byLayer[l] || []
-    const idxInGroup = group.indexOf(n)
-    return {
-      ...n,
-      position: {
-        x: xStart + l * xGap,
-        y: yStart + idxInGroup * yGap,
-      },
-    }
-  })
-  return result
-}
-
-// 自动布局：纵向分层排列
-function autoLayoutVertical(nodes, edges) {
-  if (!nodes.length) return nodes
-  const adj = {}, inDeg = {}
-  nodes.forEach((n) => { adj[n.id] = []; inDeg[n.id] = 0 })
-  edges.forEach((e) => {
-    if (adj[e.source] && inDeg[e.target] !== undefined) {
-      adj[e.source].push(e.target)
-      inDeg[e.target] = (inDeg[e.target] || 0) + 1
-    }
-  })
-  const layers = {}
-  let queue = nodes.filter((n) => inDeg[n.id] === 0).map((n) => n.id)
-  queue.forEach((id) => (layers[id] = 0))
+  const layer = {}
+  let queue = tops.filter((n) => indeg[n.id] === 0).map((n) => n.id)
+  queue.forEach((id) => { layer[id] = 0 })
   while (queue.length) {
     const next = []
-    queue.forEach((id) => {
-      (adj[id] || []).forEach((tid) => {
-        if (layers[tid] === undefined) {
-          layers[tid] = (layers[id] || 0) + 1
-          next.push(tid)
-        }
-      })
-    })
+    queue.forEach((id) => (adj[id] || []).forEach((t) => {
+      if (layer[t] === undefined) { layer[t] = (layer[id] || 0) + 1; next.push(t) }
+    }))
     queue = next
   }
-  nodes.forEach((n) => { if (layers[n.id] === undefined) layers[n.id] = 0 })
+  tops.forEach((n) => { if (layer[n.id] === undefined) layer[n.id] = 0 })
+  // 3) 分层：每层内等距，层与层之间等距（间距统一 LAYOUT_GAP）
   const byLayer = {}
-  nodes.forEach((n) => {
-    const l = layers[n.id]
-    if (!byLayer[l]) byLayer[l] = []
-    byLayer[l].push(n)
-  })
-  const xGap = 220, yGap = 140, xStart = 80, yStart = 80
-  return nodes.map((n) => {
-    const l = layers[n.id]
-    const group = byLayer[l] || []
-    const idxInGroup = group.indexOf(n)
-    return {
-      ...n,
-      position: {
-        x: xStart + idxInGroup * xGap,
-        y: yStart + l * yGap,
-      },
+  tops.forEach((n) => { const l = layer[n.id]; (byLayer[l] = byLayer[l] || []).push(n) })
+  const block = (n) => CONTAINER_TYPES.includes(n.type)
+    ? { w: CONTAINER_W, h: contH[n.id] || n.height || 336 }
+    : { w: n.width || n.measured?.width || LAYOUT_NODE_W, h: n.height || n.measured?.height || LAYOUT_NODE_H }
+  const topPos = {}
+  let cursor = direction === 'vertical' ? LAYOUT_ORIGIN_Y : LAYOUT_ORIGIN_X
+  Object.keys(byLayer).map(Number).sort((a, b) => a - b).forEach((l) => {
+    const group = byLayer[l]
+    if (direction === 'vertical') {
+      let x = LAYOUT_ORIGIN_X
+      group.forEach((n) => { const b = block(n); topPos[n.id] = { x, y: cursor }; x += b.w + LAYOUT_GAP })
+      cursor += Math.max(...group.map((n) => block(n).h)) + LAYOUT_GAP
+    } else {
+      let y = LAYOUT_ORIGIN_Y
+      group.forEach((n) => { const b = block(n); topPos[n.id] = { x: cursor, y }; y += b.h + LAYOUT_GAP })
+      cursor += Math.max(...group.map((n) => block(n).w)) + LAYOUT_GAP
     }
+  })
+  // 4) 写回
+  return nodes.map((n) => {
+    if (n.parentId) return childPos[n.id] ? { ...n, position: childPos[n.id] } : n
+    const base = topPos[n.id] ? { ...n, position: topPos[n.id] } : n
+    return CONTAINER_TYPES.includes(n.type) && contH[n.id] ? { ...base, width: CONTAINER_W, height: contH[n.id] } : base
   })
 }
 
@@ -587,16 +579,12 @@ export const useWorkflowStore = create((set, get) => ({
     return nodes.find((n) => n.id === selectedNodeId) || null
   },
 
-  // ============ 自动布局 ============
+  // ============ 自动布局（一键排版） ============
   autoLayout: (direction = 'horizontal') => {
     const { nodes, edges } = get()
     if (!nodes.length) return
     get().pushHistory()
-    const layouted =
-      direction === 'vertical'
-        ? autoLayoutVertical(nodes, edges)
-        : autoLayoutHorizontal(nodes, edges)
-    set({ nodes: layouted, isDirty: true })
+    set({ nodes: autoLayoutTidy(nodes, edges, direction), isDirty: true })
   },
 
   alignToGrid: (grid = 20) => {
