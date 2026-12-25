@@ -976,6 +976,10 @@ def ledger_stats(
         DepartmentAsset.lifecycle_status == "PENDING_INBOUND",
         DepartmentAsset.review_status == "PENDING",
     ).count()
+    rejected = scope_query.filter(
+        DepartmentAsset.lifecycle_status == "PENDING_INBOUND",
+        DepartmentAsset.review_status == "REJECTED",
+    ).count()
     out_of_use = scope_query.filter(DepartmentAsset.lifecycle_status == "OUT_OF_USE").count()
     pending_outbound = (
         db.query(func.count(func.distinct(AssetLifecycleOrder.asset_id)))
@@ -992,6 +996,8 @@ def ledger_stats(
         "cards": cards,
         "total": cards[0]["count"],
         "pending_inbound": int(pending_inbound),
+        "rejected": int(rejected),
+        "in_flow": int(pending_inbound) + int(rejected) + int(pending_outbound),
         "out_of_use": int(out_of_use),
         "outbound_pending": int(pending_outbound),
         "as_of": to_beijing_iso(beijing_now()),

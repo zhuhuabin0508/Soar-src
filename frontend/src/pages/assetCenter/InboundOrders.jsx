@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { CheckCircle2, Pencil, RefreshCw, Undo2 } from 'lucide-react'
+import { CheckCircle2, RefreshCw } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { useAuthStore } from '../../store/authStore'
@@ -38,6 +38,7 @@ export default function InboundOrders() {
   const [batchBusy, setBatchBusy] = useState(false)
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [showMore, setShowMore] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -135,42 +136,46 @@ export default function InboundOrders() {
 
   const columns = useMemo(() => {
     const cols = [
-      { key: 'order_no', header: '入库单号', width: '150px', className: 'font-mono text-xs', render: (r) => r.order_no },
-      { key: 'asset_code', header: '资产编号', width: '130px', className: 'font-mono text-xs', render: (r) => r.asset_code || '—' },
-      { key: 'asset_name', header: '资产名称', width: '180px', render: (r) => r.asset_name || '—' },
-      { key: 'ip', header: 'IP', width: '130px', className: 'font-mono', render: (r) => r.ip || '—' },
-      { key: 'category', header: '资产类别', width: '100px', render: (r) => r.category_l1_name || '—' },
-      { key: 'org_name', header: '所属单位', width: '150px', render: (r) => r.org_name || '—' },
-      { key: 'inbound_mode', header: '入库方式', width: '100px', render: (r) => r.inbound_mode_name || '—' },
-      { key: 'applicant', header: '提交人', width: '90px', render: (r) => r.applicant_name || '—' },
-      { key: 'applied_at', header: '提交时间', width: '150px', render: (r) => r.applied_at || '—' },
+      { key: 'ip', header: 'IP', width: '132px', sticky: 'left', stickyOffset: tab === 'pending' && canConfirm ? 44 : 0, className: '!px-2 font-mono', render: (r) => r.ip || '—' },
+      { key: 'asset_name', header: '资产名称', width: '160px', render: (r) => r.asset_name || '—' },
+      { key: 'org_name', header: '部门', width: '140px', render: (r) => r.org_name || '—' },
       {
         key: 'status',
         header: '状态',
-        width: '100px',
+        width: '90px',
         render: (r) => <Badge variant={STATUS_VARIANT[r.status] || 'neutral'}>{r.status_label}</Badge>,
       },
     ]
-    if (tab === 'rejected') {
-      cols.push({ key: 'review_comment', header: '退回原因', width: '200px', render: (r) => r.review_comment || '—' })
-    }
-    if (tab === 'approved') {
-      cols.push({ key: 'reviewed_at', header: '确认时间', width: '150px', render: (r) => r.reviewed_at || '—' })
+    if (showMore) {
+      cols.push(
+        { key: 'order_no', header: '入库单号', width: '150px', className: 'font-mono text-xs', render: (r) => r.order_no },
+        { key: 'asset_code', header: '资产编号', width: '130px', className: 'font-mono text-xs', render: (r) => r.asset_code || '—' },
+        { key: 'category', header: '资产类别', width: '100px', render: (r) => r.category_l1_name || '—' },
+        { key: 'inbound_mode', header: '入库方式', width: '100px', render: (r) => r.inbound_mode_name || '—' },
+        { key: 'applicant', header: '提交人', width: '90px', render: (r) => r.applicant_name || '—' },
+        { key: 'applied_at', header: '提交时间', width: '150px', render: (r) => r.applied_at || '—' },
+      )
+      if (tab === 'rejected') {
+        cols.push({ key: 'review_comment', header: '退回原因', width: '200px', render: (r) => r.review_comment || '—' })
+      }
+      if (tab === 'approved') {
+        cols.push({ key: 'reviewed_at', header: '确认时间', width: '150px', render: (r) => r.reviewed_at || '—' })
+      }
     }
     cols.push({
       key: '_actions',
       header: '操作',
       width: '170px',
-      sticky: 'right',
+      sticky: showMore ? 'right' : undefined,
       render: (r) => (
-        <div className="flex gap-2">
+        <div className="flex gap-2 whitespace-nowrap">
           {canConfirm && r.status === 'PENDING' && (
             <>
               <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>
-                <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />确认入库
+                确认入库
               </button>
               <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => reject(r)}>
-                <Undo2 className="mr-0.5 inline h-3.5 w-3.5" />退回
+                退回
               </button>
             </>
           )}
@@ -181,12 +186,12 @@ export default function InboundOrders() {
                 className="text-xs text-muted-foreground hover:underline"
                 onClick={() => navigate(`/assets/center/entry-v7?mode=edit&asset=${encodeURIComponent(r.asset_code)}`)}
               >
-                <Pencil className="mr-0.5 inline h-3.5 w-3.5" />修改
+                修改
               </button>
               {/* 只有原提交人能重新提交；改完后回到本页点「重新提交」 */}
               {r.applicant_id === currentUserId && (
                 <button type="button" className="text-xs text-brand hover:underline" onClick={() => resubmit(r)}>
-                  <RefreshCw className="mr-0.5 inline h-3.5 w-3.5" />重新提交
+                  重新提交
                 </button>
               )}
             </>
@@ -195,7 +200,7 @@ export default function InboundOrders() {
       ),
     })
     return cols
-  }, [tab, canConfirm, approve, reject, resubmit, navigate, currentUserId])
+  }, [tab, canConfirm, approve, reject, resubmit, navigate, currentUserId, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -230,6 +235,9 @@ export default function InboundOrders() {
             onClear={() => { setKeyword(''); setPage(1) }}
             placeholder="搜索入库单号 / 资产编号 / 名称 / IP"
           />
+          <button type="button" className="btn-secondary btn-sm" onClick={() => setShowMore((v) => !v)}>
+            {showMore ? '收起字段' : '更多字段'}
+          </button>
           <span className="text-xs text-muted-foreground">共 {total} 条</span>
         </div>
       </Card>

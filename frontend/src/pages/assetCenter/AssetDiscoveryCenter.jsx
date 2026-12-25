@@ -25,7 +25,7 @@ const SURFACE_KIND_LABELS = { ip: 'IP 行', service: '端口行' }
 
 const text = (v) => (v === '' || v == null ? '' : String(v))
 const label = (map, v) => (v ? (map[v] || v) : '')
-const mono = { className: 'font-mono' }
+const mono = { className: '!px-2 font-mono' }
 
 function statusBadge(value, kind) {
   const tone = value === 'online' ? 'success' : value === 'offline' ? 'warning' : 'muted'
@@ -57,63 +57,81 @@ const FLOW_VARIANT = {
 
 const FLOW_COLUMN = {
   key: 'flow_status',
-  header: '流转状态',
+  header: '状态',
   width: '90px',
   render: (r) => (r.flow_status
     ? <span className={`inline-flex rounded-full px-2 py-0.5 text-xs whitespace-nowrap ${FLOW_VARIANT[r.flow_status] || 'bg-muted text-muted-foreground'}`}>{r.flow_status_label}</span>
     : ''),
 }
 
-const COLUMNS = {
-  host: [
-    { key: 'asset_name', header: '资产名称', width: '200px', render: (r) => text(r.asset_name) },
-    { key: 'ip', header: 'IPv4', width: '130px', ...mono, render: (r) => text(r.ip) },
-    { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
-    { key: 'mac', header: 'MAC', width: '150px', ...mono, render: (r) => text(r.mac) },
-    { key: 'source_code', header: '来源', width: '90px', render: (r) => sourceTag(r.source_code) },
-    { key: 'asset_type', header: '类型', width: '80px', render: (r) => label(TYPE_LABELS, r.asset_type) },
-    { key: 'status', header: '在线状态', width: '90px', render: (r) => statusBadge(r.status, STATUS_LABELS) },
-    FLOW_COLUMN,
-    { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => text(r.updated_at) },
-  ],
-  surface: [
-    {
-      key: 'surface_kind', header: 'IP 行 / 端口行', width: '150px',
-      render: (r) => (
-        <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
-          {label(SURFACE_KIND_LABELS, r.surface_kind)}
-          {r.surface_kind === 'service' && (r.port != null || r.protocol) && (
-            <span className="font-mono text-xs text-muted-foreground">
-              {[r.protocol, r.port].filter((v) => v !== '' && v != null).join(':')}
-            </span>
-          )}
+const SURFACE_KIND_COLUMN = {
+  key: 'surface_kind', header: 'IP 行 / 端口行', width: '150px',
+  render: (r) => (
+    <span className="inline-flex items-center gap-1.5 whitespace-nowrap">
+      {label(SURFACE_KIND_LABELS, r.surface_kind)}
+      {r.surface_kind === 'service' && (r.port != null || r.protocol) && (
+        <span className="font-mono text-xs text-muted-foreground">
+          {[r.protocol, r.port].filter((v) => v !== '' && v != null).join(':')}
         </span>
-      ),
-    },
-    { key: 'ip', header: 'IPv4', width: '130px', ...mono, render: (r) => text(r.ip) },
-    { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
-    { key: 'mac', header: 'MAC', width: '150px', ...mono, render: (r) => text(r.mac) },
-    { key: 'source_code', header: '来源', width: '90px', render: (r) => sourceTag(r.source_code) },
-    { key: 'state', header: '在线状态', width: '90px', render: (r) => statusBadge(r.state, STATUS_LABELS) },
-    FLOW_COLUMN,
-    { key: 'discover_way', header: '探测方式', width: '110px', render: (r) => text(r.discover_way) },
-    { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => text(r.updated_at) },
-  ],
-  component: [
-    { key: 'name', header: '名称', width: '220px', render: (r) => text(r.name) },
-    { key: 'component_kind', header: '组件类型', width: '120px', render: (r) => text(r.component_kind) },
-    { key: 'version', header: '版本', width: '120px', render: (r) => text(r.version) },
-    { key: 'hostname', header: '所属主机', width: '160px', render: (r) => text(r.hostname) },
-    { key: 'host_ip', header: 'IP', width: '130px', ...mono, render: (r) => text(r.host_ip) },
-    { key: 'source_code', header: '来源', width: '90px', render: (r) => sourceTag(r.source_code) },
-  ],
-  item: [
-    { key: 'name', header: '名称', width: '220px', render: (r) => text(r.name) },
-    { key: 'item_kind', header: '明细类型', width: '130px', render: (r) => text(r.item_kind) },
-    { key: 'hostname', header: '所属主机', width: '160px', render: (r) => text(r.hostname) },
-    { key: 'host_ip', header: 'IP', width: '130px', ...mono, render: (r) => text(r.host_ip) },
-    { key: 'source_code', header: '来源', width: '90px', render: (r) => sourceTag(r.source_code) },
-  ],
+      )}
+    </span>
+  ),
+}
+
+const COLUMNS = {
+  host: {
+    base: [
+      { key: 'ip', header: 'IPv4', width: '132px', sticky: 'left', ...mono, render: (r) => text(r.ip) },
+      { key: 'mac', header: 'MAC', width: '148px', ...mono, render: (r) => text(r.mac) },
+      FLOW_COLUMN,
+      { key: 'asset_name', header: '资产名称', width: '160px', render: (r) => text(r.asset_name) },
+      { key: 'source_code', header: '来源', width: '80px', render: (r) => sourceTag(r.source_code) },
+    ],
+    extra: [
+      { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
+      { key: 'asset_type', header: '类型', width: '80px', render: (r) => label(TYPE_LABELS, r.asset_type) },
+      { key: 'status', header: '在线状态', width: '90px', render: (r) => statusBadge(r.status, STATUS_LABELS) },
+      { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => text(r.updated_at) },
+    ],
+  },
+  surface: {
+    base: [
+      { key: 'ip', header: 'IPv4', width: '132px', sticky: 'left', ...mono, render: (r) => text(r.ip) },
+      { key: 'mac', header: 'MAC', width: '148px', ...mono, render: (r) => text(r.mac) },
+      FLOW_COLUMN,
+      SURFACE_KIND_COLUMN,
+      { key: 'source_code', header: '来源', width: '80px', render: (r) => sourceTag(r.source_code) },
+    ],
+    extra: [
+      { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
+      { key: 'state', header: '在线状态', width: '90px', render: (r) => statusBadge(r.state, STATUS_LABELS) },
+      { key: 'discover_way', header: '探测方式', width: '110px', render: (r) => text(r.discover_way) },
+      { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => text(r.updated_at) },
+    ],
+  },
+  component: {
+    base: [
+      { key: 'host_ip', header: 'IP', width: '132px', sticky: 'left', ...mono, render: (r) => text(r.host_ip) },
+      { key: 'name', header: '名称', width: '180px', render: (r) => text(r.name) },
+      { key: 'source_code', header: '来源', width: '80px', render: (r) => sourceTag(r.source_code) },
+    ],
+    extra: [
+      { key: 'component_kind', header: '组件类型', width: '120px', render: (r) => text(r.component_kind) },
+      { key: 'version', header: '版本', width: '120px', render: (r) => text(r.version) },
+      { key: 'hostname', header: '所属主机', width: '160px', render: (r) => text(r.hostname) },
+    ],
+  },
+  item: {
+    base: [
+      { key: 'host_ip', header: 'IP', width: '132px', sticky: 'left', ...mono, render: (r) => text(r.host_ip) },
+      { key: 'name', header: '名称', width: '180px', render: (r) => text(r.name) },
+      { key: 'source_code', header: '来源', width: '80px', render: (r) => sourceTag(r.source_code) },
+    ],
+    extra: [
+      { key: 'item_kind', header: '明细类型', width: '130px', render: (r) => text(r.item_kind) },
+      { key: 'hostname', header: '所属主机', width: '160px', render: (r) => text(r.hostname) },
+    ],
+  },
 }
 
 const FETCHERS = {
@@ -145,6 +163,7 @@ export default function AssetDiscoveryCenter() {
   const [surfaceKind, setSurfaceKind] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [showMore, setShowMore] = useState(false)
 
   const selectTab = (key) => {
     setTab(key)
@@ -188,7 +207,10 @@ export default function AssetDiscoveryCenter() {
     return Object.fromEntries(TABS.map((t) => [t.key, tables[t.key]?.std]))
   }, [summary])
 
-  const columns = useMemo(() => COLUMNS[tab], [tab])
+  const columns = useMemo(() => {
+    const spec = COLUMNS[tab] || COLUMNS.host
+    return showMore ? [...spec.base, ...spec.extra] : spec.base
+  }, [tab, showMore])
 
   return (
     <PageContainer>
@@ -241,6 +263,13 @@ export default function AssetDiscoveryCenter() {
               <option value="service">端口行</option>
             </CompactSelect>
           )}
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => setShowMore((v) => !v)}
+          >
+            {showMore ? '收起字段' : '更多字段'}
+          </button>
         </div>
       </Card>
 

@@ -31,7 +31,22 @@ const STATUS_VARIANT = {
   OUT_OF_USE: 'neutral',
 }
 
+const STATUS_HINT = {
+  PENDING_INBOUND: '待入库确认',
+  REJECTED: '已退回',
+  OUTBOUND_PENDING: '退库审批中',
+}
+
 const PROTECTION_LABEL = { installed: '已安装', uninstalled: '未安装', offline: '离线', unknown: '未知' }
+
+function CellText({ value, mono = false }) {
+  const text = value == null || value === '' ? '—' : String(value)
+  return (
+    <span className={`block truncate ${mono ? 'font-mono tabular-nums' : ''}`} title={text === '—' ? undefined : text}>
+      {text}
+    </span>
+  )
+}
 
 export default function AssetLedger() {
   const navigate = useNavigate()
@@ -52,6 +67,7 @@ export default function AssetLedger() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [detailCode, setDetailCode] = useState(searchParams.get('asset') || '')
+  const [showMore, setShowMore] = useState(false)
 
   const queryParams = useMemo(() => ({
     keyword, lifecycle_status: status, risk, deploy_env: deployEnv,
@@ -78,115 +94,148 @@ export default function AssetLedger() {
 
   useEffect(() => { load() }, [load])
 
-  const columns = useMemo(() => ([
-    {
-      key: 'asset_code',
-      header: '资产编号',
-      width: '130px',
-      render: (r) => (
-        <button
-          type="button"
-          className="font-mono text-xs text-brand hover:underline"
-          onClick={() => setDetailCode(r.asset_code)}
-        >
-          {r.asset_code}
-        </button>
-      ),
-    },
-    {
-      key: 'asset_name',
-      header: '资产名称',
-      width: '200px',
-      render: (r) => (
-        <button type="button" className="truncate text-left hover:underline" onClick={() => setDetailCode(r.asset_code)}>
-          {r.asset_name || '—'}
-        </button>
-      ),
-    },
-    { key: 'ip', header: 'IP', width: '130px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
-    {
-      key: 'ipv6',
-      header: 'IPv6',
-      width: '220px',
-      className: 'font-mono tabular-nums',
-      // IPv6 以台账字段为准：有值显示原值，没有就空着
-      render: (r) => <span title={r.ipv6 || ''}>{r.ipv6 || ''}</span>,
-    },
-    {
-      key: 'mac',
-      header: 'MAC',
-      width: '170px',
-      className: 'font-mono tabular-nums',
-      // 多个候选、没有自动选定：只显示「MAC 待选定」和数量，候选在详情里看
-      // 待重选：原选定来源没了或又冲突，等人工重新选定，不自动改成另一个 MAC
-      render: (r) => {
-        if (r.mac_status === 'RESELECT') {
-          return <Badge variant="danger">MAC 待重选</Badge>
-        }
-        return r.mac || (r.mac_status === 'PENDING_SELECT'
-          ? <Badge variant="warning">MAC 待选定（{r.mac_candidate_count}）</Badge>
-          : <span className="text-muted-foreground">—</span>)
+  const columns = useMemo(() => {
+    const base = [
+      {
+        key: 'ip',
+        header: 'IP',
+        width: '132px',
+        sticky: 'left',
+        className: '!px-2 font-mono tabular-nums',
+        render: (r) => <CellText value={r.ip} mono />,
       },
-    },
-    { key: 'org_name', header: '所属单位/部门', width: '170px', render: (r) => r.org_name || '—' },
-    { key: 'system_name', header: '关联信息系统', width: '170px', render: (r) => r.system_name || '—' },
-    { key: 'category', header: '资产类别', width: '100px', render: (r) => r.category_l1_name || '—' },
-    { key: 'category_l2', header: '二级分类', width: '100px', render: (r) => r.category_l2 || '—' },
-    { key: 'inbound_mode', header: '入库方式', width: '90px', render: (r) => r.inbound_mode_name || '—' },
-    { key: 'deploy_env', header: '部署环境', width: '90px', render: (r) => r.deploy_env_name || '—' },
-    {
-      key: 'status',
-      header: '生命周期状态',
-      width: '110px',
-      render: (r) => <Badge variant={STATUS_VARIANT[r.status_code] || 'neutral'}>{r.status_label}</Badge>,
-    },
-    { key: 'host_protection', header: '主机防护', width: '90px', render: (r) => PROTECTION_LABEL[r.host_protection] || '未知' },
-    { key: 'terminal_protection', header: '终端防护', width: '90px', render: (r) => PROTECTION_LABEL[r.terminal_protection] || '未知' },
-    {
-      key: 'risk',
-      header: '风险标签',
-      width: '90px',
-      render: (r) => {
-        if (!r.risk_code) return '—'
-        const variant = r.risk_code === 'RISK_HIGH' ? 'danger' : r.risk_code === 'RISK_MEDIUM' ? 'warning' : 'success'
-        return <Badge variant={variant}>{r.risk_name}</Badge>
+      {
+        key: 'mac',
+        header: 'MAC',
+        width: '148px',
+        className: '!px-2 font-mono tabular-nums',
+        // 多个候选、没有自动选定：只显示「MAC 待选定」和数量，候选在详情里看
+        // 待重选：原选定来源没了或又冲突，等人工重新选定，不自动改成另一个 MAC
+        render: (r) => {
+          if (r.mac_status === 'RESELECT') {
+            return <span title="原选定来源已失效或再次冲突，需重新选定"><Badge variant="danger">MAC 待重选</Badge></span>
+          }
+          if (r.mac) return <CellText value={r.mac} mono />
+          if (r.mac_status === 'PENDING_SELECT') {
+            return (
+              <span title={`有 ${r.mac_candidate_count} 个候选 MAC，请在详情里选定`}>
+                <Badge variant="warning">MAC 待选定（{r.mac_candidate_count}）</Badge>
+              </span>
+            )
+          }
+          return <span className="text-muted-foreground">—</span>
+        },
       },
-    },
-    { key: 'owner', header: '责任人', width: '100px', render: (r) => r.owner || '—' },
-    { key: 'updated_at', header: '更新时间', width: '150px', render: (r) => r.updated_at || '—' },
-    {
-      key: '_actions',
-      header: '操作',
-      width: '120px',
-      sticky: 'right',
-      render: (r) => (
-        <div className="flex gap-2">
-          <button type="button" className="text-xs text-brand hover:underline" onClick={() => setDetailCode(r.asset_code)}>
-            查看
+      { key: 'org_name', header: '部门', width: '140px', render: (r) => <CellText value={r.org_name} /> },
+      {
+        key: 'status',
+        header: '状态',
+        width: '80px',
+        render: (r) => (
+          <span title={STATUS_HINT[r.status_code] || r.status_label}>
+            <Badge variant={STATUS_VARIANT[r.status_code] || 'neutral'}>{r.status_label}</Badge>
+          </span>
+        ),
+      },
+    ]
+    const extra = [
+      {
+        key: 'asset_name',
+        header: '资产名称',
+        width: '180px',
+        render: (r) => (
+          <button
+            type="button"
+            className="block max-w-full truncate text-left hover:underline"
+            title={r.asset_name || ''}
+            onClick={() => setDetailCode(r.asset_code)}
+          >
+            {r.asset_name || '—'}
           </button>
-          {canCreate && (r.lifecycle_status === 'IN_USE' || r.review_status === 'REJECTED')
-            && r.status_code !== 'OUTBOUND_PENDING' && (
-            <button
-              type="button"
-              className="text-xs text-muted-foreground hover:underline"
-              onClick={() => navigate(`/assets/center/entry-v7?mode=edit&asset=${r.asset_code}`)}
-            >
-              编辑
+        ),
+      },
+      {
+        key: 'asset_code',
+        header: '资产编号',
+        width: '130px',
+        render: (r) => (
+          <button
+            type="button"
+            className="font-mono text-xs text-brand hover:underline"
+            title={r.asset_code}
+            onClick={() => setDetailCode(r.asset_code)}
+          >
+            {r.asset_code}
+          </button>
+        ),
+      },
+      {
+        key: 'ipv6',
+        header: 'IPv6',
+        width: '220px',
+        className: 'font-mono tabular-nums',
+        // IPv6 以台账字段为准：有值显示原值，没有就空着
+        render: (r) => <span className="block truncate" title={r.ipv6 || undefined}>{r.ipv6 || ''}</span>,
+      },
+      { key: 'system_name', header: '关联信息系统', width: '170px', render: (r) => <CellText value={r.system_name} /> },
+      { key: 'category', header: '资产类别', width: '100px', render: (r) => <CellText value={r.category_l1_name} /> },
+      { key: 'category_l2', header: '二级分类', width: '100px', render: (r) => <CellText value={r.category_l2} /> },
+      { key: 'inbound_mode', header: '入库方式', width: '90px', render: (r) => <CellText value={r.inbound_mode_name} /> },
+      { key: 'deploy_env', header: '部署环境', width: '90px', render: (r) => <CellText value={r.deploy_env_name} /> },
+      { key: 'host_protection', header: '主机防护', width: '90px', render: (r) => PROTECTION_LABEL[r.host_protection] || '未知' },
+      { key: 'terminal_protection', header: '终端防护', width: '90px', render: (r) => PROTECTION_LABEL[r.terminal_protection] || '未知' },
+      {
+        key: 'risk',
+        header: '风险标签',
+        width: '90px',
+        render: (r) => {
+          if (!r.risk_code) return '—'
+          const variant = r.risk_code === 'RISK_HIGH' ? 'danger' : r.risk_code === 'RISK_MEDIUM' ? 'warning' : 'success'
+          return <Badge variant={variant}>{r.risk_name}</Badge>
+        },
+      },
+      { key: 'owner', header: '责任人', width: '100px', render: (r) => <CellText value={r.owner} /> },
+      { key: 'updated_at', header: '更新时间', width: '150px', render: (r) => <CellText value={r.updated_at} /> },
+    ]
+    return [
+      ...base,
+      ...(showMore ? extra : []),
+      {
+        key: '_actions',
+        header: '操作',
+        width: '108px',
+        sticky: showMore ? 'right' : undefined,
+        render: (r) => (
+          <div className="flex gap-2 whitespace-nowrap">
+            <button type="button" className="text-xs text-brand hover:underline" onClick={() => setDetailCode(r.asset_code)}>
+              查看
             </button>
-          )}
-        </div>
-      ),
-    },
-  ]), [canCreate, navigate])
+            {canCreate && (r.lifecycle_status === 'IN_USE' || r.review_status === 'REJECTED')
+              && r.status_code !== 'OUTBOUND_PENDING' && (
+              <button
+                type="button"
+                className="text-xs text-muted-foreground hover:underline"
+                onClick={() => navigate(`/assets/center/entry-v7?mode=edit&asset=${r.asset_code}`)}
+              >
+                编辑
+              </button>
+            )}
+          </div>
+        ),
+      },
+    ]
+  }, [canCreate, navigate, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
   }
 
+  const inFlowCount = stats
+    ? (stats.in_flow ?? ((stats.pending_inbound || 0) + (stats.rejected || 0) + (stats.outbound_pending || 0)))
+    : 0
   const summaryItems = stats ? [
     { key: 'in_use', label: '入库', value: stats.total },
-    { key: 'pending', label: '流转中（待入库确认）', value: stats.pending_inbound },
-    { key: 'outbound_pending', label: '流转中（退库审批中）', value: stats.outbound_pending },
+    { key: 'in_flow', label: '流转中', value: inFlowCount, hint: '含待入库确认、已退回、退库审批中' },
     { key: 'out', label: '退库', value: stats.out_of_use },
   ] : []
 
@@ -215,9 +264,9 @@ export default function AssetLedger() {
           <span className="ml-2 text-xs text-muted-foreground">被退回的资产不在入库列表里，改好后由原提交人在入库确认页重新提交</span>
         </div>
       ) : stats && (
-        <div className="mt-4 grid grid-cols-4 gap-3">
+        <div className="mt-4 grid grid-cols-3 gap-3">
           {summaryItems.map((item) => (
-            <div key={item.key} className="rounded-xl border border-border bg-card px-4 py-3">
+            <div key={item.key} className="rounded-xl border border-border bg-card px-4 py-3" title={item.hint}>
               <div className="text-xs text-muted-foreground">{item.label}</div>
               <div className="mt-1 text-xl font-semibold tabular-nums text-foreground">{item.value ?? 0}</div>
             </div>
@@ -281,6 +330,13 @@ export default function AssetLedger() {
             <option value="true">数据库层：是</option>
             <option value="false">数据库层：否</option>
           </CompactSelect>
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => setShowMore((v) => !v)}
+          >
+            {showMore ? '收起字段' : '更多字段'}
+          </button>
         </div>
         {categoryGroup && (
           <div className="flex items-center gap-2 border-b border-border px-4 py-2 text-xs text-muted-foreground">

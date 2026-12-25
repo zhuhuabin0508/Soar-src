@@ -240,7 +240,7 @@ export default function AssetEntryV7({ embedded = false }) {
         </div>
       )}
 
-      <Section title="基础信息">
+      <Section title="必填信息">
         <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
           <Field label="资产类别" required>
             <CompactSelect
@@ -260,15 +260,6 @@ export default function AssetEntryV7({ embedded = false }) {
           <Field label="IP" required>
             <input className={`${INPUT_CLS} font-mono`} value={form.ip} onChange={(e) => setField('ip', e.target.value)} placeholder="IPv4" />
           </Field>
-          <Field label="IPv6">
-            <input
-              className={`${INPUT_CLS} font-mono`}
-              maxLength={512}
-              value={form.ipv6}
-              onChange={(e) => setField('ipv6', e.target.value)}
-              placeholder="多个地址用逗号分隔，可留空；不参与判重"
-            />
-          </Field>
           <Field label="所属单位/部门" required>
             <CompactSelect
               block
@@ -281,6 +272,23 @@ export default function AssetEntryV7({ embedded = false }) {
               <option value="">请选择</option>
               {orgOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
             </CompactSelect>
+          </Field>
+          <Field label="MAC 地址">
+            <input className={`${INPUT_CLS} font-mono`} maxLength={32} value={form.mac} onChange={(e) => setField('mac', e.target.value)} placeholder="可留空" />
+          </Field>
+        </div>
+      </Section>
+
+      <Section title="补充信息">
+        <div className="grid grid-cols-1 gap-4 md:grid-cols-2 xl:grid-cols-3">
+          <Field label="IPv6">
+            <input
+              className={`${INPUT_CLS} font-mono`}
+              maxLength={512}
+              value={form.ipv6}
+              onChange={(e) => setField('ipv6', e.target.value)}
+              placeholder="多个地址用逗号分隔，可留空；不参与判重"
+            />
           </Field>
           <Field label="二级分类">
             <input className={INPUT_CLS} maxLength={64} value={form.category_l2} onChange={(e) => setField('category_l2', e.target.value)} />
@@ -304,9 +312,6 @@ export default function AssetEntryV7({ embedded = false }) {
           </Field>
           <Field label="云内 IP">
             <input className={`${INPUT_CLS} font-mono`} maxLength={256} value={form.ip_internal} onChange={(e) => setField('ip_internal', e.target.value)} />
-          </Field>
-          <Field label="MAC 地址">
-            <input className={`${INPUT_CLS} font-mono`} maxLength={32} value={form.mac} onChange={(e) => setField('mac', e.target.value)} />
           </Field>
         </div>
       </Section>
@@ -443,7 +448,7 @@ export default function AssetEntryV7({ embedded = false }) {
         </div>
       </Section>
 
-      <div className="mt-4 flex justify-end gap-2 pb-2">
+      <div className="sticky bottom-0 z-10 mt-4 flex justify-end gap-2 border-t border-border bg-background/95 py-3 backdrop-blur">
         <button type="button" className="btn-secondary btn-sm" onClick={() => navigate('/assets/center')}>取消</button>
         <button type="button" className="btn-primary btn-sm" onClick={submit} disabled={submitting}>
           {mode === 'edit' ? '保存' : '提交入库'}

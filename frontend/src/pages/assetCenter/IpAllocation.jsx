@@ -52,6 +52,7 @@ export default function IpAllocation() {
   const [submitting, setSubmitting] = useState(false)
   const [lookupIp, setLookupIp] = useState('')
   const [lookupResult, setLookupResult] = useState(null)
+  const [showMore, setShowMore] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -160,11 +161,11 @@ export default function IpAllocation() {
 
   const columns = useMemo(() => {
     if (tab === 'vdc') {
-      return [
-        { key: 'cidr', header: 'VDC 网段', width: '160px', className: 'font-mono', render: (r) => r.cidr || '—' },
+      const cols = [
+        { key: 'cidr', header: 'VDC 网段', width: '160px', sticky: 'left', className: '!px-2 font-mono', render: (r) => r.cidr || '—' },
         {
           key: 'bind_status',
-          header: '绑定状态',
+          header: '状态',
           width: '90px',
           render: (r) => (
             <Badge variant={r.bind_status === 'bound' ? 'success' : 'warning'}>
@@ -172,24 +173,30 @@ export default function IpAllocation() {
             </Badge>
           ),
         },
-        { key: 'org_name', header: '绑定部门', width: '200px', render: (r) => r.org_name || '—' },
-        { key: 'level3_unit', header: '三级单位', width: '160px', render: (r) => r.level3_unit || '—' },
-        { key: 'level2_unit', header: '二级单位', width: '180px', render: (r) => r.level2_unit || '—' },
-        { key: 'level1_unit', header: '一级单位', width: '200px', render: (r) => r.level1_unit || '—' },
-        { key: 'business_system', header: '业务系统', width: '180px', render: (r) => r.business_system || '—' },
-        { key: 'source', header: '来源', width: '100px', render: (r) => SOURCE_LABELS[r.source] || r.source || '—' },
-        {
-          key: 'actions',
-          header: '操作',
-          width: '140px',
-          render: (r) => (canEdit ? (
-            <div className="flex gap-2">
-              <button type="button" className="text-brand hover:underline" onClick={() => openEdit(r)}>维护</button>
-              <button type="button" className="text-danger hover:underline" onClick={() => removeRow(r)}>停用</button>
-            </div>
-          ) : '—'),
-        },
+        { key: 'org_name', header: '部门', width: '180px', render: (r) => r.org_name || '—' },
       ]
+      if (showMore) {
+        cols.push(
+          { key: 'level3_unit', header: '三级单位', width: '160px', render: (r) => r.level3_unit || '—' },
+          { key: 'level2_unit', header: '二级单位', width: '180px', render: (r) => r.level2_unit || '—' },
+          { key: 'level1_unit', header: '一级单位', width: '200px', render: (r) => r.level1_unit || '—' },
+          { key: 'business_system', header: '业务系统', width: '180px', render: (r) => r.business_system || '—' },
+          { key: 'source', header: '来源', width: '100px', render: (r) => SOURCE_LABELS[r.source] || r.source || '—' },
+        )
+      }
+      cols.push({
+        key: 'actions',
+        header: '操作',
+        width: '120px',
+        sticky: showMore ? 'right' : undefined,
+        render: (r) => (canEdit ? (
+          <div className="flex gap-2 whitespace-nowrap">
+            <button type="button" className="text-brand hover:underline" onClick={() => openEdit(r)}>维护</button>
+            <button type="button" className="text-danger hover:underline" onClick={() => removeRow(r)}>停用</button>
+          </div>
+        ) : '—'),
+      })
+      return cols
     }
     if (tab === 'org') {
       return [
@@ -217,7 +224,7 @@ export default function IpAllocation() {
       { key: 'cloud_env_type', header: '云环境', width: '110px', render: (r) => r.cloud_env_type || '—' },
       { key: 'ip_type', header: 'IP 类型', width: '100px', render: (r) => r.ip_type || '—' },
     ]
-  }, [tab, canEdit])
+  }, [tab, canEdit, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -312,6 +319,11 @@ export default function IpAllocation() {
               <option value="bound">已绑定</option>
               <option value="unbound">未绑定</option>
             </CompactSelect>
+          )}
+          {tab === 'vdc' && (
+            <button type="button" className="btn-secondary btn-sm" onClick={() => setShowMore((v) => !v)}>
+              {showMore ? '收起字段' : '更多字段'}
+            </button>
           )}
         </div>
       </Card>

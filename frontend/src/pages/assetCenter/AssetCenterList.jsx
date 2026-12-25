@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
 import { useNavigate } from 'react-router-dom'
-import { CheckCircle2, FilePlus2, Pencil, RefreshCw, Tag } from 'lucide-react'
+import { RefreshCw, Tag } from 'lucide-react'
 import request from '../../api/client'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
@@ -28,6 +28,15 @@ const SOURCE_OPTIONS = [
 
 const EMPTY_MARK_FORM = { risk: '', owner_org_id: '', reason: '' }
 
+function CellText({ value, mono = false }) {
+  const text = value == null || value === '' ? '—' : String(value)
+  return (
+    <span className={`block truncate ${mono ? 'font-mono tabular-nums' : ''}`} title={text === '—' ? undefined : text}>
+      {text}
+    </span>
+  )
+}
+
 export default function AssetCenterList() {
   const navigate = useNavigate()
   const canEdit = hasPermission('asset_list', 'edit')
@@ -49,6 +58,7 @@ export default function AssetCenterList() {
   const [busyKey, setBusyKey] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
+  const [showMore, setShowMore] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -180,47 +190,57 @@ export default function AssetCenterList() {
 
   const columns = useMemo(() => {
     const cols = [
-      { key: 'host_name', header: '资产名称', width: '180px', render: (r) => r.host_name || '—' },
-      { key: 'ip', header: 'IP', width: '130px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
-      { key: 'ipv6', header: 'IPv6', width: '220px', className: 'font-mono tabular-nums', render: (r) => (
-        <span title={r.ipv6 || ''}>{r.ipv6 || '—'}</span>
-      ) },
-      { key: 'mac', header: 'MAC', width: '150px', className: 'font-mono tabular-nums', render: (r) => r.mac || '—' },
-      { key: 'asset_type_label', header: '类型', width: '90px', render: (r) => r.asset_type_label || '—' },
+      {
+        key: 'ip',
+        header: 'IP',
+        width: '132px',
+        sticky: 'left',
+        stickyOffset: canEdit ? 44 : 0,
+        className: '!px-2 font-mono tabular-nums',
+        render: (r) => <CellText value={r.ip} mono />,
+      },
+      { key: 'mac', header: 'MAC', width: '148px', className: '!px-2 font-mono tabular-nums', render: (r) => <CellText value={r.mac} mono /> },
       // 归属单位只认 VDC 网段反查出的部门；VDC 给不出部门就留空，不猜
-      { key: 'owner_org_name', header: '归属单位', width: '160px', render: (r) => r.vdc_org_name || '' },
-      { key: 'source_label', header: '来源', width: '110px', render: (r) => r.source_label || '—' },
+      { key: 'owner_org_name', header: '部门', width: '100px', render: (r) => <CellText value={r.vdc_org_name} /> },
       {
         key: 'claim_status_label',
-        header: '认领状态',
-        width: '100px',
+        header: '状态',
+        width: '72px',
         render: (r) => (
           <Badge variant={STATUS_VARIANT[r.pool_status] || 'neutral'}>{r.claim_status_label || '待认领'}</Badge>
         ),
       },
-      {
-        key: 'risk_level',
-        header: '风险',
-        width: '70px',
-        render: (r) => (r.risk_level
-          ? <Badge variant={RISK_VARIANT[r.risk_level] || 'neutral'}>{RISK_LABEL[r.risk_level] || r.risk_level}</Badge>
-          : '—'),
-      },
-      { key: 'online_status_label', header: '状态', width: '70px', render: (r) => r.online_status_label || '—' },
     ]
+    if (showMore) {
+      cols.push(
+        { key: 'host_name', header: '资产名称', width: '180px', render: (r) => <CellText value={r.host_name} /> },
+        { key: 'ipv6', header: 'IPv6', width: '220px', className: 'font-mono tabular-nums', render: (r) => <CellText value={r.ipv6} mono /> },
+        { key: 'asset_type_label', header: '类型', width: '90px', render: (r) => <CellText value={r.asset_type_label} /> },
+        { key: 'source_label', header: '来源', width: '110px', render: (r) => <CellText value={r.source_label} /> },
+        {
+          key: 'risk_level',
+          header: '风险',
+          width: '70px',
+          render: (r) => (r.risk_level
+            ? <Badge variant={RISK_VARIANT[r.risk_level] || 'neutral'}>{RISK_LABEL[r.risk_level] || r.risk_level}</Badge>
+            : '—'),
+        },
+        { key: 'online_status_label', header: '在线状态', width: '90px', render: (r) => <CellText value={r.online_status_label} /> },
+      )
+    }
     if (canEdit) {
       cols.push({
         key: '_actions',
         header: '操作',
-        width: '200px',
-        sticky: 'right',
+        width: '120px',
+        sticky: showMore ? 'right' : undefined,
         render: (r) => {
           const busy = busyKey === r.discovery_key
           if (r.pool_status === 'IN_STORAGE' || r.pool_status === 'OUT_OF_USE') {
             return r.ledger_asset_code ? (
               <button
                 type="button"
-                className="text-xs text-brand hover:underline"
+                className="whitespace-nowrap text-xs text-brand hover:underline"
                 onClick={() => navigate(`/assets/center?asset=${encodeURIComponent(r.ledger_asset_code)}`)}
               >
                 查看台账
@@ -233,22 +253,22 @@ export default function AssetCenterList() {
             return r.ledger_review_status === 'REJECTED' && r.ledger_asset_code ? (
               <button
                 type="button"
-                className="text-xs text-brand hover:underline"
+                className="whitespace-nowrap text-xs text-brand hover:underline"
                 onClick={() => navigate(`/assets/center/entry-v7?mode=edit&asset=${encodeURIComponent(r.ledger_asset_code)}`)}
               >
-                <Pencil className="mr-0.5 inline h-3.5 w-3.5" />修改
+                修改
               </button>
             ) : '—'
           }
           return (
-            <div className="flex flex-wrap gap-2">
+            <div className="flex flex-nowrap gap-2 whitespace-nowrap">
               <button
                 type="button"
                 className="text-xs text-brand hover:underline"
                 disabled={busy}
                 onClick={() => claim(r)}
               >
-                <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />认领
+                认领
               </button>
               {/* 补充 MAC、补充 IPv6 的记录只认领，不另开登记表单；其余记录可以先填资产信息再提交入库单 */}
               {!['FILL_MAC', 'FILL_IPV6'].includes(r.match_kind) && (
@@ -258,7 +278,7 @@ export default function AssetCenterList() {
                 disabled={busy}
                 onClick={() => register(r)}
               >
-                <FilePlus2 className="mr-0.5 inline h-3.5 w-3.5" />登记资产
+                登记资产
               </button>
               )}
             </div>
@@ -267,7 +287,7 @@ export default function AssetCenterList() {
       })
     }
     return cols
-  }, [busyKey, canEdit, claim, register, navigate])
+  }, [busyKey, canEdit, claim, register, navigate, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -276,7 +296,7 @@ export default function AssetCenterList() {
   return (
     <PageContainer>
       <PageHeader
-        title="待认领清单"
+        title="待认领资产"
         extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 与总览对齐的显示入库，其余认领后进入入库确认</span>}
         actions={
           <>
@@ -375,6 +395,13 @@ export default function AssetCenterList() {
             <option value="offline">离线</option>
             <option value="unknown">未知</option>
           </CompactSelect>
+          <button
+            type="button"
+            className="btn-secondary btn-sm"
+            onClick={() => setShowMore((v) => !v)}
+          >
+            {showMore ? '收起字段' : '更多字段'}
+          </button>
         </div>
       </Card>
 
@@ -388,7 +415,7 @@ export default function AssetCenterList() {
           onSelectChange={handleSelectChange}
           rowKey="discovery_key"
           emptyText="暂无发现记录"
-          emptyDescription="请先在资产发现页同步来源数据，或调整筛选条件"
+          emptyDescription="清洗后同时有 IP 和 MAC 的记录会出现在这里，也可调整筛选条件"
         />
       </div>
       <Pagination

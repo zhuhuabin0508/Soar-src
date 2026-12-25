@@ -667,6 +667,17 @@ export function DataTable({
 
   // 冻结列（sticky）：'left' | 'right'。单元格必须自带不透明底色，
   // 否则横向滚动时下层行内容会透出（背景与分割线样式见 index.css .table-sticky-*）
+  const columnPx = (value, fallback = 120) => {
+    if (typeof value === 'number' && Number.isFinite(value)) return value
+    const parsed = parseInt(String(value || ''), 10)
+    return Number.isFinite(parsed) ? parsed : fallback
+  }
+  const tableMinWidth = columns.reduce(
+    (sum, col) => sum + columnPx(colWidths[col.key] || col.width),
+    selectable ? 44 : 0,
+  )
+  const pinSelectLeft = selectable && columns.some((col) => col.sticky === 'left')
+
   const stickyCellCls = (col, isHeader) => {
     if (col.sticky === 'left') {
       return isHeader
@@ -703,7 +714,7 @@ export function DataTable({
     >
       {/* table-fixed：列宽按 width 分配，超长内容配合单元格 overflow 截断，
           避免长描述把表格撑出横向滚动条 */}
-      <table className="w-full table-fixed border-collapse">
+      <table className="w-full table-fixed border-collapse" style={{ minWidth: tableMinWidth }}>
         <thead>
           <tr
             className={`border-b border-border text-left ${dCls.header} text-muted-foreground ${
@@ -714,7 +725,11 @@ export function DataTable({
             style={{ background: 'var(--table-header)' }}
           >
             {selectable && (
-              <th key="__select" className={`px-3 ${dCls.header}`} style={{ width: '44px' }}>
+              <th
+                key="__select"
+                className={`px-3 ${dCls.header} ${pinSelectLeft ? 'sticky left-0 z-sticky table-sticky-head table-sticky-left' : ''}`}
+                style={{ width: '44px' }}
+              >
                 <label className="flex h-8 w-8 cursor-pointer items-center justify-center rounded hover:bg-accent">
                   <input
                     type="checkbox"
@@ -868,7 +883,12 @@ export function DataTable({
                   className={`table-row-hover border-b border-border ${clickable ? 'cursor-pointer' : ''} ${draggable ? 'cursor-grab active:cursor-grabbing' : ''} ${checked ? 'table-row-selected bg-primary/5' : ''} ${isDragging ? 'opacity-40' : ''} ${isDragOver ? 'ring-2 ring-inset ring-primary/50 bg-primary/5' : ''} ${extraRowCls}`}
                 >
                   {selectable && (
-                    <td key="__select" className={`px-3 ${dCls.cell}`} style={{ width: '44px' }} onClick={(e) => e.stopPropagation()}>
+                    <td
+                      key="__select"
+                      className={`px-3 ${dCls.cell} ${pinSelectLeft ? 'sticky left-0 z-dropdown table-sticky-cell table-sticky-left' : ''}`}
+                      style={{ width: '44px' }}
+                      onClick={(e) => e.stopPropagation()}
+                    >
                       <label className="flex h-8 w-8 cursor-pointer items-center justify-center rounded hover:bg-accent">
                         <input
                           type="checkbox"
@@ -880,7 +900,10 @@ export function DataTable({
                       </label>
                     </td>
                   )}
-                  {columns.map((col) => (
+                  {columns.map((col) => {
+                    const content = col.render ? col.render(row) : row[col.key]
+                    const hoverTitle = typeof content === 'string' || typeof content === 'number' ? String(content) : undefined
+                    return (
                     <td
                       key={col.key}
                       data-col-key={columnDraggable ? col.key : undefined}
@@ -890,10 +913,12 @@ export function DataTable({
                           : col.sticky === 'right' ? { right: 0 }
                             : undefined
                       }
+                      title={hoverTitle}
                     >
-                      {col.render ? col.render(row) : row[col.key]}
+                      {content}
                     </td>
-                  ))}
+                    )
+                  })}
                 </tr>
                 {renderExpandedRow && expandedSet.has(row[rowKey]) && (
                   <tr className="border-b border-border bg-muted/20">

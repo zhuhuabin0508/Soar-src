@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { CheckCircle2, Plus, RefreshCw, Undo2, XCircle } from 'lucide-react'
+import { Plus, RefreshCw } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
@@ -43,6 +43,7 @@ export default function OutboundOrders() {
   const [showApply, setShowApply] = useState(false)
   const [applyForm, setApplyForm] = useState({ asset_code: '', reason_type: 'OFFLINE', reason: '' })
   const [submitting, setSubmitting] = useState(false)
+  const [showMore, setShowMore] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -135,48 +136,53 @@ export default function OutboundOrders() {
     }
   }, [load])
 
-  const columns = useMemo(() => ([
-    { key: 'order_no', header: '退库单号', width: '150px', className: 'font-mono text-xs', render: (r) => r.order_no },
-    { key: 'asset_code', header: '资产编号', width: '130px', className: 'font-mono text-xs', render: (r) => r.asset_code || '—' },
-    { key: 'asset_name', header: '资产名称', width: '160px', render: (r) => r.asset_name || '—' },
-    { key: 'ip', header: 'IP', width: '120px', className: 'font-mono', render: (r) => r.ip || '—' },
-    { key: 'org_name', header: '所属单位', width: '140px', render: (r) => r.org_name || '—' },
-    { key: 'category', header: '资产类别', width: '90px', render: (r) => r.category_l1_name || '—' },
-    { key: 'reason_type', header: '退库原因类型', width: '110px', render: (r) => r.reason_type_name || '—' },
-    { key: 'reason', header: '退库原因', width: '200px', render: (r) => r.reason || '—' },
-    { key: 'applicant', header: '申请人', width: '80px', render: (r) => r.applicant_name || '—' },
-    { key: 'applied_at', header: '申请时间', width: '150px', render: (r) => r.applied_at || '—' },
-    {
-      key: 'status',
-      header: '审批状态',
-      width: '100px',
-      render: (r) => <Badge variant={STATUS_VARIANT[r.status] || 'neutral'}>{r.status_label}</Badge>,
-    },
-    { key: 'reviewed_at', header: '审批时间', width: '150px', render: (r) => r.reviewed_at || '—' },
-    {
+  const columns = useMemo(() => {
+    const cols = [
+      { key: 'ip', header: 'IP', width: '132px', sticky: 'left', className: '!px-2 font-mono', render: (r) => r.ip || '—' },
+      { key: 'asset_name', header: '资产名称', width: '160px', render: (r) => r.asset_name || '—' },
+      { key: 'org_name', header: '部门', width: '140px', render: (r) => r.org_name || '—' },
+      {
+        key: 'status',
+        header: '状态',
+        width: '90px',
+        render: (r) => (
+          <span title={r.status_label}>
+            <Badge variant={STATUS_VARIANT[r.status] || 'neutral'}>{r.status === 'PENDING' ? '流转中' : r.status_label}</Badge>
+          </span>
+        ),
+      },
+    ]
+    if (showMore) {
+      cols.push(
+        { key: 'order_no', header: '退库单号', width: '150px', className: 'font-mono text-xs', render: (r) => r.order_no },
+        { key: 'asset_code', header: '资产编号', width: '130px', className: 'font-mono text-xs', render: (r) => r.asset_code || '—' },
+        { key: 'category', header: '资产类别', width: '90px', render: (r) => r.category_l1_name || '—' },
+        { key: 'reason_type', header: '退库原因类型', width: '110px', render: (r) => r.reason_type_name || '—' },
+        { key: 'reason', header: '退库原因', width: '200px', render: (r) => r.reason || '—' },
+        { key: 'applicant', header: '申请人', width: '80px', render: (r) => r.applicant_name || '—' },
+        { key: 'applied_at', header: '申请时间', width: '150px', render: (r) => r.applied_at || '—' },
+        { key: 'reviewed_at', header: '审批时间', width: '150px', render: (r) => r.reviewed_at || '—' },
+      )
+    }
+    cols.push({
       key: '_actions',
       header: '操作',
-      width: '160px',
-      sticky: 'right',
+      width: '140px',
+      sticky: showMore ? 'right' : undefined,
       render: (r) => (
-        <div className="flex gap-2">
+        <div className="flex gap-2 whitespace-nowrap">
           {canApply && r.status === 'PENDING' && (
             <>
-              <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>
-                <CheckCircle2 className="mr-0.5 inline h-3.5 w-3.5" />通过
-              </button>
-              <button type="button" className="text-xs text-danger hover:underline" onClick={() => reject(r)}>
-                <XCircle className="mr-0.5 inline h-3.5 w-3.5" />驳回
-              </button>
-              <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => cancel(r)}>
-                撤回
-              </button>
+              <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>通过</button>
+              <button type="button" className="text-xs text-danger hover:underline" onClick={() => reject(r)}>驳回</button>
+              <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => cancel(r)}>撤回</button>
             </>
           )}
         </div>
       ),
-    },
-  ]), [canApply, approve, reject, cancel])
+    })
+    return cols
+  }, [canApply, approve, reject, cancel, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -248,6 +254,9 @@ export default function OutboundOrders() {
             onClear={() => { setKeyword(''); setPage(1) }}
             placeholder="搜索退库单号 / 资产编号 / 名称 / IP"
           />
+          <button type="button" className="btn-secondary btn-sm" onClick={() => setShowMore((v) => !v)}>
+            {showMore ? '收起字段' : '更多字段'}
+          </button>
           <span className="text-xs text-muted-foreground">共 {total} 条</span>
         </div>
       </Card>

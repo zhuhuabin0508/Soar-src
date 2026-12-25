@@ -65,6 +65,7 @@ export default function ImportCenter({ embedded = false }) {
   const [bindings, setBindings] = useState([])
   const [unmatched, setUnmatched] = useState([])
   const [drafts, setDrafts] = useState({})
+  const [showMoreHistory, setShowMoreHistory] = useState(false)
 
   const currentTemplate = useMemo(
     () => templates.find((item) => item.template_code === templateCode),
@@ -234,33 +235,40 @@ export default function ImportCenter({ embedded = false }) {
     return ORG_ERROR_CODES.reduce((sum, code) => sum + (batch.error_summary[code] || 0), 0)
   }, [batch])
 
-  const historyColumns = useMemo(() => ([
-    { key: 'batch_no', header: '批次号', width: '150px', className: 'font-mono text-xs', render: (r) => r.batch_no },
-    { key: 'template_name', header: '导入类型', width: '190px', render: (r) => r.template_name || r.template_code },
-    { key: 'file_name', header: '文件名', width: '200px', render: (r) => r.file_name },
-    { key: 'total_rows', header: '总行数', width: '80px', className: 'tabular-nums', render: (r) => r.total_rows },
-    { key: 'valid_rows', header: '有效', width: '70px', className: 'tabular-nums', render: (r) => r.valid_rows },
-    { key: 'error_rows', header: '错误', width: '70px', className: 'tabular-nums', render: (r) => r.error_rows },
-    { key: 'imported_rows', header: '已导入', width: '80px', className: 'tabular-nums', render: (r) => r.imported_rows },
-    {
-      key: 'status',
-      header: '状态',
-      width: '100px',
-      render: (r) => <Badge variant={STATUS_VARIANT[r.status] || 'neutral'}>{STATUS_LABELS[r.status] || r.status}</Badge>,
-    },
-    { key: 'created_at', header: '上传时间', width: '150px', render: (r) => r.created_at || '—' },
-    {
+  const historyColumns = useMemo(() => {
+    const cols = [
+      { key: 'batch_no', header: '批次号', width: '150px', sticky: 'left', className: 'font-mono text-xs', render: (r) => r.batch_no },
+      { key: 'template_name', header: '导入类型', width: '160px', render: (r) => r.template_name || r.template_code },
+      {
+        key: 'status',
+        header: '状态',
+        width: '100px',
+        render: (r) => <Badge variant={STATUS_VARIANT[r.status] || 'neutral'}>{STATUS_LABELS[r.status] || r.status}</Badge>,
+      },
+      { key: 'error_rows', header: '错误', width: '70px', className: 'tabular-nums', render: (r) => r.error_rows },
+    ]
+    if (showMoreHistory) {
+      cols.push(
+        { key: 'file_name', header: '文件名', width: '200px', render: (r) => r.file_name },
+        { key: 'total_rows', header: '总行数', width: '80px', className: 'tabular-nums', render: (r) => r.total_rows },
+        { key: 'valid_rows', header: '有效', width: '70px', className: 'tabular-nums', render: (r) => r.valid_rows },
+        { key: 'imported_rows', header: '已导入', width: '80px', className: 'tabular-nums', render: (r) => r.imported_rows },
+        { key: 'created_at', header: '上传时间', width: '150px', render: (r) => r.created_at || '—' },
+      )
+    }
+    cols.push({
       key: '_actions',
       header: '操作',
       width: '80px',
-      sticky: 'right',
+      sticky: showMoreHistory ? 'right' : undefined,
       render: (r) => (
         <button type="button" className="text-xs text-brand hover:underline" onClick={() => openBatch(r.batch_no)}>
           查看
         </button>
       ),
-    },
-  ]), [openBatch])
+    })
+    return cols
+  }, [openBatch, showMoreHistory])
 
   const rowColumns = useMemo(() => ([
     { key: 'sheet_name', header: '工作表', width: '110px', render: (r) => r.sheet_name },
@@ -552,7 +560,12 @@ export default function ImportCenter({ embedded = false }) {
       )}
 
       <Card className="mt-4">
-        <div className="mb-3 text-sm font-medium">导入记录</div>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="text-sm font-medium">导入记录</div>
+          <button type="button" className="btn-secondary btn-sm" onClick={() => setShowMoreHistory((v) => !v)}>
+            {showMoreHistory ? '收起字段' : '更多字段'}
+          </button>
+        </div>
         {history.length === 0 ? (
           <EmptyState title="暂无导入记录" description="选择要导入的数据并上传文件后，记录会显示在这里" bordered />
         ) : (

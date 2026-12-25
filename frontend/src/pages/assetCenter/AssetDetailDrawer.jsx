@@ -19,6 +19,12 @@ const STATUS_VARIANT = {
   OUT_OF_USE: 'neutral',
 }
 
+const STATUS_HINT = {
+  PENDING_INBOUND: '待入库确认',
+  REJECTED: '已退回',
+  OUTBOUND_PENDING: '退库审批中',
+}
+
 function Field({ label, value, emptyText = '—' }) {
   const text = value || ''
   return (
@@ -64,7 +70,9 @@ export default function AssetDetailDrawer({ assetCode, onClose, onChanged }) {
             <div className="flex items-center gap-2">
               <span className="truncate text-base font-medium text-foreground">{asset.asset_name || '资产详情'}</span>
               {asset.status_label && (
-                <Badge variant={STATUS_VARIANT[asset.status_code] || 'neutral'}>{asset.status_label}</Badge>
+                <span title={STATUS_HINT[asset.status_code] || asset.status_label}>
+                  <Badge variant={STATUS_VARIANT[asset.status_code] || 'neutral'}>{asset.status_label}</Badge>
+                </span>
               )}
             </div>
             <div className="mt-1 font-mono text-xs text-muted-foreground">{assetCode}</div>
@@ -94,7 +102,10 @@ export default function AssetDetailDrawer({ assetCode, onClose, onChanged }) {
               <Field label="所属单位" value={asset.org_name} />
               <Field label="关联信息系统" value={asset.system_name} />
               <Field label="部署环境" value={asset.deploy_env_name} />
-              <Field label="生命周期" value={asset.status_label} />
+              <Field
+                label="状态"
+                value={STATUS_HINT[asset.status_code] ? `${asset.status_label}（${STATUS_HINT[asset.status_code]}）` : asset.status_label}
+              />
               <Field label="入库方式" value={asset.inbound_mode_name} />
               <Field label="入库时间" value={asset.inbound_at} />
               <Field label="主机防护" value={asset.host_protection_name} />
