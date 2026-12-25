@@ -10,7 +10,6 @@ import {
 import { assetsApi } from '../api/assets'
 import { orgNodesApi } from '../api/orgNodes'
 import { Modal } from '../components/Dialog'
-import { useDataScopeSummary } from '../hooks/useDataScopeSummary'
 import { inputCls, inputBaseCls, labelCls } from '../components/property/FormControls'
 import {
   PageContainer, PageHeader, Card, DataTable, Pagination, Badge, StatusBadge,
@@ -938,7 +937,6 @@ function FragmentGroup({
 
 // ===== 主页面 =====
 export default function AssetList() {
-  const scopeSummary = useDataScopeSummary()
   const [searchParams, setSearchParams] = useSearchParams()
   const urlTypeCode = searchParams.get('type_code') || ''
 
@@ -972,8 +970,6 @@ export default function AssetList() {
   const [deptOptions, setDeptOptions] = useState([])
   const [orgNodes, setOrgNodes] = useState([])
   const orgFilterOptions = useMemo(() => flattenOrgNodes(orgNodes), [orgNodes])
-  // 完全没有任何可见节点：空列表要提示联系管理员，而不是显示「暂无数据」
-  const noScope = Boolean(scopeSummary && !scopeSummary.all && scopeSummary.node_count === 0)
   // 高级筛选面板折叠状态（默认收起，只留搜索框 + 筛选按钮）
   const [filterOpen, setFilterOpen] = useState(false)
   // 当前模板各 select 字段的数据去重值（筛选下拉选项，与模板预设 options 合并）
@@ -1454,21 +1450,17 @@ export default function AssetList() {
     toast.success('导出已开始')
   }
 
-  // 空态文案与操作（DataTable props；区分「无数据」「筛选无结果」「无数据范围」三种场景）
+  // 空态文案与操作（DataTable props；区分「无数据」「筛选无结果」两种场景）
   const hasActiveFilters = Boolean(keyword || fStatus || fCrit || fDept || fOrg || fTag || activeFieldFilterCount > 0)
   const emptyProps = {
     emptyIcon: Boxes,
-    emptyText: noScope
-      ? '当前账号暂无数据范围'
-      : hasActiveFilters
+    emptyText: hasActiveFilters
         ? '未找到匹配的资产'
         : activeTemplate ? `暂无${activeTemplate.name}` : '暂无资产',
-    emptyDescription: noScope
-      ? '请联系管理员分配组织节点或数据授权后查看'
-      : hasActiveFilters
+    emptyDescription: hasActiveFilters
         ? '调整关键词或清除筛选条件后再试'
         : activeTemplate ? '新增或导入第一批资产数据' : '请先在类型模板页创建资产类型',
-    emptyAction: noScope ? null : hasActiveFilters ? (
+    emptyAction: hasActiveFilters ? (
       <button type="button" onClick={resetFilters} className="btn-secondary btn-sm">清除筛选</button>
     ) : activeTemplate && canManage ? (
       <div className="flex items-center gap-2">

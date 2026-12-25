@@ -1,6 +1,7 @@
-"""资产清单组织范围过滤测试。
+"""资产清单接口测试。
 
-覆盖：列表、详情、改删、导出、统计按 org_node_id 过滤；A/B 同标识可各存一条。
+资产清单只走功能权限，不再按组织范围裁剪；A/B 同标识仍可按节点各存一条。
+写入时仍校验目标组织节点是否在调用人范围内。
 """
 import os
 import sys
@@ -171,47 +172,47 @@ def _setup():
         db.close()
 
 
-def test_list_only_returns_own_node():
+def test_list_returns_all_assets_with_view_permission():
     ctx = _setup()
     client = _client(ctx["user_a"])
     response = client.get("/assets?page=1&page_size=20")
     assert response.status_code == 200, response.text
     items = response.json()["items"]
-    assert {item["identifier"] for item in items} == {"10.0.0.1"}
+    assert {item["identifier"] for item in items} == {"10.0.0.1", "10.0.0.2"}
 
     client = _client(ctx["admin"])
     response = client.get("/assets?page=1&page_size=20")
     assert {item["identifier"] for item in response.json()["items"]} == {"10.0.0.1", "10.0.0.2"}
 
 
-def test_detail_update_delete_out_of_scope_404():
+def test_detail_update_delete_other_node_allowed_with_permission():
     ctx = _setup()
     client = _client(ctx["user_a"])
-    assert client.get(f"/assets/{ctx['asset_b'].id}").status_code == 404
-    assert client.put(f"/assets/{ctx['asset_b'].id}", json={"name": "越权"}).status_code == 404
-    assert client.delete(f"/assets/{ctx['asset_b'].id}").status_code == 404
+    assert client.get(f"/assets/{ctx['asset_b'].id}").status_code == 200
+    assert client.put(f"/assets/{ctx['asset_b'].id}", json={"name": "可改"}).status_code == 200
+    assert client.delete(f"/assets/{ctx['asset_b'].id}").status_code == 200
 
 
-def test_export_only_exports_own_node():
+def test_export_includes_all_assets_with_permission():
     ctx = _setup()
     client = _client(ctx["user_a"])
     response = client.get("/assets/export")
     assert response.status_code == 200
     text = response.text
     assert "10.0.0.1" in text
-    assert "10.0.0.2" not in text
+    assert "10.0.0.2" in text
 
 
-def test_stats_and_overview_scoped():
+def test_stats_and_overview_not_org_scoped():
     ctx = _setup()
     client = _client(ctx["user_a"])
     stats = client.get("/assets/stats")
     assert stats.status_code == 200
-    assert stats.json()["total"] == 1
+    assert stats.json()["total"] == 2
 
     overview = client.get("/assets/overview")
     assert overview.status_code == 200
-    assert overview.json()["total"] == 1
+    assert overview.json()["total"] == 2
 
 
 def test_create_same_identifier_in_two_nodes():

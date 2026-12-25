@@ -31,8 +31,23 @@ def _build_args_model(tool_name: str, parameters_schema: list[dict] | None):
     """根据 parameters_schema 动态构造 pydantic 入参模型。
 
     schema 元素结构：``{name, type, required, description}``。
+    兼容 JSON Schema 对象格式 ``{type: object, properties: {name: {...}}, required: [...]}``
+    （http 工具常用该格式定义参数）。
     """
     schema = parameters_schema or []
+    # 兼容 JSON Schema 对象格式：转成平台数组格式
+    if isinstance(schema, dict) and schema.get("type") == "object" and isinstance(schema.get("properties"), dict):
+        props = schema["properties"]
+        req = set(schema.get("required") or [])
+        schema = [
+            {
+                "name": k,
+                "type": v.get("type", "String").capitalize() if isinstance(v, dict) else "String",
+                "required": k in req,
+                "description": v.get("description", "") if isinstance(v, dict) else "",
+            }
+            for k, v in props.items()
+        ]
     fingerprint = json.dumps(schema, sort_keys=True, ensure_ascii=False)
     key = (tool_name, fingerprint)
     cached = _args_model_cache.get(key)
@@ -483,15 +498,13 @@ def _build_asset_tool(*, user_id: int | None = None):
             result[label] = grouped.get(code, [])
         return result
 
-    def _similar_assets(db, ti: int, serialize, scope, limit: int = 3) -> list[dict]:
+    def _similar_assets(db, ti: int, serialize, limit: int = 3) -> list[dict]:
         """单 IP 未命中资产时的相似 IP 兜底：返回距离最近的若干资产记录。
 
-        只返回调用人组织范围内的记录；索引表未就绪或查询异常时只记日志、
-        返回空列表，不影响资产清单主结果。
+        索引表未就绪或查询异常时只记日志、返回空列表，不影响资产清单主结果。
         """
         import ipaddress
 
-        from app.core.data_scope import scope_filter
         from app.models.asset import Asset
 
         try:
@@ -503,7 +516,7 @@ def _build_asset_tool(*, user_id: int | None = None):
             return []
         rows = (
             db.query(Asset)
-            .filter(Asset.id.in_([a for a, _, _ in nearest]), scope_filter(Asset.org_node_id, scope))
+            .filter(Asset.id.in_([a for a, _, _ in nearest]))
             .all()
         )
         by_id = {r.id: r for r in rows}
@@ -526,7 +539,6 @@ def _build_asset_tool(*, user_id: int | None = None):
 
         Session 在本函数内创建并关闭，不跨线程传递。
         """
-        from app.core.data_scope import scope_filter
         from app.database import SessionLocal
         from app.models.asset import Asset
         db = SessionLocal()
@@ -534,14 +546,10 @@ def _build_asset_tool(*, user_id: int | None = None):
             max_limit = min(max(limit, 1), 50)
             ip_hit_cap = 500
 
-            # 调用人范围：无调用人 / 无 asset_list:view / 无节点范围时返回空清单
+            # 资产清单只校验功能权限；无调用人或无 asset_list:view 时返回空清单
             ctx = _asset_scope_context(db, user_id)
             if ctx["error"]:
                 return {"count": 0, "error": ctx["error"], "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))}
-            scope = ctx["scope"]
-            if scope.is_empty:
-                return {"count": 0, "scope": build_scope_payload(ctx.get("scope"), ctx.get("user_id"), ctx.get("roles"))}
-            scope_cond = scope_filter(Asset.org_node_id, scope)
 
             # token 分类：单 IP / CIDR / 文本
             tokens = _split_tokens(keyword)
@@ -561,7 +569,7 @@ def _build_asset_tool(*, user_id: int | None = None):
                         pass
                 text_toks.append(t)
 
-            q = db.query(Asset).filter(scope_cond)
+            q = db.query(Asset)
             if filter_by_types is not None:
                 q = q.filter(Asset.type_code.in_(filter_by_types))
             if department:
@@ -584,10 +592,10 @@ def _build_asset_tool(*, user_id: int | None = None):
                 # 替代旧的全表扫描 + 内存缓存（冷查询 2.2s → 索引查找 ~1ms 级）。
                 # 索引行由 ORM 事件在资产写入时同步，查询结果始终实时。
                 def _load_rows(hit_ids: list[int]) -> list:
-                    """命中资产 id → 资产行（应用组织范围与 department 过滤，截断至 ip_hit_cap）。"""
+                    """命中资产 id → 资产行（应用 department 过滤，截断至 ip_hit_cap）。"""
                     if not hit_ids:
                         return []
-                    q2 = db.query(Asset).filter(Asset.id.in_(hit_ids), scope_cond)
+                    q2 = db.query(Asset).filter(Asset.id.in_(hit_ids))
                     if department:
                         q2 = q2.filter(Asset.department == department)
                     return q2.order_by(Asset.id.desc()).all()
@@ -602,7 +610,7 @@ def _build_asset_tool(*, user_id: int | None = None):
                     # 单 IP 未命中资产：返回数值最接近的 3 个 IP 地址记录（相似 IP）
                     if not rows and ip.version == 4:
                         similar_map[str(ip)] = _similar_assets(
-                            db, int(ip), _serialize, scope
+                            db, int(ip), _serialize
                         )
                 for net in net_toks:
                     ns = int(net.network_address)
@@ -614,64 +622,6 @@ def _build_asset_tool(*, user_id: int | None = None):
                     per_token.append((str(net), _load_rows(hit_ids)))
             for t in text_toks:
                 per_token.append((t, _text_query(t)))
-
-            # 返回前兜底校验：清单记录的 org_node_id 必须仍在调用人范围内。
-            # SQL 已按范围过滤，此处做防御性二次校验；发现越界记录时剔除，
-            # 不交给模型，并写审计（调用人、工具名、越界资产/节点 ID）。
-            if not scope.all:
-                allowed = {int(n) for n in scope.node_ids}
-                leaked: list[dict] = []
-
-                def _in_scope_row(row) -> bool:
-                    node_id = getattr(row, "org_node_id", None)
-                    if node_id is not None and int(node_id) not in allowed:
-                        leaked.append({
-                            "asset_id": getattr(row, "id", None),
-                            "org_node_id": int(node_id),
-                        })
-                        return False
-                    return True
-
-                for idx, (tok, rows) in enumerate(per_token):
-                    kept_rows = [r for r in rows if _in_scope_row(r)]
-                    if len(kept_rows) != len(rows):
-                        per_token[idx] = (tok, kept_rows)
-                for tok, items in list(similar_map.items()):
-                    kept_items = []
-                    for item in items:
-                        node_id = item.get("org_node_id")
-                        if node_id is not None and int(node_id) not in allowed:
-                            leaked.append({
-                                "asset_id": item.get("id"),
-                                "org_node_id": int(node_id),
-                                "source": "similar_ips",
-                            })
-                            continue
-                        kept_items.append(item)
-                    if len(kept_items) != len(items):
-                        similar_map[tok] = kept_items
-                if leaked:
-                    from app.core.audit import log_audit
-                    from app.models.user import User
-
-                    user_row = (
-                        db.query(User.username).filter(User.id == int(user_id)).first()
-                        if user_id
-                        else None
-                    )
-                    log_audit(
-                        db,
-                        user_id=int(user_id) if user_id else None,
-                        username=user_row[0] if user_row else None,
-                        action="execute",
-                        resource_type="asset_scope_violation",
-                        detail={
-                            "tool": "search_assets",
-                            "caller_user_id": int(user_id) if user_id else None,
-                            "out_of_scope": leaked,
-                        },
-                        result="failed",
-                    )
 
             if not per_token:
                 # 空 keyword：返回空分组（与原行为一致）
