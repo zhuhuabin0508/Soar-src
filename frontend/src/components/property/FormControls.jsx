@@ -1,14 +1,10 @@
 // 可复用的表单控件：所有输入框宽度 100% 填满父容器
 // 深色主题，与现有 PropertyPanel 风格一致
 
-import { useState, useMemo, useRef, useEffect } from 'react'
-import { Paperclip, X, Variable, Search } from 'lucide-react'
-import { useWorkflowStore } from '../../store/workflowStore'
+import { X } from 'lucide-react'
 import InfoTip from '../InfoTip'
-import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../../constants/nodeOutputs'
-import { TypeBadge } from '../TypeBadge'
 import {CompactSelect, AutoGrowTextarea } from '../ui'
-import { VariablePicker } from '../VariablePicker'
+import { VariablePicker, VariableBindField } from '../VariablePicker'
 
 // 基础样式（不含宽度），用于 flex 行内需要自定义宽度的元素
 // 避免 w-full 与 flex-1 / w-24 同行时产生宽度冲突导致溢出
@@ -39,108 +35,9 @@ function LabelWithTip({ label, hint, required }) {
 
 
 
-// 递归查找节点的所有上游节点（BFS）
-function getUpstreamNodes(nodeId, nodes, edges) {
-  const visited = new Set()
-  const result = []
-  const queue = [nodeId]
-  while (queue.length > 0) {
-    const current = queue.shift()
-    const sources = edges.filter((e) => e.target === current).map((e) => e.source)
-    for (const src of sources) {
-      if (!visited.has(src)) {
-        visited.add(src)
-        const node = nodes.find((n) => n.id === src)
-        if (node) result.push(node)
-        queue.push(src)
-      }
-    }
-  }
-  return result
-}
-
-// 变量引用按钮：点击展开上游节点输出列表，选择后插入变量引用
+// 变量引用按钮：统一走变量下拉，插入 ${node.field}
 export function VariableRefButton({ currentNodeId, onPick }) {
-  const nodes = useWorkflowStore((s) => s.nodes)
-  const edges = useWorkflowStore((s) => s.edges)
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const ref = useRef(null)
-
-  const upstreamNodes = useMemo(
-    () => getUpstreamNodes(currentNodeId, nodes, edges),
-    [currentNodeId, nodes, edges]
-  )
-
-  useEffect(() => {
-    if (!open) return
-    const handler = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) setOpen(false)
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [open])
-
-  if (upstreamNodes.length === 0) return null
-
-  return (
-    <div className="relative shrink-0" ref={ref}>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        title="引用上游节点输出变量"
-        className="flex h-[34px] w-8 items-center justify-center rounded-md border border-border bg-secondary text-xs text-muted-foreground transition hover:bg-muted hover:text-primary"
-      >
-        <Paperclip className="h-4 w-4" />
-      </button>
-      {open && (
-        <div className="absolute right-0 top-full z-50 mt-1 max-h-[320px] w-60 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
-          <div className="sticky top-0 border-b border-border bg-secondary p-2">
-            <div className="flex items-center gap-1.5 rounded-md border border-input bg-background px-2 py-1.5">
-              <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              <input
-                className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
-                placeholder="搜索变量"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-          </div>
-          {upstreamNodes.map((n) => {
-            const allFields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
-            const q = query.trim().toLowerCase()
-            const fields = q ? allFields.filter((f) => `${f.field} ${f.label}`.toLowerCase().includes(q)) : allFields
-            const label = n.data?.label || n.data?.name || NODE_TYPE_LABELS[n.type] || n.type
-            if (q && fields.length === 0 && !label.toLowerCase().includes(q)) return null
-            return (
-              <div key={n.id} className="px-1 py-1.5">
-                <div className="px-2 py-0.5 text-xs text-muted-foreground/80">
-                  {label}
-                </div>
-                {fields.map((f) => (
-                  <button
-                    key={f.field}
-                    type="button"
-                    onClick={() => {
-                      onPick(`\${${n.id}.${f.field}}`)
-                      setOpen(false)
-                    }}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-1 text-left text-xs text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <Variable className="h-3 w-3 shrink-0 text-blue-500" />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    {f.type && <TypeBadge type={f.type} />}
-                  </button>
-                ))}
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
+  return <VariablePicker currentNodeId={currentNodeId} insertStyle="dollar" onPick={onPick} />
 }
 
 // 带标题的分区块容器（轻量化：去卡片边框，改细分隔线 + 紧凑内边距）
@@ -149,7 +46,7 @@ export function Section({ title, children, hint }) {
     <div className="border-b border-border pb-3 last:border-0">
       <div className="mb-2 flex items-center gap-1.5 text-[11px] font-semibold uppercase tracking-wide text-muted-foreground">
         {title}
-        <InfoTip text={hint || `${title}：该区块的配置项说明`} />
+        {hint && <InfoTip text={hint} />}
       </div>
       <div className="flex flex-col gap-2">{children}</div>
     </div>
@@ -198,10 +95,10 @@ export function NumberInput({ label, value, onChange, min, max, step, hint }) {
 }
 
 // 下拉选择
-export function SelectInput({ label, value, onChange, options, hint, disabled }) {
+export function SelectInput({ label, value, onChange, options, hint, disabled, required }) {
   return (
     <div>
-      <LabelWithTip label={label} hint={hint} />
+      <LabelWithTip label={label} hint={hint} required={required} />
       <CompactSelect
         size="lg"
         block
@@ -617,12 +514,15 @@ export function ConditionEditor({ value = [], onChange, logic = 'AND', onLogicCh
                   <option value="object">object</option>
                   <option value="array">array</option>
                 </CompactSelect>
-                <input
-                  className={`${inputCls} min-w-0 flex-1`}
-                  placeholder="比较值"
-                  value={item.value}
-                  onChange={(e) => update(idx, { value: e.target.value })}
-                />
+                <div className="min-w-0 flex-1">
+                  <VariableBindField
+                    value={item.value}
+                    onChange={(val) => update(idx, { value: val })}
+                    currentNodeId={currentNodeId}
+                    insertStyle="dollar"
+                    placeholder="选择变量，或切到固定值"
+                  />
+                </div>
               </div>
             )}
           </div>
@@ -696,14 +596,15 @@ export function SwitchEditor({ value = [], onChange, currentNodeId }) {
 // 节点输入/输出变量定义器（对标 Dify）
 // value: [{ name, type, description }]
 // 用于声明节点的输入变量或输出变量，便于下游节点引用
-export function VariableIOEditor({ value = [], onChange, direction = 'output' }) {
-  const typeOpts = ['String', 'Number', 'Boolean', 'Object', 'Array']
+export function VariableIOEditor({ value = [], onChange, direction = 'output', required = false }) {
+  const typeOpts = ['String', 'Number', 'Boolean', 'Object', 'Array', 'File', 'Array[File]']
   const update = (idx, patch) => {
     const next = value.map((it, i) => (i === idx ? { ...it, ...patch } : it))
     onChange(next)
   }
-  const add = () => onChange([...value, { name: '', type: 'String', description: '' }])
+  const add = () => onChange([...value, { name: '', type: 'String' }])
   const remove = (idx) => onChange(value.filter((_, i) => i !== idx))
+  const namedCount = value.filter((it) => String(it?.name || '').trim()).length
 
   return (
     <div>
@@ -716,45 +617,40 @@ export function VariableIOEditor({ value = [], onChange, direction = 'output' })
         {value.map((item, idx) => (
           <div
             key={idx}
-            className="flex flex-col gap-1 rounded-md border border-border bg-muted p-1.5"
+            className="flex gap-1.5 rounded-md border border-border bg-muted p-1.5"
           >
-            <div className="flex gap-1.5">
-              <input
-                className={`${inputBaseCls} min-w-0 flex-1`}
-                placeholder="变量名"
-                value={item.name}
-                onChange={(e) => update(idx, { name: e.target.value })}
-              />
-              <CompactSelect
-                size="md"
-                className="shrink-0"
-                value={item.type}
-                onChange={(e) => update(idx, { type: e.target.value })}
-              >
-                {typeOpts.map((t) => (
-                  <option key={t} value={t}>
-                    {t}
-                  </option>
-                ))}
-              </CompactSelect>
-              <button
-                type="button"
-                onClick={() => remove(idx)}
-                className="shrink-0 rounded-md border border-border px-2 text-xs text-muted-foreground hover:border-destructive hover:text-destructive"
-                title="删除"
-              >
-                <X className="h-3 w-3" />
-              </button>
-            </div>
             <input
-              className={inputCls}
-              placeholder="描述（可选）"
-              value={item.description || ''}
-              onChange={(e) => update(idx, { description: e.target.value })}
+              className={`${inputBaseCls} min-w-0 flex-1`}
+              placeholder="变量名"
+              value={item.name}
+              onChange={(e) => update(idx, { name: e.target.value })}
             />
+            <CompactSelect
+              size="md"
+              className="shrink-0"
+              value={item.type}
+              onChange={(e) => update(idx, { type: e.target.value })}
+            >
+              {typeOpts.map((t) => (
+                <option key={t} value={t}>
+                  {t}
+                </option>
+              ))}
+            </CompactSelect>
+            <button
+              type="button"
+              onClick={() => remove(idx)}
+              className="shrink-0 rounded-md border border-border px-2 text-xs text-muted-foreground hover:border-destructive hover:text-destructive"
+              title="删除"
+            >
+              <X className="h-3 w-3" />
+            </button>
           </div>
         ))}
       </div>
+      {required && namedCount === 0 && (
+        <p className="mt-1.5 text-xs text-warning">请声明至少一个输出变量，名称需与代码 return 的键一致。</p>
+      )}
       <button
         type="button"
         onClick={add}

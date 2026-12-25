@@ -1,18 +1,16 @@
 import { useEffect, useState, useMemo, useRef, useCallback } from 'react'
 import {
-  Paperclip,
   Wrench,
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
   User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
   AlertTriangle,
-  Play, Copy, Check, Plus, Trash2, ChevronDown, Variable, Braces, Settings, Search,
+  Play, Copy, Check, Plus, Trash2, ChevronDown, Settings,
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
 import { getNodeDefinition, nodeCatalog, NODE_CATEGORIES } from '../constants/nodeCatalog'
 import NodeLibrary, { NodeIcon } from './NodeLibrary'
 import { getNodeSchema } from '../constants/nodeSchemas'
-import { NODE_OUTPUT_FIELDS, NODE_TYPE_LABELS } from '../constants/nodeOutputs'
-import { TypeBadge } from './TypeBadge'
+import { NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi, knowledgeBases } from '../api/client'
 import { usersApi } from '../api/users'
 import {
@@ -21,8 +19,6 @@ import {
   NumberInput,
   SelectInput,
   TextArea,
-  PromptTextArea,
-  FieldWithPicker,
   CheckRow,
   SwitchRow,
   CheckboxGroup,
@@ -32,10 +28,13 @@ import {
   SwitchEditor,
   VariableIOEditor,
   inputBaseCls,
+  inputCls,
+  textareaCls,
   labelCls,
+  hintCls,
 } from './property/FormControls'
-import { JsonInputDialog, Modal } from './Dialog'
-import { VariablePicker, VariableField } from './VariablePicker'
+import { JsonInputDialog } from './Dialog'
+import { VariablePicker, VariableBindField, SlashVarInput, FileAttachmentField, ToolStringParamField } from './VariablePicker'
 import ExpressionEditor from './ExpressionEditor'
 import { CompactSelect } from './ui'
 
@@ -162,14 +161,7 @@ function ErrorHandlingSection({ data, update, showTimeout = true }) {
         options={[
           { value: 'continue', label: '继续 (continue)' },
           { value: 'stop', label: '停止 (stop)' },
-          { value: 'branch', label: '走失败分支 (branch)' },
         ]}
-      />
-      <CheckRow
-        label="失败时是否继续执行下游节点"
-        checked={!!data.continue_on_error}
-        onChange={setField('continue_on_error')}
-        hint="开启后即使本节点失败也会继续，失败信息可在下游通过 {{node_id.error}} 引用"
       />
     </CollapsibleSection>
   )
@@ -199,90 +191,6 @@ function getUpstreamNodes(nodeId, nodes, edges) {
   return result
 }
 
-// 节点输出引用选择器组件
-function NodeOutputPicker({ currentNodeId, onPick }) {
-  const nodes = useWorkflowStore((s) => s.nodes)
-  const edges = useWorkflowStore((s) => s.edges)
-  const [open, setOpen] = useState(false)
-  const [query, setQuery] = useState('')
-  const ref = useRef(null)
-
-  const upstreamNodes = useMemo(
-    () => getUpstreamNodes(currentNodeId, nodes, edges),
-    [currentNodeId, nodes, edges]
-  )
-
-  useEffect(() => {
-    if (!open) return
-    const handler = (e) => {
-      if (ref.current && !ref.current.contains(e.target)) setOpen(false)
-    }
-    document.addEventListener('mousedown', handler)
-    return () => document.removeEventListener('mousedown', handler)
-  }, [open])
-
-  if (upstreamNodes.length === 0) return null
-
-  return (
-    <div className="relative shrink-0" ref={ref}>
-      <button
-        type="button"
-        onClick={() => setOpen((o) => !o)}
-        title="引用上游节点输出"
-        className="flex h-[30px] w-7 items-center justify-center rounded-md border border-border bg-secondary text-xs text-muted-foreground transition hover:bg-secondary hover:text-primary"
-      >
-        <Paperclip className="h-4 w-4" />
-      </button>
-      {open && (
-        <div className="absolute right-0 top-full z-dropdown mt-1 max-h-[320px] w-64 overflow-y-auto rounded-md border border-border bg-secondary shadow-xl">
-          <div className="sticky top-0 border-b border-border bg-secondary p-2">
-            <div className="flex items-center gap-1.5 rounded-md border border-input bg-background px-2 py-1.5">
-              <Search className="h-3.5 w-3.5 shrink-0 text-muted-foreground" />
-              <input
-                className="w-full bg-transparent text-xs text-foreground outline-none placeholder:text-muted-foreground"
-                placeholder="搜索变量"
-                value={query}
-                onChange={(e) => setQuery(e.target.value)}
-              />
-            </div>
-          </div>
-          {upstreamNodes.map((n) => {
-            const allFields = NODE_OUTPUT_FIELDS[n.type] || [{ field: 'output', label: 'output' }]
-            const q = query.trim().toLowerCase()
-            const fields = q ? allFields.filter((f) => `${f.field} ${f.label}`.toLowerCase().includes(q)) : allFields
-            const label = n.data.label || n.data.name || NODE_TYPE_LABELS[n.type] || n.type
-            if (q && fields.length === 0 && !label.toLowerCase().includes(q)) return null
-            return (
-              <div key={n.id} className="px-1 py-1.5">
-                <div className="px-2 py-0.5 text-[11px] text-muted-foreground/80">
-                  {label}
-                </div>
-                {fields.map((f) => (
-                  <button
-                    key={f.field}
-                    type="button"
-                    onClick={() => {
-                      onPick(`\${${n.id}.${f.field}}`)
-                      setOpen(false)
-                    }}
-                    className="flex w-full items-center justify-between gap-2 px-3 py-1 text-left text-[11px] text-muted-foreground transition hover:bg-primary/10 hover:text-primary"
-                  >
-                    <span className="flex min-w-0 items-center gap-1.5">
-                      <Variable className="h-3 w-3 shrink-0 text-blue-500" />
-                      <span className="truncate">{f.label}</span>
-                    </span>
-                    {f.type && <TypeBadge type={f.type} />}
-                  </button>
-                ))}
-              </div>
-            )
-          })}
-        </div>
-      )}
-    </div>
-  )
-}
-
 // ===== Webhook 触发器增强表单 =====
 // 含：完整 URL 一键复制 / 签名验证配置 / 示例 Payload / 测试 Webhook / 失败重试
 function WebhookTriggerForm({ node, update, workflowId }) {
@@ -293,8 +201,8 @@ function WebhookTriggerForm({ node, update, workflowId }) {
 
   // 完整 Webhook URL：优先用 workflowId，否则回退到 node_id 派生
   const webhookUrl = useMemo(() => {
-    const base = '/api/v1/webhooks'
-    if (workflowId) return `${base}/${workflowId}/trigger`
+    const base = '/api/v1/webhook'
+    if (workflowId) return `${base}/${workflowId}`
     return `${base}/wf_${node.id.replace('node_', '')}`
   }, [workflowId, node.id])
 
@@ -356,12 +264,6 @@ function WebhookTriggerForm({ node, update, workflowId }) {
 
       <Section title="请求设置">
         <SelectInput
-          label="HTTP Method"
-          value={node.data.method}
-          onChange={setField('method')}
-          options={['POST', 'GET', 'PUT', 'DELETE']}
-        />
-        <SelectInput
           label="内容类型 Content-Type"
           value={node.data.content_type}
           onChange={setField('content_type')}
@@ -391,53 +293,10 @@ function WebhookTriggerForm({ node, update, workflowId }) {
         <TypedParamEditor value={node.data.body_params} onChange={setField('body_params')} />
       </Section>
 
-      <Section title="响应设置">
-        <NumberInput
-          label="响应状态码"
-          value={node.data.response_status}
-          onChange={setField('response_status')}
-          min={100}
-          max={599}
-        />
-        <TextArea
-          label="响应体"
-          value={node.data.response_body}
-          onChange={setField('response_body')}
-          rows={4}
-          placeholder='{"status": "received"}'
-        />
-      </Section>
-
-      {/* 签名验证配置 */}
-      <Section title="签名验证" hint="启用后，Webhook 请求需携带指定头的签名才能被接受">
-        <CheckRow
-          label="启用签名验证"
-          checked={!!node.data.secret_verify}
-          onChange={setField('secret_verify')}
-        />
-        {node.data.secret_verify && (
-          <>
-            <SelectInput
-              label="签名算法"
-              value={node.data.secret_algorithm || 'HMAC-SHA256'}
-              onChange={setField('secret_algorithm')}
-              options={['HMAC-SHA256', 'MD5', 'SHA1']}
-            />
-            <TextInput
-              label="签名头名称"
-              value={node.data.secret_header || ''}
-              onChange={setField('secret_header')}
-              placeholder="X-Webhook-Signature"
-            />
-            <TextInput
-              label="签名密钥"
-              value={node.data.secret_value || ''}
-              onChange={setField('secret_value')}
-              placeholder="用于校验请求体的密钥"
-            />
-          </>
-        )}
-      </Section>
+      {/* 鉴权提示 */}
+      <div className="rounded-md border border-border bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
+        鉴权请在工作流 Webhook 密钥配置（请求头 X-Webhook-Secret）
+      </div>
 
       {/* 请求示例 Payload */}
       <Section title="请求示例 Payload">
@@ -483,34 +342,8 @@ function WebhookTriggerForm({ node, update, workflowId }) {
         )}
       </Section>
 
-      {/* 失败重试配置 */}
-      <Section title="失败重试">
-        <div className="grid grid-cols-2 gap-2">
-          <NumberInput
-            label="重试次数"
-            value={node.data.retry_max ?? 0}
-            onChange={setField('retry_max')}
-            min={0}
-            max={10}
-          />
-          <NumberInput
-            label="重试间隔(秒)"
-            value={node.data.retry_interval ?? 5}
-            onChange={setField('retry_interval')}
-            min={0}
-            max={600}
-          />
-        </div>
-      </Section>
-
-      <Section title="输出变量" hint="触发后下游节点可用 payload._webhook_raw 获取原始请求体。">
-        <OutputVarList vars={[
-          'payload._webhook_raw : object',
-          'payload.method : string',
-          'payload.headers : object',
-          'payload.query : object',
-          'payload.body : object',
-        ]} />
+      <Section title="输出变量">
+        <OutputVarList vars={['payload : object（触发数据，含 body/query/headers）']} />
       </Section>
     </>
   )
@@ -532,9 +365,14 @@ function ConditionBranchForm({ node, update }) {
     { value: '<=', label: '小于等于 <=' },
     { value: 'contains', label: '包含 contains' },
     { value: 'not_contains', label: '不包含 not_contains' },
-    { value: 'regex', label: '正则匹配 regex' },
+    { value: 'starts_with', label: '以…开头 starts_with' },
+    { value: 'ends_with', label: '以…结尾 ends_with' },
     { value: 'is_empty', label: '为空 is_empty' },
     { value: 'is_not_empty', label: '非空 is_not_empty' },
+    { value: 'in', label: '在列表/字符串中 in' },
+    { value: 'not_in', label: '不在…中 not_in' },
+    { value: 'matches', label: '正则匹配 matches' },
+    { value: 'type_is', label: '类型是 type_is' },
   ]
 
   const updateCondition = (idx, patch) => {
@@ -669,11 +507,12 @@ function ConditionBranchForm({ node, update }) {
               {!['is_empty', 'is_not_empty'].includes(item.operator) && (
                 <div>
                   <label className={labelCls}>比较值</label>
-                  <input
-                    className={`${inputBaseCls} w-full`}
-                    placeholder="比较值"
+                  <VariableBindField
                     value={item.value}
-                    onChange={(e) => updateCondition(idx, { value: e.target.value })}
+                    onChange={(val) => updateCondition(idx, { value: val })}
+                    currentNodeId={node.id}
+                    insertStyle="dollar"
+                    placeholder="选择变量，或切到固定值"
                   />
                 </div>
               )}
@@ -731,13 +570,8 @@ function CodeExecuteForm({ node, update }) {
   const codeRef = useRef(null)
   const [codeScroll, setCodeScroll] = useState({ top: 0, left: 0 })
 
-  // 关键字集合（按语言）
-  const keywordSet = useMemo(() => {
-    if (node.data.language === 'javascript') {
-      return new Set(['function', 'const', 'let', 'var', 'if', 'else', 'return', 'for', 'while', 'import', 'export', 'class', 'try', 'catch', 'throw', 'typeof', 'new'])
-    }
-    return new Set(['def', 'if', 'for', 'return', 'import', 'from', 'while', 'class', 'try', 'except', 'finally', 'with', 'lambda', 'yield', 'raise', 'global', 'nonlocal', 'assert', 'del', 'pass', 'break', 'continue'])
-  }, [node.data.language])
+  // 关键字集合（Python）
+  const keywordSet = useMemo(() => new Set(['def', 'if', 'for', 'return', 'import', 'from', 'while', 'class', 'try', 'except', 'finally', 'with', 'lambda', 'yield', 'raise', 'global', 'nonlocal', 'assert', 'del', 'pass', 'break', 'continue']), [])
 
   // 行号列表
   const lines = useMemo(() => {
@@ -787,23 +621,12 @@ function CodeExecuteForm({ node, update }) {
 
   return (
     <>
-      <Section title="语言与代码" hint="在受限环境中执行 Python3 / JavaScript 代码。可用变量：input_data（上游输入）、ctx（工作流上下文）。代码可写 def main(参数名, ...): 返回值作为节点输出（旧写法 result = ... 仍可用）。">
-        {/* 语言单选 */}
-        <div className="flex gap-2">
-          {['python', 'javascript'].map((lang) => (
-            <button
-              key={lang}
-              type="button"
-              onClick={() => setField('language')(lang)}
-              className={`flex-1 rounded-md border px-3 py-1.5 text-xs font-medium transition ${
-                (node.data.language || 'python') === lang
-                  ? 'border-primary bg-primary/20 text-primary'
-                  : 'border-border bg-secondary text-muted-foreground hover:bg-muted'
-              }`}
-            >
-              {lang === 'python' ? 'Python' : 'JavaScript'}
-            </button>
-          ))}
+      <Section title="语言与代码" hint="在受限环境中执行 Python3 代码。可用变量：input_data（上游输入）、ctx（工作流上下文）。代码可写 def main(参数名, ...): 返回值作为节点输出（旧写法 result = ... 仍可用）。">
+        {/* 语言标签（暂仅支持 Python） */}
+        <div>
+          <span className="inline-flex items-center rounded-md border border-primary bg-primary/20 px-2.5 py-1 text-xs font-medium text-primary">
+            Python
+          </span>
         </div>
 
         {/* 代码编辑器：行号 + textarea + 高亮覆盖层 */}
@@ -841,11 +664,7 @@ function CodeExecuteForm({ node, update }) {
                 value={node.data.code}
                 onChange={(e) => setField('code')(e.target.value)}
                 spellCheck={false}
-                placeholder={
-                  node.data.language === 'javascript'
-                    ? '// 可用变量：input_data、ctx\n// 将结果赋值给 result\nresult = { echo: input_data };'
-                    : '# 可用变量：input_data、ctx\n# 将结果赋值给 result\nresult = {"echo": input_data}'
-                }
+                placeholder={'# 可用变量：input_data、ctx\n# 将结果赋值给 result\nresult = {"echo": input_data}'}
               />
             </div>
           </div>
@@ -882,11 +701,17 @@ function CodeExecuteForm({ node, update }) {
             </div>
             <div className="flex items-start gap-2">
               <div className="min-w-0 flex-1">
-                <VariableField
-                  value={v.value_selector || ''}
-                  onChange={(val) => updateVariable(idx, { value_selector: val })}
+                <VariablePicker
                   currentNodeId={node.id}
-                  placeholder="点右侧 {} 选上游字段，或写 {{节点ID.output.字段}}"
+                  align="left"
+                  insertStyle="raw"
+                  field={{
+                    value: Array.isArray(v.value_selector)
+                      ? v.value_selector.join('.')
+                      : (v.value_selector || ''),
+                    placeholder: '选择变量',
+                  }}
+                  onPick={(path) => updateVariable(idx, { value_selector: path ? String(path).split('.') : [] })}
                 />
               </div>
               <button
@@ -907,18 +732,17 @@ function CodeExecuteForm({ node, update }) {
 
       <Section title="可用模块" hint="已内置以下模块，可直接 import 使用。">
         <div className="rounded-md border border-border bg-muted p-2 font-mono text-[11px] text-muted-foreground">
-          {node.data.language === 'javascript'
-            ? 'JSON · Math · Date · Object · Array · String · Number · Boolean'
-            : 'json · re · math · datetime · hashlib · base64'}
+          json · re · math · datetime · hashlib · base64
         </div>
       </Section>
 
-      {/* 输出变量定义列表 */}
-      <Section title="输出变量定义" hint="声明本节点执行后的输出变量，供下游节点通过 {{node_id.output.变量名}} 引用">
+      {/* 输出变量：与 Dify 代码节点一致，必须声明名称和类型 */}
+      <Section title="输出变量" hint="必须声明。填写代码 return 里的键名和类型，下游节点只能引用这里声明过的变量。">
         <VariableIOEditor
           value={node.data.output_variables || []}
           onChange={setField('output_variables')}
           direction="output"
+          required
         />
       </Section>
 
@@ -957,7 +781,7 @@ function VariableAssignForm({ node, setField }) {
     <>
       <Section
         title="变量赋值"
-        hint="变量名 + 操作 + 值；值可写 ${节点ID.output.字段}，也可点 {} 选上游字段"
+        hint="变量名 + 操作 + 值。点输入框选择变量，需要固定值时切到「固定值」。"
       >
         {items.length === 0 && (
           <p className="text-xs text-muted-foreground">暂无赋值项</p>
@@ -987,11 +811,12 @@ function VariableAssignForm({ node, setField }) {
             </div>
             <div className="flex items-start gap-2">
               <div className="min-w-0 flex-1">
-                <VariableField
+                <VariableBindField
                   value={it.value ?? ''}
                   onChange={(val) => updateItem(idx, { value: val })}
                   currentNodeId={node.id}
-                  placeholder="如 1 或 ${node_id.output.字段}"
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
                 />
               </div>
               <button
@@ -1070,13 +895,17 @@ function KnowledgeRetrievalForm({ node, setField }) {
       </Section>
 
       <Section title="查询">
-        <VariableField
-          label="查询语句"
-          value={node.data.query || ''}
-          onChange={setField('query')}
-          currentNodeId={node.id}
-          placeholder="如 ${payload.q} 或直接写关键词"
-        />
+        <div>
+          <label className={labelCls}>查询语句</label>
+          <SlashVarInput
+            value={node.data.query || ''}
+            onChange={setField('query')}
+            currentNodeId={node.id}
+            insertStyle="dollar"
+            placeholder="输入查询语句，或键入 / 引用变量"
+            className={inputCls}
+          />
+        </div>
         <NumberInput
           label="返回条数 (top_k)"
           value={node.data.top_k ?? 5}
@@ -1134,8 +963,20 @@ function renderSchemaFields(schema, node, setField) {
             return <CheckRow key={f.name} label={f.label} checked={value} onChange={setField(f.name)} hint={f.hint} />
           case 'textarea':
             return <TextArea key={f.name} label={f.label} value={value} onChange={setField(f.name)} rows={4} hint={f.hint} />
-          case 'select':
-            return <SelectInput key={f.name} label={f.label} value={value} onChange={setField(f.name)} options={f.options || []} hint={f.hint} />
+          case 'select': {
+            const options = Array.isArray(f.options) ? f.options : []
+            const hasValue = value != null && value !== '' && !options.some((item) => String(item.value ?? item) === String(value))
+            return (
+              <SelectInput
+                key={f.name}
+                label={f.label}
+                value={value}
+                onChange={setField(f.name)}
+                options={hasValue ? [{ value: String(value), label: String(value) }, ...options] : options}
+                hint={f.hint}
+              />
+            )
+          }
           case 'array':
           case 'object':
             return (
@@ -1148,6 +989,128 @@ function renderSchemaFields(schema, node, setField) {
         }
       })}
     </>
+  )
+}
+
+function mappingToRows(value) {
+  const entries = value && typeof value === 'object' && !Array.isArray(value)
+    ? Object.entries(value)
+    : []
+  return entries.length > 0 ? entries : [['', '']]
+}
+
+function JsonExtractEditor({ value, onChange }) {
+  const rows = Array.isArray(value) ? value : []
+  const commit = (next) => onChange(next)
+  return (
+    <div>
+      <label className={labelCls}>提取字段</label>
+      <div className="flex flex-col gap-1.5">
+        <div className="flex items-center gap-1.5 px-1 text-[11px] text-muted-foreground">
+          <div className="min-w-0 flex-1">路径</div>
+          <div className="w-28 shrink-0">别名</div>
+          <div className="w-7 shrink-0" />
+        </div>
+        {rows.map((row, idx) => (
+          <div key={idx} className="flex items-center gap-1.5">
+            <input
+              className={`${inputBaseCls} min-w-0 flex-1`}
+              placeholder="如 data.title"
+              value={row?.path || ''}
+              onChange={(e) => commit(rows.map((item, i) => (i === idx ? { ...item, path: e.target.value } : item)))}
+            />
+            <input
+              className={`${inputBaseCls} w-28 shrink-0`}
+              placeholder="别名"
+              value={row?.alias || ''}
+              onChange={(e) => commit(rows.map((item, i) => (i === idx ? { ...item, alias: e.target.value } : item)))}
+            />
+            <button
+              type="button"
+              title="删除"
+              onClick={() => commit(rows.filter((_, i) => i !== idx))}
+              className="flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ))}
+      </div>
+      <button
+        type="button"
+        onClick={() => commit([...rows, { path: '', alias: '' }])}
+        className="mt-1.5 w-full rounded-md border border-dashed border-border py-1 text-xs text-muted-foreground hover:border-primary hover:text-primary"
+      >
+        + 添加字段
+      </button>
+    </div>
+  )
+}
+
+function SubWorkflowMappingEditor({ value, onChange, currentNodeId }) {
+  const [rows, setRows] = useState(() => mappingToRows(value))
+  const nodeRef = useRef(currentNodeId)
+  useEffect(() => {
+    if (nodeRef.current !== currentNodeId) {
+      nodeRef.current = currentNodeId
+      setRows(mappingToRows(value))
+    }
+  }, [currentNodeId, value])
+  const commit = (nextRows) => {
+    setRows(nextRows)
+    const mapping = {}
+    nextRows.forEach(([key, val]) => {
+      const name = String(key || '').trim()
+      if (name) mapping[name] = val
+    })
+    onChange(mapping)
+  }
+  return (
+    <div>
+      <label className={labelCls}>输入映射</label>
+      <div className="flex flex-col gap-1.5">
+        {rows.map(([key, val], idx) => (
+          <div key={idx} className="flex items-start gap-1.5">
+            <input
+              className={`${inputBaseCls} w-[96px] shrink-0`}
+              placeholder="参数名"
+              value={key}
+              onChange={(e) => {
+                const next = rows.map((row, i) => (i === idx ? [e.target.value, row[1]] : row))
+                commit(next)
+              }}
+            />
+            <div className="min-w-0 flex-1">
+              <VariableBindField
+                value={val}
+                onChange={(nextVal) => {
+                  const next = rows.map((row, i) => (i === idx ? [row[0], nextVal] : row))
+                  commit(next)
+                }}
+                currentNodeId={currentNodeId}
+                insertStyle="dollar"
+                placeholder="选择变量，或切到固定值"
+              />
+            </div>
+            <button
+              type="button"
+              title="删除"
+              onClick={() => commit(rows.filter((_, i) => i !== idx))}
+              className="mt-1 flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+            </button>
+          </div>
+        ))}
+      </div>
+      <button
+        type="button"
+        onClick={() => commit([...rows, ['', '']])}
+        className="mt-1.5 w-full rounded-md border border-dashed border-border py-1 text-xs text-muted-foreground hover:border-primary hover:text-primary"
+      >
+        + 添加映射
+      </button>
+    </div>
   )
 }
 
@@ -1188,6 +1151,9 @@ function ApproverPicker({ label = '审批人', value = [], onChange }) {
               onChange={(e) => update(idx, e.target.value)}
             >
               <option value="">{loading ? '加载中…' : '请选择审批人…'}</option>
+              {u && !users.some((usr) => usr.username === u) && (
+                <option value={u}>{u}</option>
+              )}
               {users.map((usr) => (
                 <option key={usr.id} value={usr.username}>
                   {usr.display_name ? `${usr.display_name}（${usr.username}）` : usr.username}
@@ -1218,14 +1184,18 @@ function ApproverPicker({ label = '审批人', value = [], onChange }) {
 function UserSelect({ label, value, onChange, placeholder = '请选择…' }) {
   const [users, setUsers] = useState([])
   const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
   useEffect(() => {
     let alive = true
     ;(async () => {
       try {
         const r = await usersApi.options()
-        if (alive) setUsers(Array.isArray(r) ? r : r?.items || [])
-      } catch {
-        /* ignore */
+        if (alive) {
+          setUsers(Array.isArray(r) ? r : r?.items || [])
+          setLoadErr('')
+        }
+      } catch (e) {
+        if (alive) setLoadErr(e?.message || '人员列表加载失败')
       } finally {
         if (alive) setLoading(false)
       }
@@ -1239,6 +1209,9 @@ function UserSelect({ label, value, onChange, placeholder = '请选择…' }) {
       {label && <label className="mb-1 block text-xs font-medium text-muted-foreground">{label}</label>}
       <select className={`${inputBaseCls} w-full`} value={value || ''} onChange={(e) => onChange(e.target.value)}>
         <option value="">{loading ? '加载中…' : placeholder}</option>
+        {value && !users.some((usr) => usr.username === value) && (
+          <option value={value}>{value}</option>
+        )}
         {users.map((usr) => (
           <option key={usr.id} value={usr.username}>
             {usr.display_name ? `${usr.display_name}（${usr.username}）` : usr.username}
@@ -1246,6 +1219,156 @@ function UserSelect({ label, value, onChange, placeholder = '请选择…' }) {
           </option>
         ))}
       </select>
+      {loadErr && <p className="mt-1 text-[11px] text-destructive">{loadErr}</p>}
+    </div>
+  )
+}
+
+const TIMEZONE_OPTIONS = [
+  { value: 'Asia/Shanghai', label: '(UTC+08:00) 北京、上海、香港' },
+  { value: 'Asia/Tokyo', label: '(UTC+09:00) 东京、首尔' },
+  { value: 'Asia/Singapore', label: '(UTC+08:00) 新加坡' },
+  { value: 'Europe/London', label: '(UTC+00:00) 伦敦' },
+  { value: 'America/New_York', label: '(UTC-05:00) 纽约' },
+  { value: 'UTC', label: '(UTC+00:00) UTC' },
+]
+
+function choiceOptions(field) {
+  const raw = field?.enum || field?.options
+  if (!Array.isArray(raw) || raw.length === 0) return null
+  const options = raw.map((item) => {
+    if (item && typeof item === 'object') {
+      const value = item.value ?? item.name ?? ''
+      return { value: String(value), label: String(item.label ?? value) }
+    }
+    return { value: String(item), label: String(item) }
+  }).filter((item) => item.value !== '')
+  return options.length ? options : null
+}
+
+// parameters_schema 双格式兼容：
+// - 数组形态：[{ name, type, description, required, ... }] → 原样返回
+// - JSON Schema 形态：{ type:'object', properties:{ 名字: { type, description, ... } }, required:[...] }
+//   → 转成数组 [{ name, type, description, required }]
+// - 其它（null/字符串等）→ []
+function normalizeParamSchema(raw) {
+  if (Array.isArray(raw)) return raw
+  if (raw && typeof raw === 'object' && raw.properties && typeof raw.properties === 'object') {
+    const requiredList = Array.isArray(raw.required) ? raw.required.map(String) : []
+    return Object.entries(raw.properties).map(([name, def]) => {
+      const d = def && typeof def === 'object' ? def : {}
+      return {
+        name,
+        type: d.type || 'string',
+        description: d.description || '',
+        required: requiredList.includes(name),
+      }
+    })
+  }
+  return []
+}
+
+function mergeDeclaredChoices(inputs, declared) {
+  const byName = new Map(
+    (Array.isArray(declared) ? declared : [])
+      .filter((item) => item && item.name)
+      .map((item) => [item.name, item]),
+  )
+  return (inputs || []).map((input) => {
+    const extra = byName.get(input.name)
+    if (!extra) return input
+    return {
+      ...input,
+      description: input.description || extra.description || '',
+      enum: input.enum || extra.enum,
+      options: input.options || extra.options,
+    }
+  })
+}
+
+function WorkflowSelect({ label, value, onChange, excludeId }) {
+  const [items, setItems] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const r = await workflowsApi.list()
+        if (alive) setItems(Array.isArray(r) ? r : r?.items || [])
+      } catch (e) {
+        if (alive) setLoadErr(e?.message || '工作流列表加载失败')
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+  const choices = items.filter((item) => String(item.id) !== String(excludeId || ''))
+  const missing = value && !choices.some((item) => String(item.id) === String(value))
+  return (
+    <div>
+      <SelectInput
+        label={label}
+        value={value ? String(value) : ''}
+        onChange={onChange}
+        options={[
+          { value: '', label: loading ? '加载中…' : '请选择工作流…' },
+          ...(missing ? [{ value: String(value), label: `工作流 #${value}` }] : []),
+          ...choices.map((item) => ({
+            value: String(item.id),
+            label: `${item.name || '未命名'} (#${item.id})`,
+          })),
+        ]}
+      />
+      {loadErr && <p className="mt-1 text-[11px] text-destructive">{loadErr}</p>}
+    </div>
+  )
+}
+
+function DeviceIdSelect({ label, value, onChange }) {
+  const [devices, setDevices] = useState([])
+  const [loading, setLoading] = useState(true)
+  const [loadErr, setLoadErr] = useState('')
+  useEffect(() => {
+    let alive = true
+    ;(async () => {
+      try {
+        const data = await devicesApi.list()
+        if (alive) setDevices(Array.isArray(data) ? data : [])
+      } catch (e) {
+        if (alive) setLoadErr(e?.message || '设备列表加载失败')
+      } finally {
+        if (alive) setLoading(false)
+      }
+    })()
+    return () => {
+      alive = false
+    }
+  }, [])
+  const enabled = devices.filter((device) => device.enabled !== false)
+  const missing = value && !enabled.some((device) => String(device.id) === String(value))
+  return (
+    <div>
+      <SelectInput
+        label={label}
+        value={value ? String(value) : ''}
+        onChange={(next) => onChange(next ? Number(next) : null)}
+        options={[
+          { value: '', label: loading ? '加载中…' : '请选择设备…' },
+          ...(missing ? [{ value: String(value), label: `设备 #${value}` }] : []),
+          ...enabled.map((device) => ({
+            value: String(device.id),
+            label: `${device.name || '未命名'} (${device.type || '设备'}${device.vendor ? ` · ${device.vendor}` : ''})`,
+          })),
+        ]}
+      />
+      {loadErr && <p className="mt-1 text-[11px] text-destructive">{loadErr}</p>}
+      {!loading && !loadErr && enabled.length === 0 && (
+        <p className="mt-1 text-[11px] text-muted-foreground">暂无设备，请先到「设备对接」添加。</p>
+      )}
     </div>
   )
 }
@@ -1283,6 +1406,9 @@ function ApprovalLevelsEditor({ value = [], onChange }) {
         onChange={(e) => setLevel(li, levels[li].map((x, i) => (i === idx ? e.target.value : x)))}
       >
         <option value="">{loading ? '加载中…' : '请选择审批人…'}</option>
+        {u && !users.some((usr) => usr.username === u) && (
+          <option value={u}>{u}</option>
+        )}
         {users.map((usr) => (
           <option key={usr.id} value={usr.username}>
             {usr.display_name ? `${usr.display_name}（${usr.username}）` : usr.username}
@@ -1386,7 +1512,17 @@ function ScheduleTriggerForm({ node, setField }) {
           placeholder="0 * * * *"
           hint="5 段：分 时 日 月 周，例：0 */2 * * * 每 2 小时整点"
         />
-        <TextInput label="时区" value={timezone} onChange={setField('timezone')} placeholder="Asia/Shanghai" />
+        <SelectInput
+          label="时区"
+          value={timezone}
+          onChange={setField('timezone')}
+          options={[
+            ...(TIMEZONE_OPTIONS.some((item) => item.value === timezone)
+              ? []
+              : [{ value: timezone, label: timezone || '自定义时区' }]),
+            ...TIMEZONE_OPTIONS,
+          ]}
+        />
       </Section>
       <Section title="接下来 5 次执行时间" hint="根据 Cron 表达式实时计算">
         <div className="rounded-lg border border-border bg-muted/50 px-3 py-2">
@@ -1410,12 +1546,18 @@ function ScheduleTriggerForm({ node, setField }) {
   )
 }
 
-// HTTP 键值表格（Dify 风格：表头 键|值，每行两格输入 + 删除，底部 + 添加一行）
-function HttpKVGrid({ value = [], onChange, keyPlaceholder = '键', valuePlaceholder = '值' }) {
+// HTTP 键值表格（Dify：键|值手填，键入 '/' 快速插入变量）
+function HttpKVGrid({ value = [], onChange, currentNodeId }) {
   const rows = Array.isArray(value) ? value : []
-  const updateRow = (idx, patch) => onChange(rows.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
-  const addRow = () => onChange([...rows, { key: '', value: '' }])
+  const displayRows = rows.length > 0 ? rows : [{ key: '', value: '' }]
+  const usingPlaceholder = rows.length === 0
+  const updateRow = (idx, patch) => {
+    const base = usingPlaceholder ? [{ key: '', value: '' }] : rows
+    onChange(base.map((r, i) => (i === idx ? { ...r, ...patch } : r)))
+  }
+  const addRow = () => onChange([...(usingPlaceholder ? [] : rows), { key: '', value: '' }])
   const removeRow = (idx) => onChange(rows.filter((_, i) => i !== idx))
+  const cellCls = 'h-9 w-full min-w-0 bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/55'
   return (
     <div className="overflow-hidden rounded-lg border border-border">
       <div className="grid grid-cols-[1fr_1fr_28px] border-b border-border bg-muted/40 text-[11px] text-muted-foreground">
@@ -1423,53 +1565,42 @@ function HttpKVGrid({ value = [], onChange, keyPlaceholder = '键', valuePlaceho
         <div className="border-l border-border px-2 py-1.5">值</div>
         <div />
       </div>
-      {rows.map((row, i) => (
+      {displayRows.map((row, i) => (
         <div key={i} className="grid grid-cols-[1fr_1fr_28px] border-b border-border">
-          <input
-            className="h-9 min-w-0 bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
-            placeholder={keyPlaceholder}
+          <SlashVarInput
             value={row?.key ?? ''}
-            onChange={(e) => updateRow(i, { key: e.target.value })}
+            onChange={(key) => updateRow(i, { key })}
+            currentNodeId={currentNodeId}
+            className={cellCls}
           />
-          <input
-            className="h-9 min-w-0 border-l border-border bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
-            placeholder={valuePlaceholder}
-            value={row?.value ?? ''}
-            onChange={(e) => updateRow(i, { value: e.target.value })}
-          />
-          <button
-            type="button"
-            onClick={() => removeRow(i)}
-            title="删除"
-            className="flex items-center justify-center text-muted-foreground transition hover:text-destructive"
-          >
-            <Trash2 className="h-3 w-3" />
-          </button>
+          <div className="min-w-0 border-l border-border">
+            <SlashVarInput
+              value={row?.value ?? ''}
+              onChange={(next) => updateRow(i, { value: next })}
+              currentNodeId={currentNodeId}
+              className={cellCls}
+            />
+          </div>
+          {usingPlaceholder ? (
+            <div />
+          ) : (
+            <button
+              type="button"
+              onClick={() => removeRow(i)}
+              title="删除"
+              className="flex items-center justify-center text-muted-foreground transition hover:text-destructive"
+            >
+              <Trash2 className="h-3 w-3" />
+            </button>
+          )}
         </div>
       ))}
-      {rows.length === 0 && (
-        <div className="grid grid-cols-[1fr_1fr_28px] border-b border-border">
-          <input
-            className="h-9 min-w-0 bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
-            placeholder={keyPlaceholder}
-            value=""
-            onChange={(e) => onChange([{ key: e.target.value, value: '' }])}
-          />
-          <input
-            className="h-9 min-w-0 border-l border-border bg-transparent px-2 text-xs text-foreground outline-none placeholder:text-muted-foreground/50"
-            placeholder={valuePlaceholder}
-            value=""
-            onChange={(e) => onChange([{ key: '', value: e.target.value }])}
-          />
-          <div />
-        </div>
-      )}
       <button
         type="button"
         onClick={addRow}
         className="flex w-full items-center justify-center gap-1 bg-muted/20 py-1.5 text-[11px] text-muted-foreground transition hover:bg-muted hover:text-foreground"
       >
-        ＋ 添加一行
+        ＋ 添加
       </button>
     </div>
   )
@@ -1563,12 +1694,14 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                   </option>
                 ))}
               </select>
-              <input
-                className={`${inputBaseCls} min-w-0 flex-1`}
-                placeholder="https://api.example.com/endpoint"
-                value={node.data.url || ''}
-                onChange={(e) => setField('url')(e.target.value)}
-              />
+              <div className="min-w-0 flex-1">
+                <input
+                  className={`${inputBaseCls} w-full`}
+                  value={node.data.url || ''}
+                  onChange={(e) => setField('url')(e.target.value)}
+                  placeholder="https://api.example.com/endpoint"
+                />
+              </div>
             </div>
 
             <div className="mt-2.5 flex items-center gap-1.5">
@@ -1586,29 +1719,57 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             </div>
             {authType === 'basic' && (
               <div className="mt-2 grid grid-cols-2 gap-2">
-                <TextInput label="用户名" value={node.data.auth?.username} onChange={setAuth('username')} />
-                <TextInput label="密码" value={node.data.auth?.password} onChange={setAuth('password')} />
+                <VariableBindField
+                  label="用户名"
+                  value={node.data.auth?.username}
+                  onChange={setAuth('username')}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
+                />
+                <VariableBindField
+                  label="密码"
+                  value={node.data.auth?.password}
+                  onChange={setAuth('password')}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
+                />
               </div>
             )}
             {authType === 'api_key' && (
               <div className="mt-2 grid grid-cols-2 gap-2">
                 <TextInput label="Header 名" value={node.data.auth?.key_name} onChange={setAuth('key_name')} placeholder="X-API-Key" />
-                <TextInput label="Key 值" value={node.data.auth?.key_value} onChange={setAuth('key_value')} />
+                <VariableBindField
+                  label="Key 值"
+                  value={node.data.auth?.key_value}
+                  onChange={setAuth('key_value')}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
+                />
               </div>
             )}
             {authType === 'bearer' && (
               <div className="mt-2">
-                <TextInput label="Token" value={node.data.auth?.token} onChange={setAuth('token')} placeholder="Bearer token" />
+                <VariableBindField
+                  label="Token"
+                  value={node.data.auth?.token}
+                  onChange={setAuth('token')}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
+                />
               </div>
             )}
           </Section>
 
           <Section title="Headers">
-            <HttpKVGrid value={node.data.headers} onChange={setField('headers')} keyPlaceholder="输入键…" valuePlaceholder="输入值…" />
+            <HttpKVGrid value={node.data.headers} onChange={setField('headers')} currentNodeId={node.id} />
           </Section>
 
           <Section title="Params">
-            <HttpKVGrid value={node.data.query_params} onChange={setField('query_params')} keyPlaceholder="输入键…" valuePlaceholder="输入值…" />
+            <HttpKVGrid value={node.data.query_params} onChange={setField('query_params')} currentNodeId={node.id} />
           </Section>
 
           <Section title="Body">
@@ -1627,32 +1788,25 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               ))}
             </div>
             {(bodyType === 'json' || bodyType === 'raw') && (
-              <textarea
-                className={`${inputBaseCls} mt-2 w-full resize-y font-mono`}
-                rows={6}
-                placeholder={bodyType === 'json' ? '{\n  "key": "value"\n}' : '请求体内容'}
-                value={node.data.body_content || ''}
-                onChange={(e) => setField('body_content')(e.target.value)}
-              />
+              <div className="mt-2">
+                <VariableBindField
+                  value={node.data.body_content || ''}
+                  onChange={setField('body_content')}
+                  rows={6}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
+                />
+              </div>
             )}
             {(bodyType === 'form' || bodyType === 'urlencoded') && (
               <div className="mt-2">
-                <HttpKVGrid value={node.data.body_form} onChange={setField('body_form')} keyPlaceholder="输入键…" valuePlaceholder="输入值…" />
+                <HttpKVGrid value={node.data.body_form} onChange={setField('body_form')} currentNodeId={node.id} />
               </div>
             )}
           </Section>
 
           <Section title="高级选项">
-            <SelectInput
-              label="响应格式"
-              value={node.data.response_format}
-              onChange={setField('response_format')}
-              options={[
-                { value: 'json', label: 'JSON' },
-                { value: 'text', label: 'Text' },
-                { value: 'base64', label: 'Base64' },
-              ]}
-            />
             <SwitchRow
               label="验证 SSL 证书"
               checked={node.data.ssl_verify !== false}
@@ -1660,20 +1814,21 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               hint="关闭后不校验 TLS 证书（仅内网/测试环境用）"
             />
             <CollapsibleSection title="超时设置" defaultOpen={false}>
+              <NumberInput label="总超时(秒)" value={node.data.timeout ?? 30} onChange={setField('timeout')} min={1} max={600} />
               <div className="grid grid-cols-3 gap-2">
                 <NumberInput label="连接超时(秒)" value={node.data.timeout_connect ?? 0} onChange={setField('timeout_connect')} min={0} />
                 <NumberInput label="读取超时(秒)" value={node.data.timeout_read ?? 0} onChange={setField('timeout_read')} min={0} />
                 <NumberInput label="写入超时(秒)" value={node.data.timeout_write ?? 0} onChange={setField('timeout_write')} min={0} />
               </div>
-              <p className="text-[11px] text-muted-foreground">填 0 表示沿用默认总超时（{node.data.timeout ?? 30} 秒）</p>
+              <p className="text-[11px] text-muted-foreground">连接/读取/写入填 0 表示沿用总超时</p>
             </CollapsibleSection>
           </Section>
 
           <Section title="输出变量">
             <OutputVarList vars={[
-              'response.status : number',
-              'response.headers : object',
-              'response.body : object',
+              'status : number（HTTP 状态码）',
+              'headers : object（响应头）',
+              'body : any（响应体）',
             ]} />
           </Section>
 
@@ -1711,29 +1866,48 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             {!node.data.agent_id && (
               <div className="flex items-start gap-1.5 rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-xs text-warning">
                 <AlertTriangle className="mt-0.5 h-3.5 w-3.5 shrink-0" />
-                <span>未选择智能体。请先选择一个已创建的智能体；留空将回退到旧的安全决策逻辑。</span>
+                <span>未选择智能体。留空将使用系统配置 WORKFLOW_SOC_AGENT_ID 指定的智能体；未配置时返回 need_human_approval 决策。</span>
               </div>
             )}
           </Section>
 
+          <CollapsibleSection title="高级覆盖（可选）" defaultOpen={false} hint="不填则完全复用所选智能体的配置">
+            <div>
+              <label className={labelCls}>System Prompt 覆盖</label>
+              <SlashVarInput
+                value={node.data.system_prompt ?? ''}
+                onChange={setField('system_prompt')}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                className={textareaCls}
+                rows={3}
+              />
+            </div>
+            <div className="grid grid-cols-2 gap-2">
+              <NumberInput label="温度 Temperature" value={node.data.temperature} onChange={setField('temperature')} min={0} max={2} step={0.1} />
+              <NumberInput label="Max Tokens" value={node.data.max_tokens} onChange={setField('max_tokens')} min={1} />
+              <NumberInput label="最大迭代次数" value={node.data.max_iterations} onChange={setField('max_iterations')} min={1} />
+              <TextInput label="模型名（覆盖）" value={node.data.model} onChange={setField('model')} placeholder="留空则用智能体配置" />
+            </div>
+          </CollapsibleSection>
+
           <Section
             title="输入 Prompt"
-            hint="作为所选智能体的用户输入。支持用 ${node_id.field} 引用上游节点输出，点击右侧按钮选择变量。留空则用上游节点的原始输入。"
+            hint="作为所选智能体的用户输入。支持用 ${node_id.field} 引用上游节点输出，也可在文本框里键入 / 选择变量。留空则用上游节点的原始输入。"
           >
-            <PromptTextArea
-              label="User Prompt"
-              value={node.data.user_prompt}
-              onChange={setField('user_prompt')}
-              rows={5}
-              placeholder="例如：请分析以下告警数据并给出处置建议：${webhook_xxx.payload}"
-              hint="支持 ${node_id.field} 引用上游节点输出；留空则透传上游输入。"
-              picker={
-                <NodeOutputPicker
-                  currentNodeId={node.id}
-                  onPick={(ref) => setField('user_prompt')(node.data.user_prompt ? `${node.data.user_prompt} ${ref}` : ref)}
-                />
-              }
-            />
+            <div>
+              <label className={labelCls}>User Prompt</label>
+              <SlashVarInput
+                value={node.data.user_prompt}
+                onChange={setField('user_prompt')}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                placeholder="例如：请分析以下告警数据并给出处置建议：${webhook_xxx.payload}"
+                className={textareaCls}
+                rows={5}
+              />
+              <p className={hintCls}>{'支持 ${node_id.field} 引用上游节点输出；留空则透传上游输入。'}</p>
+            </div>
           </Section>
 
           <Section title="输出变量" hint="智能体执行后输出以下变量，可供下游节点通过 ${本节点ID.变量名} 引用。">
@@ -1780,29 +1954,32 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             </CollapsibleSection>
           </Section>
 
-          <Section title="提示词 Prompt" hint="支持用 ${node_id.field} 引用上游节点输出，点击右上角按钮选择变量。">
-            <PromptTextArea
-              label="提示词模板"
-              value={node.data.user_prompt}
-              onChange={setField('user_prompt')}
-              rows={6}
-              placeholder="输入需要处理的文本：${node_xxx.output}"
-              hint="支持用 ${node_id.field} 引用上游节点输出"
-              picker={
-                <NodeOutputPicker
-                  currentNodeId={node.id}
-                  onPick={(ref) => setField('user_prompt')(node.data.user_prompt ? `${node.data.user_prompt} ${ref}` : ref)}
-                />
-              }
-            />
-            <CollapsibleSection title="System Prompt" defaultOpen={false}>
-              <TextArea
-                label="系统提示词"
-                value={node.data.system_prompt}
-                onChange={setField('system_prompt')}
-                rows={4}
-                placeholder="例如：你是一名翻译专家，请将输入文本翻译为英文。"
+          <Section title="提示词 Prompt" hint="支持用 ${node_id.field} 引用上游节点输出，也可在文本框里键入 / 选择变量。">
+            <div>
+              <label className={labelCls}>提示词模板</label>
+              <SlashVarInput
+                value={node.data.user_prompt}
+                onChange={setField('user_prompt')}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                placeholder="输入需要处理的文本：${node_xxx.output}"
+                className={textareaCls}
+                rows={6}
               />
+              <p className={hintCls}>{'支持用 ${node_id.field} 引用上游节点输出'}</p>
+            </div>
+            <CollapsibleSection title="System Prompt" defaultOpen={false}>
+              <div>
+                <label className={labelCls}>系统提示词</label>
+                <SlashVarInput
+                  value={node.data.system_prompt}
+                  onChange={setField('system_prompt')}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  className={textareaCls}
+                  rows={4}
+                />
+              </div>
             </CollapsibleSection>
           </Section>
 
@@ -1817,7 +1994,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 {(Array.isArray(node.data.image_urls) ? node.data.image_urls : []).map((u, idx) => (
                   <div key={idx} className="flex items-start gap-1.5">
                     <div className="min-w-0 flex-1">
-                      <TextInput
+                      <VariableBindField
                         value={u || ''}
                         onChange={(v) =>
                           setField('image_urls')(
@@ -1826,7 +2003,9 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                             )
                           )
                         }
-                        placeholder="http(s) 图片地址 / data:image/... / 本地路径，可写 ${node_id.output.xxx}"
+                        currentNodeId={node.id}
+                        insertStyle="dollar"
+                        placeholder="选择变量，或切到固定值"
                       />
                     </div>
                     <button
@@ -1895,58 +2074,51 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 { value: 'unblock', label: '解封 (unblock)' },
               ]}
             />
-            <TextInput
-              label="目标 IP"
-              value={node.data.target_ip}
-              onChange={setField('target_ip')}
-              placeholder="{{alert_data.src_ip}}"
-              hint="支持变量引用，如 {{alert_data.src_ip}} 或固定 IP。"
-            />
+            <div>
+              <label className={labelCls}>目标 IP</label>
+              <SlashVarInput
+                value={node.data.target_ip}
+                onChange={setField('target_ip')}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                placeholder="输入目标 IP，如 10.0.0.1，或键入 / 引用变量"
+                className={inputCls}
+              />
+            </div>
           </Section>
 
           <Section title="封禁参数">
             <div className="grid grid-cols-[1fr_110px] gap-2">
-              <NumberInput label="封禁时长" value={node.data.duration_value} onChange={setField('duration_value')} min={1} />
+              <NumberInput label="封禁时长" value={node.data.value} onChange={setField('value')} min={1} />
               <SelectInput
                 label="单位"
-                value={node.data.duration_unit}
-                onChange={setField('duration_unit')}
-                options={['分钟', '小时', '天']}
+                value={node.data.unit}
+                onChange={setField('unit')}
+                options={[
+                  { value: 'm', label: '分钟' },
+                  { value: 'h', label: '小时' },
+                  { value: 'd', label: '天' },
+                ]}
               />
             </div>
-            <TextArea
-              label="封禁原因"
-              value={node.data.reason}
-              onChange={setField('reason')}
-              rows={3}
-              placeholder="处置原因（可引用上游节点输出）"
-            />
+            <div>
+              <label className={labelCls}>封禁原因</label>
+              <SlashVarInput
+                value={node.data.reason}
+                onChange={setField('reason')}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                className={textareaCls}
+                rows={3}
+              />
+            </div>
           </Section>
 
           <Section title="设备与策略">
-            <div className="grid grid-cols-2 gap-2">
-              <SelectInput
-                label="目标设备"
-                value={node.data.device}
-                onChange={setField('device')}
-                options={[
-                  { value: 'firewall-A', label: '防火墙-A' },
-                  { value: 'firewall-B', label: '防火墙-B' },
-                  { value: 'ids', label: 'IDS' },
-                ]}
-              />
-              <SelectInput
-                label="优先级"
-                value={node.data.priority}
-                onChange={setField('priority')}
-                options={['低', '中', '高', '紧急']}
-              />
-            </div>
-            <TextInput label="备注" value={node.data.remark} onChange={setField('remark')} placeholder="可选备注信息" />
-            <CheckRow
-              label="封禁成功后触发通知"
-              checked={node.data.notify_on_success}
-              onChange={setField('notify_on_success')}
+            <DeviceIdSelect
+              label="目标设备"
+              value={node.data.device_id}
+              onChange={(id) => update(node.id, { device_id: id })}
             />
           </Section>
 
@@ -1988,67 +2160,17 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
 
           {channel === 'email' && (
             <>
-              <Section
-                title="SMTP 服务器"
-                hint="QQ 邮箱：smtp.qq.com / 465 / SSL / 密码填授权码；163 邮箱：smtp.163.com / 465 / SSL；Gmail：smtp.gmail.com / 587 / STARTTLS。"
-              >
-                <div className="grid grid-cols-[1fr_90px] gap-2">
-                  <TextInput
-                    label="SMTP 服务器"
-                    value={node.data.smtp_host}
-                    onChange={setField('smtp_host')}
-                    placeholder="smtp.qq.com"
-                  />
-                  <NumberInput
-                    label="端口"
-                    value={node.data.smtp_port}
-                    onChange={setField('smtp_port')}
-                    min={1}
-                    max={65535}
-                  />
-                </div>
-                <SelectInput
-                  label="加密方式"
-                  value={node.data.use_ssl ? 'ssl' : 'starttls'}
-                  onChange={(v) => setField('use_ssl')(v === 'ssl')}
-                  options={[
-                    { value: 'ssl', label: 'SSL（端口 465）' },
-                    { value: 'starttls', label: 'STARTTLS（端口 587）' },
-                  ]}
-                />
-              </Section>
-
-              <Section
-                title="发件人认证"
-                hint="QQ 邮箱的密码不是登录密码，而是「设置 → 账户 → SMTP 服务」生成的授权码。"
-              >
-                <TextInput
-                  label="发件邮箱"
-                  value={node.data.smtp_username}
-                  onChange={setField('smtp_username')}
-                  placeholder="请输入发件邮箱地址"
-                />
-                <TextInput
-                  label="密码 / 授权码"
-                  value={node.data.smtp_password}
-                  onChange={setField('smtp_password')}
-                  placeholder="QQ 邮箱填授权码"
-                />
-                <TextInput
-                  label="发件人地址（可选）"
-                  value={node.data.from_email}
-                  onChange={setField('from_email')}
-                  placeholder="留空则用发件邮箱"
-                />
-              </Section>
-
               <Section title="收件人">
                 <TextInput
                   label="收件人（逗号分隔）"
+                  required
                   value={node.data.recipients}
                   onChange={setField('recipients')}
                   placeholder="多个收件邮箱，逗号分隔"
                 />
+                <div className="mt-1 text-[11px] leading-relaxed text-muted-foreground">
+                  多个邮箱用英文逗号分隔
+                </div>
                 <TextInput
                   label="抄送（可选）"
                   value={node.data.cc}
@@ -2056,56 +2178,126 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                   placeholder="多个抄送邮箱，逗号分隔"
                 />
               </Section>
+
+              <CollapsibleSection title="SMTP 发件账号（已配环境变量可不动）" defaultOpen={false}>
+                <Section
+                  title="SMTP 服务器"
+                  hint="QQ 邮箱：smtp.qq.com / 465 / SSL / 密码填授权码；163 邮箱：smtp.163.com / 465 / SSL；Gmail：smtp.gmail.com / 587 / STARTTLS。"
+                >
+                  <div className="grid grid-cols-[1fr_90px] gap-2">
+                    <TextInput
+                      label="SMTP 服务器"
+                      value={node.data.smtp_host}
+                      onChange={setField('smtp_host')}
+                      placeholder="smtp.qq.com"
+                    />
+                    <NumberInput
+                      label="端口"
+                      value={node.data.smtp_port}
+                      onChange={setField('smtp_port')}
+                      min={1}
+                      max={65535}
+                    />
+                  </div>
+                  <SelectInput
+                    label="加密方式"
+                    value={node.data.use_ssl ? 'ssl' : 'starttls'}
+                    onChange={(v) => setField('use_ssl')(v === 'ssl')}
+                    options={[
+                      { value: 'ssl', label: 'SSL（端口 465）' },
+                      { value: 'starttls', label: 'STARTTLS（端口 587）' },
+                    ]}
+                  />
+                </Section>
+
+                <Section
+                  title="发件人认证"
+                  hint="QQ 邮箱的密码不是登录密码，而是「设置 → 账户 → SMTP 服务」生成的授权码。"
+                >
+                  <TextInput
+                    label="发件邮箱"
+                    value={node.data.smtp_username}
+                    onChange={setField('smtp_username')}
+                    placeholder="请输入发件邮箱地址"
+                  />
+                  <TextInput
+                    label="密码 / 授权码"
+                    value={node.data.smtp_password}
+                    onChange={setField('smtp_password')}
+                    placeholder="QQ 邮箱填授权码"
+                  />
+                  <TextInput
+                    label="发件人地址（可选）"
+                    value={node.data.from_email}
+                    onChange={setField('from_email')}
+                    placeholder="留空则用发件邮箱"
+                    hint="留空默认用发件邮箱"
+                  />
+                </Section>
+              </CollapsibleSection>
             </>
           )}
           {channel === 'webhook' && (
             <Section title="Webhook 配置">
-              <TextInput
+              <VariableBindField
                 label="Webhook URL"
                 value={node.data.webhook_url}
                 onChange={setField('webhook_url')}
-                placeholder="https://hooks.example.com/notify"
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                placeholder="选择变量，或切到固定值"
               />
             </Section>
           )}
           {(channel === 'im' || channel === 'sms') && (
             <Section title="接收目标">
-              <TextInput
+              <VariableBindField
                 label="接收人/群（逗号分隔）"
                 value={node.data.recipients}
                 onChange={setField('recipients')}
-                placeholder="群ID / 手机号"
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                placeholder="选择变量，或切到固定值"
               />
+              <div className="rounded-md border border-border bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
+                im/sms 为模拟发送，暂未对接，仅记录日志
+              </div>
             </Section>
           )}
 
           <Section title="通知内容">
-            <FieldWithPicker
-              label="主题"
-              picker={
-                <NodeOutputPicker
-                  currentNodeId={node.id}
-                  onPick={(ref) => setField('subject')(node.data.subject ? `${node.data.subject}${ref}` : ref)}
-                />
-              }
-            >
-              <TextInput value={node.data.subject} onChange={setField('subject')} placeholder="【安全告警】检测到恶意 IP 活动" />
-            </FieldWithPicker>
-            <PromptTextArea
-              label="正文"
-              value={node.data.body}
-              onChange={setField('body')}
-              rows={6}
-              placeholder={'检测到来自 ${node_xxx.output} 的攻击行为，已自动封禁。\n点击右上角按钮可选择上游节点输出。'}
-              hint="支持用 ${node_id.field} 引用上游节点输出，点击右上角按钮快速选择。"
-              picker={
-                <NodeOutputPicker
-                  currentNodeId={node.id}
-                  onPick={(ref) => setField('body')(node.data.body ? `${node.data.body}\n${ref}` : ref)}
-                />
-              }
-            />
-            <TextInput label="附件（可选）" value={node.data.attachments} onChange={setField('attachments')} placeholder="附件URL，多个用逗号分隔" />
+            <div>
+              <label className={labelCls}>主题</label>
+              <SlashVarInput
+                value={node.data.subject}
+                onChange={setField('subject')}
+                currentNodeId={node.id}
+                placeholder="键入 '/' 键快速插入变量"
+                className={inputCls}
+              />
+            </div>
+            <div>
+              <label className={labelCls}>正文</label>
+              <SlashVarInput
+                value={node.data.body}
+                onChange={setField('body')}
+                currentNodeId={node.id}
+                placeholder="键入 '/' 键快速插入变量"
+                className={textareaCls}
+                rows={6}
+              />
+            </div>
+            <div>
+              <label className={`${labelCls} flex items-center gap-1.5`}>
+                附件（可选）
+                <span className="font-normal text-muted-foreground">Files</span>
+              </label>
+              <FileAttachmentField
+                value={node.data.attachments}
+                onChange={setField('attachments')}
+                currentNodeId={node.id}
+              />
+            </div>
           </Section>
 
           {/* 错误处理折叠面板：超时 / 重试 / 失败策略 */}
@@ -2158,13 +2350,17 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             title="审批说明"
             hint="展示给工作人员的指引，说明判断依据与可执行操作。"
           >
-            <TextArea
-              label="审批指引"
-              value={node.data.instructions}
-              onChange={setField('instructions')}
-              rows={6}
-              placeholder="审批指引说明（可引用上游节点输出）"
-            />
+            <div>
+              <label className={labelCls}>审批指引</label>
+              <SlashVarInput
+                value={node.data.instructions}
+                onChange={setField('instructions')}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                className={textareaCls}
+                rows={6}
+              />
+            </div>
           </Section>
 
           <Section title="审批与超时" hint="审批人 / 超时自动处理 / 多级审批（任一级拒绝即终止）">
@@ -2218,18 +2414,19 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
 
           <Section title="行为说明">
             <div className="rounded-md border border-border bg-muted p-3 text-[11px] leading-relaxed text-muted-foreground">
-              <div className="mb-1 text-muted-foreground">运行时行为：</div>
-              <div>· 线上 Celery 执行时走到此节点会生成工单并阻塞等待</div>
-              <div>· 工作人员在「工作台」选择「同意」或「忽略」</div>
-              <div>· 同意 → 继续执行下游节点</div>
-              <div>· 忽略 → 终止工作流，不再执行后续节点</div>
-              <div className="mt-1 text-warning">提示：测试运行（test-run）模式下不会阻塞，仅返回 waiting_for_approval 标记。</div>
+              执行到此处暂停并生成待审批工单（状态 waiting_for_approval），审批后由恢复流程继续。测试运行（test-run）模式下不阻塞，仅返回 waiting_for_approval 标记。
             </div>
           </Section>
 
           <Section title="输出变量">
             <OutputVarList vars={[
-              'human_review_decision : string (approve/reject)',
+              'status : string (waiting_for_approval)',
+              'message : string',
+              'title : string',
+              'instructions : string',
+              'execution_id : number（审批工单执行 ID）',
+              'current_level : number（多级审批进度）',
+              'total_levels : number（多级审批进度）',
             ]} />
           </Section>
         </>
@@ -2301,7 +2498,18 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             />
           </Section>
 
-          <Section title="输出变量">
+          <Section title="输出变量" hint="选择循环体内要收集的字段；不选则收集每轮完整输出">
+            <VariablePicker
+              currentNodeId={node.id}
+              align="left"
+              insertStyle="raw"
+              varScope="container-children"
+              field={{
+                value: node.data.output_selector || '',
+                placeholder: '选择要收集的变量',
+              }}
+              onPick={(path) => setField('output_selector')(path ? String(path).split('.') : null)}
+            />
             <OutputVarList
               vars={[
                 'loop_mode : string (count/while)',
@@ -2319,26 +2527,38 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
     // ============ 迭代 ============
     case 'iteration': {
       const dataSource = node.data.data_source
+      const iteratorValue = node.data.iterator_selector || node.data.ctx_var || ''
       return (
         <>
           <Section title="数据源设置">
             <SelectInput
               label="数据源"
-              value={dataSource}
-              onChange={setField('data_source')}
+              value={dataSource === 'custom' ? 'custom' : 'variable'}
+              onChange={(val) => {
+                if (val === 'custom') {
+                  update(node.id, { data_source: 'custom', iterator_selector: null })
+                } else {
+                  update(node.id, { data_source: iteratorValue ? 'ctx' : 'input' })
+                }
+              }}
               options={[
-                { value: 'input', label: '上游节点输入 (input)' },
-                { value: 'ctx', label: '上下文变量 (ctx)' },
-                { value: 'custom', label: '自定义 JSON 数组 (custom)' },
+                { value: 'variable', label: '选择数组变量' },
+                { value: 'custom', label: '自定义 JSON 数组' },
               ]}
             />
-            {dataSource === 'ctx' && (
-              <TextInput
-                label="变量路径"
-                value={node.data.ctx_var}
-                onChange={setField('ctx_var')}
-                placeholder="如 agent_decision.messages 或 ctx 中的列表变量"
-                hint="引用工作流上下文中的数组变量"
+            {dataSource !== 'custom' && (
+              <VariablePicker
+                currentNodeId={node.id}
+                align="left"
+                insertStyle="raw"
+                field={{ value: iteratorValue, placeholder: '选择要遍历的数组' }}
+                onPick={(path) =>
+                  update(node.id, {
+                    iterator_selector: path ? String(path).split('.') : null,
+                    ctx_var: path || '',
+                    data_source: path ? 'ctx' : 'input',
+                  })
+                }
               />
             )}
             {dataSource === 'custom' && (
@@ -2369,7 +2589,18 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             />
           </Section>
 
-          <Section title="输出变量">
+          <Section title="输出变量" hint="选择迭代体内要收集的字段；不选则收集每轮完整输出">
+            <VariablePicker
+              currentNodeId={node.id}
+              align="left"
+              insertStyle="raw"
+              varScope="container-children"
+              field={{
+                value: node.data.output_selector || '',
+                placeholder: '选择要收集的变量',
+              }}
+              onPick={(path) => setField('output_selector')(path ? String(path).split('.') : null)}
+            />
             <OutputVarList
               vars={[
                 'iteration_count : number (元素总数)',
@@ -2420,6 +2651,257 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
       )
     }
 
+    case 'wait': {
+      const waitMode = node.data.wait_mode || 'duration'
+      return (
+        <Section title="等待设置">
+          <SelectInput
+            label="等待模式"
+            value={waitMode}
+            onChange={setField('wait_mode')}
+            options={[
+              { value: 'duration', label: '持续时长' },
+              { value: 'until', label: '等待到时间' },
+            ]}
+          />
+          {waitMode === 'until' ? (
+            <VariableBindField
+              label="等待到时间"
+              value={node.data.until_time}
+              onChange={setField('until_time')}
+              currentNodeId={node.id}
+              insertStyle="dollar"
+              placeholder="选择变量，或切到固定值"
+            />
+          ) : (
+            <NumberInput
+              label="等待时长（秒）"
+              value={node.data.duration}
+              onChange={setField('duration')}
+            />
+          )}
+        </Section>
+      )
+    }
+
+    case 'json_parse': {
+      return (
+        <Section title="JSON 解析">
+          <VariableBindField
+            label="输入 JSON"
+            value={node.data.source}
+            onChange={setField('source')}
+            rows={4}
+            currentNodeId={node.id}
+            insertStyle="dollar"
+            placeholder="选择要解析的 JSON 变量"
+            constantPlaceholder={'粘贴 JSON 字符串，如 {"a":1}'}
+          />
+          <JsonExtractEditor
+            value={node.data.extract_fields}
+            onChange={setField('extract_fields')}
+          />
+        </Section>
+      )
+    }
+
+    case 'ticket_create': {
+      return (
+        <Section title="工单">
+          <TextInput
+            label="标题"
+            value={node.data.title}
+            onChange={setField('title')}
+            placeholder="工单标题"
+          />
+          <SelectInput
+            label="优先级"
+            value={node.data.priority || 'medium'}
+            onChange={setField('priority')}
+            options={[
+              { value: 'low', label: '低' },
+              { value: 'medium', label: '中' },
+              { value: 'high', label: '高' },
+              { value: 'critical', label: '紧急' },
+            ]}
+          />
+          <UserSelect
+            label="处理人"
+            value={node.data.assignee}
+            onChange={setField('assignee')}
+            placeholder="请选择处理人…"
+          />
+          <TextArea
+            label="描述内容"
+            value={node.data.description_content}
+            onChange={setField('description_content')}
+            rows={4}
+            placeholder="描述内容"
+          />
+        </Section>
+      )
+    }
+
+    case 'sub_workflow': {
+      return (
+        <Section title="子流程">
+          <WorkflowSelect
+            label="子流程"
+            value={node.data.sub_workflow_id}
+            onChange={(id) => setField('sub_workflow_id')(id ? Number(id) : null)}
+            excludeId={workflowId}
+          />
+          <SubWorkflowMappingEditor
+            value={node.data.input_mapping}
+            onChange={setField('input_mapping')}
+            currentNodeId={node.id}
+          />
+        </Section>
+      )
+    }
+
+    case 'intent_recognition': {
+      const intents = Array.isArray(node.data.intents) ? node.data.intents : []
+      const names = intents
+        .map((item) => (typeof item === 'string' ? item : item?.name))
+        .map((name) => String(name || '').trim())
+        .filter(Boolean)
+      const fallback = node.data.fallback_intent || 'unknown'
+      const fallbackOptions = [
+        { value: 'unknown', label: 'unknown（未识别）' },
+        ...names
+          .filter((name) => name !== 'unknown')
+          .map((name) => ({ value: name, label: name })),
+      ]
+      if (!fallbackOptions.some((item) => item.value === fallback)) {
+        fallbackOptions.push({ value: fallback, label: fallback })
+      }
+      const setIntents = (next) => setField('intents')(next)
+      return (
+        <>
+          <Section title="查询">
+            <VariableBindField
+              label="查询变量"
+              value={node.data.query}
+              onChange={setField('query')}
+              currentNodeId={node.id}
+              insertStyle="dollar"
+              placeholder="选择要识别的文本变量"
+            />
+          </Section>
+          <Section title="意图" hint="先写出本节点要识别的意图，兜底项从这些意图里选。">
+            {intents.map((item, idx) => {
+              const row = typeof item === 'string' ? { name: item, description: '' } : (item || {})
+              return (
+                <div key={idx} className="flex items-start gap-1.5">
+                  <div className="min-w-0 flex-1">
+                    <TextInput
+                      label={idx === 0 ? '意图名' : ''}
+                      value={row.name || ''}
+                      onChange={(name) => setIntents(intents.map((it, i) => (i === idx ? { ...row, name } : it)))}
+                      placeholder="如 block"
+                    />
+                  </div>
+                  <div className="min-w-0 flex-1">
+                    <TextInput
+                      label={idx === 0 ? '说明' : ''}
+                      value={row.description || ''}
+                      onChange={(description) => setIntents(intents.map((it, i) => (i === idx ? { ...row, description } : it)))}
+                      placeholder="什么情况下命中"
+                    />
+                  </div>
+                  <button
+                    type="button"
+                    title="删除意图"
+                    onClick={() => setIntents(intents.filter((_, i) => i !== idx))}
+                    className="mt-[22px] flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground hover:text-destructive"
+                  >
+                    <Trash2 className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+              )
+            })}
+            <button
+              type="button"
+              onClick={() => setIntents([...intents, { name: '', description: '' }])}
+              className="btn-secondary btn-sm w-full"
+            >
+              + 添加意图
+            </button>
+            <SelectInput
+              label="兜底意图"
+              value={fallback}
+              onChange={setField('fallback_intent')}
+              options={fallbackOptions}
+            />
+          </Section>
+        </>
+      )
+    }
+
+    case 'manual_trigger': {
+      const form = Array.isArray(node.data.entry_form) ? node.data.entry_form : []
+      const updateField = (idx, patch) =>
+        setField('entry_form')(form.map((it, i) => (i === idx ? { ...it, ...patch } : it)))
+      const removeField = (idx) =>
+        setField('entry_form')(form.filter((_, i) => i !== idx))
+      const addField = () =>
+        setField('entry_form')([...form, { name: '', type: 'String', required: false, default: '' }])
+      return (
+        <Section
+          title="启动表单"
+          hint="触发时这些字段会出现在 payload 里，供下游节点用 ${payload.字段名} 引用"
+        >
+          {form.length === 0 && (
+            <p className="text-xs text-muted-foreground">暂无表单字段</p>
+          )}
+          {form.map((f, idx) => (
+            <div
+              key={idx}
+              className="mb-2 flex flex-col gap-1.5 rounded-md border border-border bg-secondary/40 p-2"
+            >
+              <div className="flex gap-2">
+                <div className="min-w-0 flex-1">
+                  <TextInput
+                    label="参数名"
+                    value={f.name || ''}
+                    onChange={(v) => updateField(idx, { name: v })}
+                    placeholder="如 ip_address"
+                  />
+                </div>
+                <div className="w-32">
+                  <SelectInput
+                    label="类型"
+                    value={f.type || 'String'}
+                    onChange={(v) => updateField(idx, { type: v })}
+                    options={['String', 'Number', 'Boolean']}
+                  />
+                </div>
+              </div>
+              <div className="flex items-center gap-2">
+                <CheckRow
+                  label="必填"
+                  checked={!!f.required}
+                  onChange={(v) => updateField(idx, { required: v })}
+                />
+                <button
+                  type="button"
+                  title="删除字段"
+                  onClick={() => removeField(idx)}
+                  className="ml-auto flex h-7 w-7 shrink-0 items-center justify-center rounded text-muted-foreground transition hover:bg-accent hover:text-destructive"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                </button>
+              </div>
+            </div>
+          ))}
+          <button type="button" onClick={addField} className="btn-secondary btn-sm w-full">
+            + 添加字段
+          </button>
+        </Section>
+      )
+    }
+
     default: {
       // Schema 化：无手写表单的节点由 Schema 自动生成表单（第 1 项）
       const schema = getNodeSchema(node.type)
@@ -2463,8 +2945,9 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
       try {
         const res = await toolsApi.inferredSchema(toolId)
         if (!alive) return
+        const declared = normalizeParamSchema(toolObj?.parameters_schema)
         setSchema({
-          inputs: Array.isArray(res?.inputs) ? res.inputs : [],
+          inputs: mergeDeclaredChoices(Array.isArray(res?.inputs) ? res.inputs : [], declared),
           outputs: Array.isArray(res?.outputs) ? res.outputs : [],
         })
       } catch (e) {
@@ -2478,7 +2961,7 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
     return () => {
       alive = false
     }
-  }, [toolId])
+  }, [toolId, toolObj])
 
   // 更新 parameters[name] = value（保留其它参数）
   const setParam = (name, value) =>
@@ -2521,19 +3004,42 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
 
       {/* 输入参数表单 */}
       {!loading && !err && inputs.length > 0 && (
-        <Section title="输入参数" hint="按工具 schema 渲染；支持 {{变量名}} 引用上游输出。">
+        <Section title="输入参数" hint="文字参数可直接输入，键入 '/' 插入变量。数字参数可切到固定值。">
           {inputs.map((inp) => {
             const name = inp.name
             const type = (inp.type || 'string').toLowerCase()
             const cur = (node.data.parameters || {})[name] ?? ''
-            // Boolean → 下拉 true/false
+            const choices = choiceOptions(inp)
+            if (choices) {
+              return (
+                <SelectInput
+                  key={name}
+                  label={`${inp.label || name} (${inp.type || 'enum'}${inp.required ? ' *' : ''})`}
+                  value={String(cur ?? '')}
+                  onChange={(v) => setParam(name, v)}
+                  options={[{ value: '', label: '请选择…' }, ...choices]}
+                />
+              )
+            }
+            // Boolean → 下拉 true/false（「未设置」= 删除该键，不写值）
             if (type === 'boolean' || type === 'bool') {
               return (
                 <SelectInput
                   key={name}
-                  label={`${name} (${inp.type || 'boolean'}${inp.required ? ' *' : ''})`}
+                  label={`${inp.label || name} (${inp.type || 'boolean'}${inp.required ? ' *' : ''})`}
                   value={String(cur === '' ? '' : cur)}
-                  onChange={(v) => setParam(name, v === 'true')}
+                  required={!!inp.required}
+                  onChange={(v) => {
+                    if (v === '') {
+                      update(node.id, {
+                        parameters: Object.fromEntries(
+                          Object.entries(node.data.parameters || {}).filter(([k]) => k !== name)
+                        ),
+                      })
+                    } else {
+                      setParam(name, v === 'true')
+                    }
+                  }}
                   options={[
                     { value: '', label: '未设置' },
                     { value: 'true', label: 'true' },
@@ -2542,77 +3048,63 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
                 />
               )
             }
-            // Number → 数字输入
+            // Number → 可填固定数字，也可插入变量
             if (type === 'number' || type === 'int' || type === 'integer' || type === 'float' || type === 'double') {
               return (
-                <NumberInput
+                <VariableBindField
                   key={name}
-                  label={`${name} (${inp.type || 'number'}${inp.required ? ' *' : ''})`}
-                  value={cur === '' ? 0 : Number(cur)}
+                  label={`${inp.label || name} (${inp.type || 'number'}${inp.required ? ' *' : ''})`}
+                  value={cur}
                   onChange={(v) => setParam(name, v)}
-                />
-              )
-            }
-            // Object / Array → textarea（JSON）
-            if (type === 'object' || type === 'array') {
-              return (
-                <div key={name} className="flex items-start gap-1.5">
-                  <div className="min-w-0 flex-1">
-                    <TextArea
-                      label={`${name} (${inp.type || type}${inp.required ? ' *' : ''})`}
-                      value={
-                        typeof cur === 'string'
-                          ? cur
-                          : (() => {
-                              try {
-                                return JSON.stringify(cur, null, 2)
-                              } catch {
-                                return ''
-                              }
-                            })()
-                      }
-                      onChange={(v) => {
-                        // 尝试解析 JSON，失败则保留原始字符串
-                        let parsed
-                        try {
-                          parsed = v.trim() ? JSON.parse(v) : ''
-                        } catch {
-                          parsed = v
-                        }
-                        setParam(name, parsed)
-                      }}
-                      rows={4}
-                      placeholder={type === 'array' ? '[\n  "item1"\n]' : '{\n  "key": "value"\n}'}
-                    />
-                  </div>
-                  <div className="pt-[22px]">
-                    <NodeOutputPicker
-                      currentNodeId={node.id}
-                      onPick={(ref) => {
-                        const curStr = typeof cur === 'string' ? cur : JSON.stringify(cur || '', null, 2)
-                        setParam(name, curStr ? `${curStr}\n${ref}` : ref)
-                      }}
-                    />
-                  </div>
-                </div>
-              )
-            }
-            // 其它（string 等）→ 文本输入
-            return (
-              <div key={name} className="flex items-end gap-1.5">
-                <div className="min-w-0 flex-1">
-                  <TextInput
-                    label={`${name} (${inp.type || 'string'}${inp.required ? ' *' : ''})`}
-                    value={cur}
-                    onChange={(v) => setParam(name, v)}
-                    placeholder={inp.description || ''}
-                  />
-                </div>
-                <NodeOutputPicker
                   currentNodeId={node.id}
-                  onPick={(ref) => setParam(name, cur ? `${cur}${ref}` : ref)}
+                  insertStyle="dollar"
+                  required={!!inp.required}
+                  placeholder="选择变量，或切到固定值"
                 />
-              </div>
+              )
+            }
+            // Object / Array → 文本里插入变量
+            if (type === 'object' || type === 'array') {
+              const text = typeof cur === 'string'
+                ? cur
+                : (() => {
+                    try {
+                      return JSON.stringify(cur, null, 2)
+                    } catch {
+                      return ''
+                    }
+                  })()
+              return (
+                <VariableBindField
+                  key={name}
+                  label={`${inp.label || name} (${inp.type || type}${inp.required ? ' *' : ''})`}
+                  value={text}
+                  onChange={(v) => {
+                    let parsed
+                    try {
+                      parsed = String(v || '').trim() ? JSON.parse(v) : ''
+                    } catch {
+                      parsed = v
+                    }
+                    setParam(name, parsed)
+                  }}
+                  rows={4}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  required={!!inp.required}
+                  placeholder="选择变量，或切到固定值"
+                />
+              )
+            }
+            return (
+              <ToolStringParamField
+                key={name}
+                label={`${inp.label || name} (${inp.type || 'string'}${inp.required ? ' *' : ''})`}
+                value={cur}
+                onChange={(v) => setParam(name, v)}
+                currentNodeId={node.id}
+                required={!!inp.required}
+              />
             )
           })}
           {inputs.some((i) => i.description) && (
@@ -2631,7 +3123,7 @@ function ToolNodeForm({ node, update, toolOptions, toolsList }) {
 
       {/* 输出（只读） */}
       {!loading && !err && outputs.length > 0 && (
-        <Section title="输出（只读）" hint="工具执行后下游节点可通过这些字段引用结果。">
+        <Section title="输出（只读）" hint="工具执行后，下游节点通过 ${节点id.result.<字段名>} 引用结果。">
           <div className="rounded-md border border-border bg-muted p-2 font-mono text-[11px] text-muted-foreground">
             {outputs.map((o, idx) => (
               <div key={idx}>
@@ -2832,6 +3324,11 @@ function DeviceActionForm({ node, update }) {
       params: { ...(node.data.params || {}), [name]: value },
     })
 
+  // 设备下拉：enabled 字段缺失视为启用；当前选中设备不在列表时兜底显示
+  const enabledDevices = devicesList.filter((d) => d.enabled !== false)
+  const deviceMissing =
+    deviceId != null && !enabledDevices.some((d) => String(d.id) === String(deviceId))
+
   return (
     <>
       <Section
@@ -2856,12 +3353,11 @@ function DeviceActionForm({ node, update }) {
             }}
             options={[
               { value: '', label: '请选择…' },
-              ...devicesList
-                .filter((d) => d.enabled)
-                .map((d) => ({
-                  value: String(d.id),
-                  label: `${d.name} (${d.type}${d.vendor ? ` · ${d.vendor}` : ''})`,
-                })),
+              ...(deviceMissing ? [{ value: String(deviceId), label: `设备 #${deviceId}` }] : []),
+              ...enabledDevices.map((d) => ({
+                value: String(d.id),
+                label: `${d.name} (${d.type}${d.vendor ? ` · ${d.vendor}` : ''})`,
+              })),
             ]}
           />
         )}
@@ -2936,18 +3432,30 @@ function DeviceActionForm({ node, update }) {
       {selectedAction && paramSchema.length > 0 && (
         <Section
           title="动作参数"
-          hint="按动作 schema 渲染；支持用 ${node_id.field} 引用上游节点输出。"
+          hint="点输入框选择变量。需要固定文字时，把左侧切到「固定值」。"
         >
           {paramSchema.map((inp) => {
             const name = inp.name
             const type = (inp.type || 'string').toLowerCase()
             const cur = (node.data.params || {})[name] ?? ''
+            const choices = choiceOptions(inp)
+            if (choices) {
+              return (
+                <SelectInput
+                  key={name}
+                  label={`${inp.label || name} (${inp.type || 'enum'}${inp.required ? ' *' : ''})`}
+                  value={String(cur ?? '')}
+                  onChange={(v) => setParam(name, v)}
+                  options={[{ value: '', label: '请选择…' }, ...(choices || [])]}
+                />
+              )
+            }
             // Boolean → 下拉 true/false
             if (type === 'boolean' || type === 'bool') {
               return (
                 <SelectInput
                   key={name}
-                  label={`${name} (${inp.type || 'boolean'}${inp.required ? ' *' : ''})`}
+                  label={`${inp.label || name} (${inp.type || 'boolean'}${inp.required ? ' *' : ''})`}
                   value={String(cur === '' ? '' : cur)}
                   onChange={(v) => setParam(name, v === 'true')}
                   options={[
@@ -2958,83 +3466,60 @@ function DeviceActionForm({ node, update }) {
                 />
               )
             }
-            // Number → 数字输入
             if (type === 'number' || type === 'int' || type === 'integer' || type === 'float' || type === 'double') {
               return (
-                <div key={name} className="flex items-end gap-1.5">
-                  <div className="min-w-0 flex-1">
-                    <NumberInput
-                      label={`${name} (${inp.type || 'number'}${inp.required ? ' *' : ''})`}
-                      value={cur === '' ? 0 : Number(cur)}
-                      onChange={(v) => setParam(name, v)}
-                    />
-                  </div>
-                  <NodeOutputPicker
-                    currentNodeId={node.id}
-                    onPick={(ref) => setParam(name, cur ? `${cur}${ref}` : ref)}
-                  />
-                </div>
-              )
-            }
-            // Object / Array → textarea
-            if (type === 'object' || type === 'array') {
-              return (
-                <div key={name} className="flex items-start gap-1.5">
-                  <div className="min-w-0 flex-1">
-                    <TextArea
-                      label={`${name} (${inp.type || type}${inp.required ? ' *' : ''})`}
-                      value={
-                        typeof cur === 'string'
-                          ? cur
-                          : (() => {
-                              try {
-                                return JSON.stringify(cur, null, 2)
-                              } catch {
-                                return ''
-                              }
-                            })()
-                      }
-                      onChange={(v) => {
-                        let parsed
-                        try {
-                          parsed = v.trim() ? JSON.parse(v) : ''
-                        } catch {
-                          parsed = v
-                        }
-                        setParam(name, parsed)
-                      }}
-                      rows={4}
-                      placeholder={type === 'array' ? '["a","b"]' : '{"key":"value"}'}
-                    />
-                  </div>
-                  <div className="pt-[22px]">
-                    <NodeOutputPicker
-                      currentNodeId={node.id}
-                      onPick={(ref) => {
-                        const curStr = typeof cur === 'string' ? cur : JSON.stringify(cur || '', null, 2)
-                        setParam(name, curStr ? `${curStr}\n${ref}` : ref)
-                      }}
-                    />
-                  </div>
-                </div>
-              )
-            }
-            // 其它（string 等）→ 文本输入
-            return (
-              <div key={name} className="flex items-end gap-1.5">
-                <div className="min-w-0 flex-1">
-                  <TextInput
-                    label={`${name} (${inp.type || 'string'}${inp.required ? ' *' : ''})`}
-                    value={cur}
-                    onChange={(v) => setParam(name, v)}
-                    placeholder={inp.description || ''}
-                  />
-                </div>
-                <NodeOutputPicker
+                <VariableBindField
+                  key={name}
+                  label={`${inp.label || name} (${inp.type || 'number'}${inp.required ? ' *' : ''})`}
+                  value={cur}
+                  onChange={(v) => setParam(name, v)}
                   currentNodeId={node.id}
-                  onPick={(ref) => setParam(name, cur ? `${cur}${ref}` : ref)}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
                 />
-              </div>
+              )
+            }
+            if (type === 'object' || type === 'array') {
+              const text = typeof cur === 'string'
+                ? cur
+                : (() => {
+                    try {
+                      return JSON.stringify(cur, null, 2)
+                    } catch {
+                      return ''
+                    }
+                  })()
+              return (
+                <VariableBindField
+                  key={name}
+                  label={`${inp.label || name} (${inp.type || type}${inp.required ? ' *' : ''})`}
+                  value={text}
+                  onChange={(v) => {
+                    let parsed
+                    try {
+                      parsed = String(v || '').trim() ? JSON.parse(v) : ''
+                    } catch {
+                      parsed = v
+                    }
+                    setParam(name, parsed)
+                  }}
+                  rows={4}
+                  currentNodeId={node.id}
+                  insertStyle="dollar"
+                  placeholder="选择变量，或切到固定值"
+                />
+              )
+            }
+            return (
+              <VariableBindField
+                key={name}
+                label={`${inp.label || name} (${inp.type || 'string'}${inp.required ? ' *' : ''})`}
+                value={cur}
+                onChange={(v) => setParam(name, v)}
+                currentNodeId={node.id}
+                insertStyle="dollar"
+                placeholder="选择变量，或切到固定值"
+              />
             )
           })}
           {paramSchema.some((i) => i.description) && (
@@ -3076,70 +3561,6 @@ function logLevelColor(level) {
     default:
       return 'text-muted-foreground'
   }
-}
-
-// 单节点试运行结果展示弹窗
-function TestNodeResultModal({ open, result, error, onClose }) {
-  return (
-    <Modal
-      open={open}
-      title="单节点试运行结果"
-      onClose={onClose}
-      maxWidth="max-w-3xl"
-      footer={
-        <button
-          type="button"
-          onClick={onClose}
-          className="rounded-md bg-primary px-4 py-1.5 text-sm font-medium text-foreground hover:bg-primary"
-        >
-          关闭
-        </button>
-      }
-    >
-      {error ? (
-        <div className="rounded-md border border-destructive/40 bg-destructive/10 p-3 text-sm text-destructive">
-          {error}
-        </div>
-      ) : (
-        <>
-          <div>
-            <div className="mb-1 text-xs text-muted-foreground">Output</div>
-            <pre className="max-h-64 w-full overflow-auto rounded-md bg-background p-3 font-mono text-xs text-foreground ring-1 ring-border">
-              {result?.output == null
-                ? '(空)'
-                : typeof result.output === 'string'
-                ? result.output
-                : JSON.stringify(result.output, null, 2)}
-            </pre>
-          </div>
-          <div>
-            <div className="mb-1 text-xs text-muted-foreground">
-              Logs（{(result?.logs || []).length} 条）
-            </div>
-            <div className="max-h-64 w-full overflow-auto rounded-md bg-background p-3 ring-1 ring-border">
-              {(result?.logs || []).length === 0 ? (
-                <div className="text-xs text-muted-foreground">暂无日志</div>
-              ) : (
-                <div className="flex flex-col gap-1">
-                  {(result.logs || []).map((log, idx) => (
-                    <div key={idx} className="font-mono text-xs">
-                      <span className={`mr-2 ${logLevelColor(log.level)}`}>
-                        [{(log.level || 'info').toUpperCase()}]
-                      </span>
-                      {log.node_id && (
-                        <span className="mr-2 text-primary">[{log.node_id}]</span>
-                      )}
-                      <span className="text-muted-foreground">{log.message}</span>
-                    </div>
-                  ))}
-                </div>
-              )}
-            </div>
-          </div>
-        </>
-      )}
-    </Modal>
-  )
 }
 
 // 「下一步」区块：Dify 风格弹层选择器；条件分支节点按分支（IF/ELSE 或 switch 各分支）分开
@@ -3322,9 +3743,6 @@ function PropertyPanel() {
 
   const [testOpen, setTestOpen] = useState(false)
   const [running, setRunning] = useState(false)
-  const [result, setResult] = useState(null)
-  const [resultErr, setResultErr] = useState('')
-  const [resultOpen, setResultOpen] = useState(false)
   // 试运行结果可折叠面板（内嵌在按钮下方）
   const [inlineResult, setInlineResult] = useState(null) // { input, output, logs, duration_ms, status, error, ts }
   const [inlineResultOpen, setInlineResultOpen] = useState(true)
@@ -3425,7 +3843,6 @@ function PropertyPanel() {
     setTestOpen(false)
     if (!selectedNode) return
     setRunning(true)
-    setResultErr('')
     const start = performance.now()
     try {
       // 传给后端的 node 对象只包含干净字段
@@ -3435,8 +3852,6 @@ function PropertyPanel() {
         data: selectedNode.data,
       }
       const res = await workflowsApi.testNode(nodePayload, inputData)
-      setResult(res)
-      setResultOpen(true)
       // 同时把日志灌入全局 runLogs，便于底部抽屉查看
       const logs = (res?.logs || []).map((l) => ({
         ...l,
@@ -3455,8 +3870,6 @@ function PropertyPanel() {
       })
       setInlineResultOpen(true)
     } catch (err) {
-      setResultErr(err.message || String(err))
-      setResultOpen(true)
       setRunLogs([
         {
           level: 'error',
@@ -3548,8 +3961,10 @@ function PropertyPanel() {
               </div>
             </div>
 
-            {/* 类型对应表单（含各节点专属的输入/输出变量说明） */}
-            {renderForm(selectedNode, updateNodeData, toolOptions, toolsList, llmOptions, agentOptions, workflowId)}
+            {/* 类型对应表单（含各节点专属的输入/输出变量说明）；key 保证切换节点时内部有 state 的组件重置 */}
+            <div key={selectedNode.id} className="flex flex-col gap-3">
+              {renderForm(selectedNode, updateNodeData, toolOptions, toolsList, llmOptions, agentOptions, workflowId)}
+            </div>
 
             <NextStepSection node={selectedNode} />
 
@@ -3675,13 +4090,6 @@ function PropertyPanel() {
         submitText="开始运行"
       />
 
-      {/* 试运行结果弹窗 */}
-      <TestNodeResultModal
-        open={resultOpen}
-        result={result}
-        error={resultErr}
-        onClose={() => setResultOpen(false)}
-      />
     </div>
   )
 }

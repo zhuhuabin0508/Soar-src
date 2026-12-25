@@ -28,6 +28,31 @@ logger = logging.getLogger(__name__)
 _DEFAULT_OUTPUTS: list[dict[str, str]] = [{"name": "result", "type": "Object"}]
 
 
+def _normalize_param_schema(raw):
+    """把 parameters_schema 的 JSON Schema 对象格式归一化成平台数组格式。
+
+    工具的 parameters_schema 有两种合法形态：
+    - 平台数组：``[{name, type, required, description}, ...]``
+    - JSON Schema 对象：``{type: "object", properties: {参数名: {type, description}},
+      required: [参数名, ...]}``（约 14 个内置工具是这种）
+
+    本模块为纯工具函数（仅依赖 ast/logging），供 tool_runner / tools_manage /
+    report.collector 等读取点统一 import，避免循环依赖。
+    """
+    if isinstance(raw, dict) and isinstance(raw.get("properties"), dict):
+        required = set(raw.get("required") or [])
+        return [
+            {
+                "name": name,
+                "type": (spec or {}).get("type", "string"),
+                "description": (spec or {}).get("description", ""),
+                "required": name in required,
+            }
+            for name, spec in raw["properties"].items()
+        ]
+    return raw
+
+
 def _infer_type_from_constant(value: Any) -> str:
     """根据 Python 字面量推断 schema type 字符串。"""
     if isinstance(value, bool):

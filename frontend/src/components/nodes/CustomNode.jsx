@@ -172,7 +172,7 @@ function getSummary(type, data) {
     case 'variable_assign':
       return `${data?.assignments?.length || 0} 个赋值`
     case 'block_ip':
-      return `${data?.action === 'unblock' ? '解封' : '封禁'} ${data?.target_ip || '{{src_ip}}'} · ${data?.duration_value || 24}${data?.duration_unit || '小时'}`
+      return `${data?.action === 'unblock' ? '解封' : '封禁'} ${data?.target_ip || '{{src_ip}}'} · ${data?.value || 24}${data?.unit || 'h'}`
     case 'device_action':
       return `设备 #${data?.device_id || '?'} · 动作 #${data?.action_id || '?'}`
     case 'send_notification':

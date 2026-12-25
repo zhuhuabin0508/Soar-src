@@ -55,6 +55,7 @@ export const FIELD_META = {
     input_mapping: { label: '输入映射', type: 'object' },
   },
   intent_recognition: {
+    query: { label: '查询变量', type: 'string' },
     intents: { label: '意图列表', type: 'array' },
     fallback_intent: { label: '兜底意图', type: 'string' },
   },
@@ -73,11 +74,26 @@ export const FIELD_META = {
   },
   annotation: {
     content: { label: '内容', type: 'textarea' },
-    color: { label: '颜色', type: 'string' },
+    color: { label: '颜色', type: 'select', options: [
+      { value: '#fbbf24', label: '黄' },
+      { value: '#f97316', label: '橙' },
+      { value: '#ef4444', label: '红' },
+      { value: '#22c55e', label: '绿' },
+      { value: '#3b82f6', label: '蓝' },
+      { value: '#a855f7', label: '紫' },
+      { value: '#94a3b8', label: '灰' },
+    ] },
   },
   group: {
     group_title: { label: '分组标题', type: 'string' },
-    group_color: { label: '分组颜色', type: 'string' },
+    group_color: { label: '分组颜色', type: 'select', options: [
+      { value: '#6366f1', label: '靛' },
+      { value: '#3b82f6', label: '蓝' },
+      { value: '#22c55e', label: '绿' },
+      { value: '#f59e0b', label: '橙' },
+      { value: '#ef4444', label: '红' },
+      { value: '#94a3b8', label: '灰' },
+    ] },
   },
 }
 

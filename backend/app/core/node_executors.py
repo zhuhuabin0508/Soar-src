@@ -10,6 +10,8 @@
 """
 import asyncio
 import logging
+import os
+import re
 from typing import Any, Callable
 
 from app.core import variable_types as vt
@@ -27,12 +29,107 @@ _UNIT_ABBR = {
     "minutes": "m", "minute": "m", "min": "m", "m": "m",
     "hours": "h", "hour": "h", "h": "h",
     "days": "d", "day": "d", "d": "d",
+    "秒": "s", "分": "m", "分钟": "m", "时": "h", "小时": "h", "日": "d", "天": "d",
 }
+
+
+_ATTACH_MAX_BYTES = 25 * 1024 * 1024
+_BACKEND_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_UPLOAD_ROOT = os.path.realpath(os.path.join(_BACKEND_ROOT, "uploads"))
+
+
+def _attachment_items(raw: Any) -> list:
+    if raw is None:
+        return [None]
+    if raw == "":
+        return []
+    if isinstance(raw, list):
+        items = []
+        for item in raw:
+            items.extend(_attachment_items(item))
+        return items
+    return [raw]
+
+
+def _safe_attachment_name(name: Any) -> str:
+    base = os.path.basename(str(name or "attachment")).replace("\x00", "").strip()
+    return base or "attachment"
+
+
+def _upload_file_path(path: str) -> str:
+    text = str(path or "").strip()
+    if not text or text.startswith("${") or text.startswith("{{"):
+        raise ValueError("附件变量没有解析出文件")
+    candidate = text if os.path.isabs(text) else os.path.join(_UPLOAD_ROOT, text)
+    real = os.path.realpath(candidate)
+    if real != _UPLOAD_ROOT and not real.startswith(_UPLOAD_ROOT + os.sep):
+        raise ValueError("附件只能使用 uploads 目录里的文件")
+    if not os.path.isfile(real):
+        raise ValueError(f"附件文件不存在: {_safe_attachment_name(real)}")
+    if os.path.getsize(real) > _ATTACH_MAX_BYTES:
+        raise ValueError(f"附件超过 25MB: {_safe_attachment_name(real)}")
+    return real
+
+
+def _read_attachment(item: Any) -> tuple[str, bytes]:
+    import base64
+
+    if isinstance(item, dict):
+        name = _safe_attachment_name(item.get("filename") or item.get("name") or item.get("path"))
+        content = item.get("content", item.get("blob", item.get("data")))
+        if content is not None:
+            if isinstance(content, str):
+                try:
+                    payload = base64.b64decode(content, validate=True)
+                except Exception as exc:  # noqa: BLE001
+                    raise ValueError(f"附件内容不是有效文件: {name}") from exc
+            elif isinstance(content, (bytes, bytearray)):
+                payload = bytes(content)
+            else:
+                raise ValueError(f"附件内容无法读取: {name}")
+            if len(payload) > _ATTACH_MAX_BYTES:
+                raise ValueError(f"附件超过 25MB: {name}")
+            return name, payload
+        path = item.get("path") or item.get("url") or ""
+        real = _upload_file_path(str(path))
+        with open(real, "rb") as fh:
+            return name if name != "attachment" else _safe_attachment_name(real), fh.read()
+    if isinstance(item, str):
+        real = _upload_file_path(item)
+        with open(real, "rb") as fh:
+            return _safe_attachment_name(real), fh.read()
+    raise ValueError("附件必须是文件变量")
 
 
 def _node_id(node_data: dict) -> str:
     """从 node_data 安全取节点 id（由 runner 注入）。"""
     return str(node_data.get("id", "") or node_data.get("node_id", "") or "unknown")
+
+
+_TOOL_MUSTACHE = re.compile(r"\{\{\s*([\w.]+)\s*\}\}")
+
+
+def _resolve_tool_param_value(value: Any, ctx: dict) -> Any:
+    """解析工具参数里的 ${path} 和 {{path}}，整段引用保留原始类型。"""
+    if not isinstance(value, str):
+        return value
+    from app.core.workflow_runner import resolve_variables
+
+    resolved = resolve_variables(value, ctx)
+    if not isinstance(resolved, str):
+        return resolved
+    stripped = resolved.strip()
+    full = _TOOL_MUSTACHE.fullmatch(stripped)
+    if full:
+        return _resolve_variable(ctx, full.group(1))
+    if "{{" not in resolved:
+        return resolved
+
+    def _replace(match: re.Match) -> str:
+        got = _resolve_variable(ctx, match.group(1))
+        return "" if got is None else str(got)
+
+    return _TOOL_MUSTACHE.sub(_replace, resolved)
 
 
 def _resolve_variable(ctx: dict, path: str) -> Any:
@@ -225,7 +322,8 @@ async def execute_http_request(
 ) -> dict:
     """http_request：用 httpx 真实发起 HTTP 请求，支持超时与重试。
 
-    node_data 字段：method/url/headers/query/body/auth/timeout/retry。
+    node_data 字段：method/url/headers/query/body/auth/timeout（未配置时默认
+    30 秒，与前端表单默认值对齐）/retry。
     """
     nid = _node_id(node_data)
     try:
@@ -269,7 +367,7 @@ async def execute_http_request(
             else:
                 form_data = kv
     auth_cfg = node_data.get("auth")
-    timeout = node_data.get("timeout") or 10
+    timeout = node_data.get("timeout") or 30
     retry = int(node_data.get("retry") or 0)
     retry_interval = float(node_data.get("retry_interval") or 0)
 
@@ -565,9 +663,32 @@ async def execute_condition_branch(
         cases = node_data.get("cases") or []
         details = []
         for idx, case in enumerate(cases):
+            if not isinstance(case, dict):
+                continue
             label = case.get("label", f"分支{idx + 1}")
-            detail = _eval_condition(case, ctx)
-            detail["case_label"] = label
+            conds = case.get("conditions")
+            case_details: list = []
+            if isinstance(conds, list) and conds:
+                # 新结构：{label, logic, conditions: [{variable,operator,value}, ...]}
+                case_details = [_eval_condition(c, ctx) for c in conds if isinstance(c, dict)]
+                logic = str(case.get("logic") or "AND").upper()
+                if logic == "OR":
+                    satisfied = any(d["satisfied"] for d in case_details)
+                else:
+                    satisfied = all(d["satisfied"] for d in case_details) if case_details else False
+            elif "variable" in case:
+                # 兼容旧数据：case 自带单条条件字段（variable/operator/value）
+                detail = _eval_condition(case, ctx)
+                case_details = [detail]
+                satisfied = detail["satisfied"]
+            else:
+                # 两种结构都没有 → 该 case 视为不命中
+                satisfied = False
+            detail = {
+                "case_label": label,
+                "conditions": case_details,
+                "satisfied": bool(satisfied),
+            }
             details.append(detail)
             if detail["satisfied"]:
                 route = f"br_{idx}"
@@ -616,7 +737,9 @@ async def execute_block_ip(
     )
     reason = node_data.get("reason") or agent_decision.get("reason") or "auto block by SOAR"
     value = node_data.get("value")
-    unit = node_data.get("unit") or "h"
+    if value is None:
+        value = node_data.get("duration_value")
+    unit = node_data.get("unit") or node_data.get("duration_unit") or "h"
     duration = f"{value}{_UNIT_ABBR.get(unit, 'h')}" if value is not None else agent_decision.get("duration", "24h")
     action = (node_data.get("action") or "block").lower()
 
@@ -707,7 +830,8 @@ async def execute_send_notification(
     - **im** / **sms**：记录日志，预留对接企业微信/钉钉/短信网关。
 
     node_data 字段（email）：smtp_host/smtp_port/use_ssl/smtp_username/smtp_password/
-    from_email/recipients/cc/subject/body/charset。
+    from_email/recipients/cc/subject/body/charset/attachments。
+    attachments 为文件变量列表，运行前会解析成文件路径或文件对象。
     """
     nid = _node_id(node_data)
     channel = node_data.get("channel") or "email"
@@ -767,19 +891,20 @@ async def execute_send_notification(
             import smtplib
             import ssl
             import socket
+            from email import encoders
+            from email.mime.base import MIMEBase
             from email.mime.multipart import MIMEMultipart
             from email.mime.text import MIMEText
         except ImportError as exc:  # noqa: BLE001
             log(nid, _ERROR, f"邮件依赖未安装: {exc}")
             return {"sent": False, "error": "smtplib not installed", "channel": channel}
 
-        # 构造 MIME 邮件
-        msg = MIMEMultipart("alternative")
-        msg["Subject"] = subject
-        msg["From"] = from_email
-        msg["To"] = ", ".join(recipients)
-        if cc:
-            msg["Cc"] = ", ".join(cc)
+        try:
+            attachment_files = [_read_attachment(item) for item in _attachment_items(node_data.get("attachments"))]
+        except ValueError as exc:
+            log(nid, _ERROR, f"邮件发送失败：{exc}")
+            return {"sent": False, "error": str(exc), "channel": channel}
+
         # 正文含 HTML 标签时按 text/html 发送（如报告邮件），否则保持纯文本
         import re as _re
 
@@ -790,7 +915,24 @@ async def execute_send_notification(
                 _re.I,
             )
         )
-        msg.attach(MIMEText(body, "html" if _body_is_html else "plain", charset))
+        body_part = MIMEText(body, "html" if _body_is_html else "plain", charset)
+
+        # 有附件时用 mixed，正文仍按原来的文本/HTML 发送
+        msg = MIMEMultipart("mixed" if attachment_files else "alternative")
+        msg["Subject"] = subject
+        msg["From"] = from_email
+        msg["To"] = ", ".join(recipients)
+        if cc:
+            msg["Cc"] = ", ".join(cc)
+        msg.attach(body_part)
+        for filename, payload in attachment_files:
+            part = MIMEBase("application", "octet-stream")
+            part.set_payload(payload)
+            encoders.encode_base64(part)
+            part.add_header("Content-Disposition", "attachment", filename=filename)
+            msg.attach(part)
+        if attachment_files:
+            log(nid, _INFO, f"邮件附件: {', '.join(name for name, _ in attachment_files)}")
 
         # 同步发送邮件的内部函数（在 thread pool 中执行，避免阻塞事件循环）
         # 改用标准库 smtplib 替代 aiosmtplib，解决 Docker 容器中 TLS 握手
@@ -936,14 +1078,10 @@ async def execute_tool_node(
     tool_name = node_data.get("tool_name") or ""
     parameters = dict(node_data.get("parameters") or {})
 
-    # 变量解析：值若为 "{{path}}" 形式则从 ctx 解析
+    # 变量解析：${path}、{{path}}，以及文字里夹着的变量
     resolved: dict[str, Any] = {}
     for k, v in parameters.items():
-        if isinstance(v, str) and v.startswith("{{") and v.endswith("}}"):
-            path = v[2:-2].strip()
-            resolved[k] = _resolve_variable(ctx, path)
-        else:
-            resolved[k] = v
+        resolved[k] = _resolve_tool_param_value(v, ctx)
 
     # 参数 Schema 校验：声明后执行前强制校验（必填缺失 / 类型不符 / 枚举外）
     import json
@@ -1154,29 +1292,9 @@ async def execute_device_action(
         if not action:
             return {"error": f"动作不存在: id={action_id}", "output": None}
 
-        # 解析变量引用 (${node_id.field} 格式)
-        import json
-        resolved_params = {}
-        for k, v in params.items():
-            if isinstance(v, str) and v.startswith("${") and v.endswith("}"):
-                # 从 ctx 或 input_data 解析变量
-                ref = v[2:-1]  # 去掉 ${ }
-                parts = ref.split(".", 1)
-                node_ref = parts[0]
-                field_path = parts[1] if len(parts) > 1 else "output"
-                # 从 ctx 中查找
-                if node_ref in ctx:
-                    val = ctx[node_ref]
-                    for p in field_path.split("."):
-                        if isinstance(val, dict):
-                            val = val.get(p)
-                        elif hasattr(val, p):
-                            val = getattr(val, p)
-                    resolved_params[k] = val
-                else:
-                    resolved_params[k] = v  # 保持原值
-            else:
-                resolved_params[k] = v
+        # 解析变量引用：与工具节点一致，走 _resolve_tool_param_value
+        # （嵌入式 ${...} 替换 / 整段引用保留原始类型 / {{...}} 兼容），非字符串值原样保留
+        resolved_params = {k: _resolve_tool_param_value(v, ctx) for k, v in params.items()}
 
         log(nid, _INFO, f"设备动作: device={device.name}, action={action.name}, url={device.api_url}/{action.api_path}, method={action.http_method}")
 
@@ -1879,9 +1997,15 @@ async def execute_intent_recognition(
     nid = _node_id(node_data)
     intents = node_data.get("intents") or []
     fallback = str(node_data.get("fallback_intent") or "unknown")
-    text = _text_from_input(input_data)
-    if not text.strip() and isinstance(ctx.get("payload"), dict):
-        text = _text_from_input(ctx["payload"])
+    query = node_data.get("query")
+    if isinstance(query, str) and query.strip():
+        text = query
+    elif query not in (None, ""):
+        text = _text_from_input(query)
+    else:
+        text = _text_from_input(input_data)
+        if not text.strip() and isinstance(ctx.get("payload"), dict):
+            text = _text_from_input(ctx["payload"])
 
     matched = fallback
     lowered = text.lower()

@@ -51,6 +51,60 @@ function migrateContainerChildLayout(nodes) {
   )
 }
 
+// 发送通知里这些字段是手填项。历史图如果整段写成变量引用，加载时清空，
+// 避免打开任意工作流都把 ${...} / {{...}} 直接显示在输入框里。
+const SEND_NOTIFY_TYPED_FIELDS = [
+  'smtp_host',
+  'smtp_port',
+  'smtp_username',
+  'smtp_password',
+  'from_email',
+  'recipients',
+  'cc',
+]
+const SEND_NOTIFY_CONTENT_FIELDS = ['subject', 'body']
+const ENV_ONLY_VALUE = /^\$\{env\.[^}]+\}$/
+const VAR_ONLY_VALUE = /^(\$\{[^}]+\}|\{\{[^}]+\}\})$/
+
+function normalizeSendNotificationAttachments(value) {
+  const raw = Array.isArray(value)
+    ? value
+    : typeof value === 'string' && value.trim()
+      ? [value.trim()]
+      : []
+  return raw
+    .map((item) => (typeof item === 'string' ? item.trim() : ''))
+    .filter((item) => VAR_ONLY_VALUE.test(item))
+}
+
+function migrateSendNotificationTypedFields(nodes) {
+  return nodes.map((n) => {
+    if (n.type !== 'send_notification' || !n.data) return n
+    let changed = false
+    const data = { ...n.data }
+    SEND_NOTIFY_TYPED_FIELDS.forEach((key) => {
+      const value = data[key]
+      if (typeof value === 'string' && ENV_ONLY_VALUE.test(value.trim())) {
+        data[key] = ''
+        changed = true
+      }
+    })
+    SEND_NOTIFY_CONTENT_FIELDS.forEach((key) => {
+      const value = data[key]
+      if (typeof value === 'string' && VAR_ONLY_VALUE.test(value.trim())) {
+        data[key] = ''
+        changed = true
+      }
+    })
+    const attachmentRefs = normalizeSendNotificationAttachments(data.attachments)
+    if (JSON.stringify(attachmentRefs) !== JSON.stringify(data.attachments ?? [])) {
+      data.attachments = attachmentRefs
+      changed = true
+    }
+    return changed ? { ...n, data } : n
+  })
+}
+
 // 容器固定尺寸（对齐 Dify：容器较大，子节点正常尺寸、阶梯状排列在容器内）
 function recalcContainers(nodes) {
   return nodes.map((n) => {
@@ -624,14 +678,16 @@ export const useWorkflowStore = create((set, get) => ({
     const rawEdges = Array.isArray(graph.edges) ? graph.edges : []
     const variables = Array.isArray(graph.variables) ? graph.variables : []
     // 防御性处理：确保每个 node 都有合法的 position 对象
-    const nodes = migrateContainerChildLayout(
-      rawNodes.map((n) => ({
-        ...n,
-        position: {
-          x: n.position?.x ?? (n.x ?? 0),
-          y: n.position?.y ?? (n.y ?? 0),
-        },
-      }))
+    const nodes = migrateSendNotificationTypedFields(
+      migrateContainerChildLayout(
+        rawNodes.map((n) => ({
+          ...n,
+          position: {
+            x: n.position?.x ?? (n.x ?? 0),
+            y: n.position?.y ?? (n.y ?? 0),
+          },
+        }))
+      )
     )
     // 构建 condition_branch 节点查找表，用于迁移旧版 sourceHandle
     const cbNodeMap = new Map()

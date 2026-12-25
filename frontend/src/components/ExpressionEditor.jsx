@@ -9,7 +9,7 @@
 
 import { useMemo, useRef, useState } from 'react'
 import { Check, AlertCircle, Code2 } from 'lucide-react'
-import { VariablePicker } from './VariablePicker'
+import { SlashVarPopup } from './VariablePicker'
 import { inputBaseCls, labelCls } from './property/FormControls'
 
 // 常用函数（条件表达式辅助）
@@ -102,7 +102,9 @@ export function ExpressionEditor({
   currentNodeId,
 }) {
   const textareaRef = useRef(null)
+  const wrapRef = useRef(null)
   const [showFns, setShowFns] = useState(false)
+  const [varPopupOpen, setVarPopupOpen] = useState(false)
   const fnsRef = useRef(null)
 
   const tokens = useMemo(() => highlight(value || ''), [value])
@@ -147,8 +149,16 @@ export function ExpressionEditor({
     setShowFns(false)
   }
 
-  // 插入变量（来自 VariablePicker）
-  const insertVariable = (insert) => insertAtCursor(insert)
+  // 键入 '/' 时弹出变量下拉（与 SlashVarInput 相同的斜杠触发逻辑）
+  const handleChange = (e) => {
+    const next = e.target.value
+    const prev = String(value ?? '')
+    const caret = e.target.selectionStart ?? next.length
+    onChange(next)
+    if (next.length === prev.length + 1 && caret > 0 && next[caret - 1] === '/') {
+      setVarPopupOpen(true)
+    }
+  }
 
   // 同步滚动：textarea 滚动时高亮层同步
   const handleScroll = () => {
@@ -178,7 +188,7 @@ export function ExpressionEditor({
         </div>
       )}
       <div className="flex items-start gap-1.5">
-        <div className="relative min-w-0 flex-1">
+        <div ref={wrapRef} className="relative min-w-0 flex-1">
           {/* 高亮覆盖层：与 textarea 完全对齐 */}
           <pre
             aria-hidden="true"
@@ -199,14 +209,21 @@ export function ExpressionEditor({
             rows={rows}
             placeholder={placeholder}
             value={value ?? ''}
-            onChange={(e) => onChange(e.target.value)}
+            onChange={handleChange}
             onScroll={handleScroll}
             spellCheck={false}
           />
         </div>
-        <div className="pt-[2px]">
-          <VariablePicker currentNodeId={currentNodeId} onPick={insertVariable} />
-        </div>
+        {/* 键入 '/' 弹出变量下拉（替代原右侧 {} 按钮） */}
+        <SlashVarPopup
+          open={varPopupOpen}
+          onClose={() => setVarPopupOpen(false)}
+          value={value ?? ''}
+          onChange={onChange}
+          anchorRef={wrapRef}
+          inputRef={textareaRef}
+          currentNodeId={currentNodeId}
+        />
       </div>
 
       {/* 函数提示面板 */}

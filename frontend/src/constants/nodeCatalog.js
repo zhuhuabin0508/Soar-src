@@ -32,15 +32,6 @@ export const nodeCatalog = [
       query_params: [],
       header_params: [],
       body_params: [],
-      response_status: 200,
-      response_body: '{"status": "received"}',
-      // Webhook 配置增强：签名验证 / 测试 / 重试
-      secret_verify: false, // 是否启用签名验证
-      secret_algorithm: 'HMAC-SHA256', // 签名算法
-      secret_header: 'X-Webhook-Signature', // 签名头名称
-      secret_value: '', // 签名密钥（用于校验）
-      retry_max: 0, // 失败重试次数
-      retry_interval: 5, // 重试间隔（秒）
       sample_payload: '', // 请求示例 Payload
     },
   },
@@ -138,14 +129,14 @@ export const nodeCatalog = [
       ctx_var: '',
       custom_data: '',
       // 对齐 Dify 迭代节点字段
-      iterator_input_type: 'array[string]',
+      iterator_input_type: 'array[string]', // Dify 导入兼容字段，执行时不读取
       iterator_selector: null,
       output_selector: null,
-      output_type: 'array[string]',
+      output_type: 'array[string]', // Dify 导入兼容字段，执行时不读取
       parallel_nums: 1,
       flatten_output: true,
-      start_node_id: null,
-      is_parallel: false,
+      start_node_id: null, // Dify 导入兼容字段，执行时不读取
+      is_parallel: false, // Dify 导入兼容字段，执行时不读取
       error_handle_mode: 'terminated',
     },
   },
@@ -205,6 +196,12 @@ export const nodeCatalog = [
       agent_id: null,
       user_prompt: '',
       output_variables: [],
+      // 高级覆盖（可选）：不填则完全复用所选智能体的配置
+      system_prompt: null,
+      temperature: null,
+      max_tokens: null,
+      max_iterations: null,
+      model: null,
       // 错误处理配置
       timeout: 120,
       retry: 0,
@@ -250,7 +247,7 @@ export const nodeCatalog = [
       label: '',
       description: '',
       kb_ids: [], // 知识库 id 列表，空=所有启用知识库
-      query: '', // 查询语句，支持 ${...} / {{...}} 引用上游
+      query: '', // 查询语句，支持 ${...} 引用上游
       top_k: 5, // 最多返回分段数
       score_threshold: 0, // 最低分数阈值（0=不过滤）
     },
@@ -261,12 +258,13 @@ export const nodeCatalog = [
     icon: 'ScanSearch',
     color: '#10b981',
     category: 'ai',
-    description: '基于 LLM 识别用户输入意图，路由到对应分支',
+    description: '按意图关键词匹配路由到对应分支',
     defaultData: {
       label: '',
       description: '',
       intents: [], // [{ name, description }]
       fallback_intent: 'unknown',
+      query: '', // 查询文本，支持 ${...} 引用上游；空则用上游输入
     },
   },
   {
@@ -275,19 +273,16 @@ export const nodeCatalog = [
     icon: 'Ban',
     color: '#ef4444',
     category: 'device',
-    description: '向安全设备下发 IP 封禁指令（旧版内置 mock）',
+    description: '向安全设备下发 IP 封禁/解封指令',
     defaultData: {
       label: '',
       description: '',
       action: 'block',
-      target_ip: '{{alert_data.src_ip}}',
-      duration_value: 24,
-      duration_unit: '小时',
+      target_ip: '',
+      value: 24,
+      unit: 'h',
       reason: '',
-      device: 'firewall-A',
-      priority: '高',
-      notify_on_success: true,
-      remark: '',
+      device_id: null,
       // 错误处理配置
       timeout: 30,
       retry: 2,
@@ -329,19 +324,18 @@ export const nodeCatalog = [
       description: '',
       channel: 'email',
       severity: 'warning',
-      smtp_host: 'smtp.qq.com',
+      smtp_host: '',
       smtp_port: 465,
       use_ssl: true,
       smtp_username: '',
       smtp_password: '',
       from_email: '',
-      charset: 'utf-8',
       recipients: '',
       cc: '',
       subject: '',
       body: '',
       webhook_url: '',
-      attachments: '',
+      attachments: [],
       // 错误处理配置
       timeout: 30,
       retry: 2,
@@ -440,13 +434,13 @@ export const nodeCatalog = [
     icon: 'Code2',
     color: '#10b981',
     category: 'data',
-    description: '执行自定义 Python3 / JavaScript 代码，支持变量引用与结果输出',
+    description: '执行自定义 Python3 代码，支持变量引用与结果输出',
     defaultData: {
       label: '',
       description: '',
-      language: 'python', // python | javascript
+      language: 'python', // python（暂仅支持 Python）
       code: '# 可用变量：input_data（上游输入）、ctx（工作流上下文）\n# 将结果赋值给 result 变量作为节点输出\nresult = {"echo": input_data}\n',
-      output_variables: [], // [{ name, description }] 输出变量声明
+      output_variables: [], // [{ name, type }] 输出变量声明，名称需与代码 return 的键一致
       variables: [], // 输入参数绑定 [{ name, type, value_selector }]，代码里 def main(参数名, ...) 直接接收
       // 错误处理配置
       timeout: 60,
@@ -481,7 +475,7 @@ export const nodeCatalog = [
     icon: 'FileText',
     color: '#ea580c',
     category: 'human',
-    description: '向工单系统创建工单，记录事件并分配处理人',
+    description: '生成工单记录（占位工单 ID），并输出标题/优先级/处理人等工单信息',
     defaultData: {
       label: '',
       description: '',

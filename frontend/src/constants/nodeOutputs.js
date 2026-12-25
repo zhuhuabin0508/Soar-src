@@ -1,7 +1,7 @@
 // 节点输出字段统一定义（含类型）
 // 合并 PropertyPanel / FormControls / VariablePicker / VariablePanel 中重复的 NODE_OUTPUT_FIELDS，
 // 并给每个字段补充 type，供前端变量选择器显示类型提示。
-// 类型枚举：string / number / boolean / object / array[string] / array[number] / array[object] / any
+// 类型枚举：string / number / boolean / object / array[string] / array[number] / array[object] / file / array[file] / any
 
 export const NODE_OUTPUT_FIELDS = {
   tool: [{ field: 'result', label: 'result (工具返回值)', type: 'any' }],

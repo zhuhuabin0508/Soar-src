@@ -127,21 +127,21 @@ function NodeCard({ node, isFavorite, onToggleFavorite, onDragStart, onClick }) 
           ? node.description || node.label
           : `${node.label}（后端执行器尚未实现，暂不可拖入画布）`
       }
-      className={`group relative flex w-full items-center gap-1.5 rounded-md border border-transparent px-1.5 py-1.5 transition ${
+      className={`group relative flex w-full items-center gap-2 rounded-md border border-transparent px-1.5 py-1.5 transition ${
         pickMode
-          ? 'cursor-pointer bg-secondary hover:border-border hover:bg-secondary'
+          ? 'cursor-pointer hover:bg-secondary'
           : backendReady
-          ? 'cursor-grab bg-secondary hover:border-border hover:bg-secondary active:cursor-grabbing'
-          : 'cursor-not-allowed bg-secondary opacity-50'
+          ? 'cursor-grab hover:border-border hover:bg-secondary active:cursor-grabbing'
+          : 'cursor-not-allowed opacity-50'
       }`}
     >
       <div
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded"
-        style={node.solid ? { background: node.color, color: '#ffffff' } : { background: `${node.color}22`, color: node.color }}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
+        style={{ background: node.color, color: '#ffffff' }}
       >
         {renderIcon(node.icon, 'h-3 w-3')}
       </div>
-      <div className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground">
+      <div className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
         {node.label}
       </div>
       <button
@@ -175,17 +175,17 @@ function ToolCard({ tool, onDragStart, onClick }) {
       onDragStart={pickMode ? undefined : onDragStart}
       onClick={pickMode ? onClick : undefined}
       title={tool.description || tool.name}
-      className={`flex w-full items-center gap-1.5 rounded-md border border-transparent bg-secondary px-1.5 py-1.5 transition hover:border-border hover:bg-secondary ${
+      className={`flex w-full items-center gap-2 rounded-md border border-transparent px-1.5 py-1.5 transition hover:border-border hover:bg-secondary ${
         pickMode ? 'cursor-pointer' : 'cursor-grab active:cursor-grabbing'
       }`}
     >
       <div
-        className="flex h-5 w-5 shrink-0 items-center justify-center rounded"
-        style={{ background: `${TOOL_COLOR}22`, color: TOOL_COLOR }}
+        className="flex h-5 w-5 shrink-0 items-center justify-center rounded-md"
+        style={{ background: TOOL_COLOR, color: '#ffffff' }}
       >
         <Wrench className="h-3 w-3" />
       </div>
-      <div className="min-w-0 flex-1 truncate text-[11px] font-medium text-foreground">
+      <div className="min-w-0 flex-1 truncate text-[13px] font-medium text-foreground">
         {tool.name || `工具 ${tool.id}`}
         {tool.enabled === false && (
           <span className="ml-1 text-[10px] text-muted-foreground">（已禁用）</span>
@@ -221,14 +221,13 @@ function TabButton({ active, label, count, onClick }) {
   )
 }
 
-// 分类小标题（Dify 风格：小字灰色 + 数量）
-function CategoryLabel({ label, count }) {
+// 分类小标题（Dify 风格：小字灰色）
+function CategoryLabel({ label }) {
   return (
-    <div className="mb-1 flex items-center justify-between px-0.5">
+    <div className="mb-1 px-0.5">
       <span className="text-[10px] font-semibold uppercase tracking-wide text-muted-foreground">
         {label}
       </span>
-      <span className="text-[10px] tabular-nums text-muted-foreground">{count}</span>
     </div>
   )
 }

@@ -22,7 +22,7 @@ from sqlalchemy.orm import Session
 from typing import Optional, Any
 
 from app.core.tool_runner import clear_tool_cache, run_tool
-from app.core.tool_schema_infer import infer_tool_io
+from app.core.tool_schema_infer import _normalize_param_schema, infer_tool_io
 from app.core.tool_templates import TOOL_TEMPLATES
 from app.core.tool_categories import CATEGORY_TREE, is_leaf_category
 from app.core.tools.catalog import ToolCatalog
@@ -49,7 +49,9 @@ class ToolBase(BaseModel):
 
     name: str = Field(..., description="工具名称，唯一")
     description: str = Field("", description="工具描述（写给 LLM 看，决定何时调用）")
-    parameters_schema: list[dict[str, Any]] | None = Field(None, description="参数 schema 列表")
+    parameters_schema: list[dict[str, Any]] | dict[str, Any] | None = Field(
+        None, description="参数 schema 列表（兼容 JSON Schema 对象格式，入库前统一转数组）"
+    )
     code: str = Field("", description="工具代码，需定义 async def run(**kwargs)（code 类型）")
     enabled: bool = Field(True, description="是否启用")
     status: str = Field("active", description="生命周期状态：draft | active | disabled | deprecated")
@@ -573,7 +575,8 @@ def import_tools(
                 if "description" in raw:
                     existing.description = raw.get("description") or ""
                 if "parameters_schema" in raw:
-                    existing.parameters_schema = raw.get("parameters_schema")
+                    # 双格式兼容：JSON Schema 对象统一归一化成数组后入库
+                    existing.parameters_schema = _normalize_param_schema(raw.get("parameters_schema"))
                 if "code" in raw:
                     existing.code = raw.get("code") or ""
                 if "enabled" in raw:
@@ -597,7 +600,7 @@ def import_tools(
                 tool = Tool(
                     name=name,
                     description=raw.get("description") or "",
-                    parameters_schema=raw.get("parameters_schema"),
+                    parameters_schema=_normalize_param_schema(raw.get("parameters_schema")),
                     code=raw.get("code") or "",
                     enabled=bool(raw.get("enabled", True)),
                     tool_type=tool_type,
@@ -647,7 +650,8 @@ def create_tool(
     tool = Tool(
         name=body.name,
         description=body.description,
-        parameters_schema=body.parameters_schema,
+        # 双格式兼容：请求体可能是 JSON Schema 对象格式，入库前统一转数组
+        parameters_schema=_normalize_param_schema(body.parameters_schema),
         code=body.code,
         enabled=body.enabled,
         status=_normalize_status(body.status),
@@ -726,11 +730,13 @@ def update_tool(
     from app.core.tool_fingerprint import compute_fingerprint
 
     _fingerprint_before = getattr(tool, "fingerprint", None)
+    # 双格式兼容：请求体可能是 JSON Schema 对象格式，统一归一化成数组再比较/落库
+    _params_schema = _normalize_param_schema(body.parameters_schema)
     # 内容是否变化（不含 enabled 开关，避免频繁 toggle 产生无意义快照）
     content_changed = (
         tool.name != body.name
         or (tool.description or "") != (body.description or "")
-        or tool.parameters_schema != body.parameters_schema
+        or tool.parameters_schema != _params_schema
         or (tool.code or "") != (body.code or "")
         or (tool.tool_type or "code") != (body.tool_type or "code")
         or tool.category != new_category
@@ -745,7 +751,7 @@ def update_tool(
         tool.fingerprint = None
     tool.name = body.name
     tool.description = body.description
-    tool.parameters_schema = body.parameters_schema
+    tool.parameters_schema = _params_schema
     tool.code = body.code
     tool.enabled = body.enabled
     tool.status = new_status
@@ -1085,7 +1091,7 @@ def get_inferred_schema(tool_id: int, db: Session = Depends(get_db)) -> dict:
     tool = db.query(Tool).filter(Tool.id == tool_id).first()
     if tool is None:
         raise HTTPException(status_code=404, detail="Tool not found")
-    return infer_tool_io(tool.code or "", tool.parameters_schema)
+    return infer_tool_io(tool.code or "", _normalize_param_schema(tool.parameters_schema))
 
 
 # ============ OpenAPI 导入 ============
@@ -1492,6 +1498,8 @@ def _eval_case_dict(c) -> dict:
 
 def _skeleton_params(schema) -> dict:
     """根据工具参数声明生成骨架用例的入参（只填 required 参数占位值）。"""
+    # parameters_schema 双格式兼容：JSON Schema 对象格式先归一化成平台数组
+    schema = _normalize_param_schema(schema)
     params = {}
     if isinstance(schema, list):
         for p in schema:

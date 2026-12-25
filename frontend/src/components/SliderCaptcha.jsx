@@ -22,88 +22,100 @@ export default function SliderCaptcha({
   const [checking, setChecking] = useState(false) // 松手后预校验请求进行中
   const [tryError, setTryError] = useState('') // 预校验失败提示（未对准等）
   const trackRef = useRef(null)
+  // 拖动状态走 ref：按下同一帧的 pointermove 不能等 React 重渲染，否则滑块会“划不动”
+  const draggingRef = useRef(false)
+  const offsetRef = useRef(0)
+  const checkingRef = useRef(false)
+
+  const applyOffset = useCallback((clientX) => {
+    const rect = trackRef.current?.getBoundingClientRect()
+    if (!rect) return 0
+    const x = Math.max(0, Math.min(BG_WIDTH - sliderSize, clientX - rect.left - sliderSize / 2))
+    offsetRef.current = x
+    setOffset(x)
+    return x
+  }, [sliderSize])
 
   // 换图自动复位：image 变化时清空滑块位置、错误提示与通过态
   useEffect(() => {
+    draggingRef.current = false
+    offsetRef.current = 0
+    checkingRef.current = false
     setOffset(0)
     setDragging(false)
     setChecking(false)
     setTryError('')
   }, [image])
 
-  // 拖动逻辑：pointerdown 记录起点；move/up 挂 window（合成事件与触摸均可靠）
+  // 按下立刻挂 window 监听（不依赖 dragging state / useEffect），拼图区与滑轨共用
   const handlePointerDown = useCallback((e) => {
-    if (verified || disabled || checking) return
+    if (verified || disabled || checkingRef.current) return
+    if (e.button != null && e.button !== 0) return
     e.preventDefault()
-    // pointer capture 把后续事件锁定到轨道元素（真实拖动出轨道不丢事件）；失败不阻塞
-    try { trackRef.current?.setPointerCapture(e.pointerId) } catch { /* 合成事件/老浏览器无 active pointer */ }
+    e.stopPropagation()
+    draggingRef.current = true
     setDragging(true)
     setTryError('')
-  }, [verified, disabled, checking])
+    applyOffset(e.clientX)
 
-  const handlePointerMove = useCallback((e) => {
-    if (!dragging || verified || disabled || checking) return
-    const rect = trackRef.current?.getBoundingClientRect()
-    if (!rect) return
-    // 以滑轨左缘为原点换算目标 x（滑块按钮宽度与拼图块同尺寸）
-    const x = e.clientX - rect.left - sliderSize / 2
-    setOffset(Math.max(0, Math.min(BG_WIDTH - sliderSize, x)))
-  }, [dragging, verified, disabled, checking, sliderSize])
-
-  const handlePointerUp = useCallback(async () => {
-    if (!dragging) return
-    setDragging(false)
-    // 拖动不足 2px 视为误触，自动复位
-    if (offset < 2) {
-      setOffset(0)
-      return
+    const onMove = (ev) => {
+      if (!draggingRef.current) return
+      ev.preventDefault()
+      applyOffset(ev.clientX)
     }
-    if (verified || checking) return
-    const x = Math.round(offset)
-    setChecking(true)
-    try {
-      const res = (await onTry?.(x)) || {}
-      if (res.passed) {
-        setTryError('')
-        onComplete?.(x) // 父组件置 verified=true 并发起登录
+    const onUp = async () => {
+      window.removeEventListener('pointermove', onMove)
+      window.removeEventListener('pointerup', onUp)
+      window.removeEventListener('pointercancel', onUp)
+      if (!draggingRef.current) return
+      draggingRef.current = false
+      setDragging(false)
+      const x = Math.round(offsetRef.current)
+      if (x < 2) {
+        offsetRef.current = 0
+        setOffset(0)
         return
       }
-      // 未通过：复位滑块；验证图已作废时提示换图（onRefresh 会换图并复位）
-      setOffset(0)
-      if (res.expired) {
-        setTryError('验证图已失效，已为您更换，请重新拖动')
-        onRefresh?.()
-      } else {
-        setTryError('未对准缺口，请重新拖动')
+      if (verified || checkingRef.current) return
+      checkingRef.current = true
+      setChecking(true)
+      try {
+        const res = (await onTry?.(x)) || {}
+        if (res.passed) {
+          setTryError('')
+          onComplete?.(x)
+          return
+        }
+        offsetRef.current = 0
+        setOffset(0)
+        if (res.expired) {
+          setTryError('验证图已失效，已为您更换，请重新拖动')
+          onRefresh?.()
+        } else {
+          setTryError('未对准缺口，请重新拖动')
+        }
+      } catch {
+        offsetRef.current = 0
+        setOffset(0)
+        setTryError('校验服务暂时不可用，请重试')
+      } finally {
+        checkingRef.current = false
+        setChecking(false)
       }
-    } catch {
-      setOffset(0)
-      setTryError('校验服务暂时不可用，请重试')
-    } finally {
-      setChecking(false)
     }
-  }, [dragging, offset, verified, checking, onTry, onComplete, onRefresh])
-
-  // 拖动期间全局监听 move/up（合成事件无法 setPointerCapture，挂 window 保证可靠）
-  useEffect(() => {
-    if (!dragging) return undefined
-    const move = (e) => handlePointerMove(e)
-    const done = () => handlePointerUp()
-    window.addEventListener('pointermove', move)
-    window.addEventListener('pointerup', done)
-    window.addEventListener('pointercancel', done)
-    return () => {
-      window.removeEventListener('pointermove', move)
-      window.removeEventListener('pointerup', done)
-      window.removeEventListener('pointercancel', done)
-    }
-  }, [dragging, handlePointerMove, handlePointerUp])
+    window.addEventListener('pointermove', onMove)
+    window.addEventListener('pointerup', onUp)
+    window.addEventListener('pointercancel', onUp)
+  }, [verified, disabled, applyOffset, onTry, onComplete, onRefresh])
 
   return (
     <div className="select-none">
       {/* 拼图区：背景图（含缺口）+ 浮动拼图块 */}
-      <div className="relative w-[300px] overflow-hidden rounded-lg border border-border bg-muted"
-        style={{ height: BG_HEIGHT }}>
+      <div
+        className="relative w-[300px] cursor-grab overflow-hidden rounded-lg border border-border bg-muted active:cursor-grabbing"
+        style={{ height: BG_HEIGHT, touchAction: 'none' }}
+        onPointerDown={handlePointerDown}
+      >
         {image ? (
           <img src={image} alt="验证码背景" draggable={false}
             className="block h-full w-full" style={{ objectFit: 'fill' }} />
@@ -128,14 +140,13 @@ export default function SliderCaptcha({
       {/* 滑轨区 */}
       <div
         ref={trackRef}
-        className={`relative mt-2 h-10 w-[300px] overflow-hidden rounded-lg border transition-colors ${
+        className={`relative mt-2 h-10 w-[300px] cursor-grab overflow-hidden rounded-lg border transition-colors active:cursor-grabbing ${
           verified ? 'border-emerald-500/50 bg-emerald-500/10'
             : tryError ? 'border-destructive/50 bg-destructive/5'
             : dragging ? 'border-primary/60 bg-primary/5' : 'border-border bg-muted'
         }`}
+        style={{ touchAction: 'none' }}
         onPointerDown={handlePointerDown}
-        onPointerMove={handlePointerMove}
-        onPointerUp={handlePointerUp}
       >
         {/* 轨道提示文案 */}
         {!verified && !checking && (

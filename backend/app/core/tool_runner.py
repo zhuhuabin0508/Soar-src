@@ -1892,7 +1892,10 @@ def load_tool_function(tool, enabled_kbs=None, agent_id=None, user_id=None) -> C
         _eg = getattr(tool, "egress_allow", None)
         if _eg:
             cfg_snapshot["_egress_allow"] = list(_eg)
-        schema_snapshot = list(getattr(tool, "parameters_schema", None) or [])
+        # parameters_schema 双格式兼容：JSON Schema 对象格式先归一化成平台数组
+        from app.core.tool_schema_infer import _normalize_param_schema
+
+        schema_snapshot = list(_normalize_param_schema(getattr(tool, "parameters_schema", None)) or [])
 
         async def _http_run(**kwargs):
             # 弹出内部保留的 log_handler kwarg（run_tool 为 HTTP 工具注入），

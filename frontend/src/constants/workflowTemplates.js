@@ -15,8 +15,8 @@ export const WORKFLOW_TEMPLATES = [
         nodes: [
           { id: 'n_alert', type: 'webhook_trigger', position: { x: 80, y: 80 }, data: { label: '接收告警', method: 'POST', body_params: [{ name: 'src_ip', type: 'String', required: true }, { name: 'alert_type', type: 'String', required: true }] } },
           { id: 'n_branch', type: 'condition_branch', position: { x: 400, y: 80 }, data: { label: '高危判断', mode: 'if_else', logic: 'AND', conditions: [{ variable: '${n_alert.payload.alert_type}', operator: 'contains', value: 'brute_force' }] } },
-          { id: 'n_block', type: 'block_ip', position: { x: 720, y: 40 }, data: { label: '封禁源 IP', ip: '${n_alert.payload.src_ip}', duration: 3600 } },
-          { id: 'n_notify', type: 'send_notification', position: { x: 720, y: 200 }, data: { label: '发送通知', channel: 'email', title: '告警处置完成', content: '已封禁 IP: ${n_alert.payload.src_ip}' } },
+          { id: 'n_block', type: 'block_ip', position: { x: 720, y: 40 }, data: { label: '封禁源 IP', target_ip: '${n_alert.payload.src_ip}', value: 1, unit: 'h' } },
+          { id: 'n_notify', type: 'send_notification', position: { x: 720, y: 200 }, data: { label: '发送通知', channel: 'email', smtp_host: '', smtp_port: '', use_ssl: true, smtp_username: '', smtp_password: '', from_email: '', recipients: '', cc: '', subject: '告警处置完成', body: '已封禁 IP: ${n_alert.payload.src_ip}' } },
         ],
         edges: [
           { id: 'e1', source: 'n_alert', target: 'n_branch', animated: true },
@@ -40,7 +40,7 @@ export const WORKFLOW_TEMPLATES = [
           { id: 'n_cron', type: 'schedule_trigger', position: { x: 80, y: 80 }, data: { label: '每日巡检', cron: '0 9 * * *', timezone: 'Asia/Shanghai' } },
           { id: 'n_device', type: 'device_action', position: { x: 400, y: 80 }, data: { label: '采集资产状态', device_id: null, action: 'get_status', parameters: {} } },
           { id: 'n_ai', type: 'ai_agent', position: { x: 720, y: 80 }, data: { label: 'AI 风险分析', agent_id: null, user_prompt: '分析以下资产状态并识别风险: ${n_device.output}', output_variables: [{ name: 'risk_report', description: '风险分析报告' }] } },
-          { id: 'n_notify', type: 'send_notification', position: { x: 1040, y: 80 }, data: { label: '推送报告', channel: 'email', title: '资产巡检报告', content: '${n_ai.risk_report}' } },
+          { id: 'n_notify', type: 'send_notification', position: { x: 1040, y: 80 }, data: { label: '推送报告', channel: 'email', smtp_host: '', smtp_port: '', use_ssl: true, smtp_username: '', smtp_password: '', from_email: '', recipients: '', cc: '', subject: '资产巡检报告', body: '${n_ai.risk_report}' } },
         ],
         edges: [
           { id: 'e1', source: 'n_cron', target: 'n_device', animated: true },
@@ -62,7 +62,7 @@ export const WORKFLOW_TEMPLATES = [
       graph_config: {
         nodes: [
           { id: 'n_manual', type: 'manual_trigger', position: { x: 80, y: 80 }, data: { label: '手动触发', entry_form: [{ name: 'message', type: 'String', required: true }] } },
-          { id: 'n_email', type: 'send_notification', position: { x: 400, y: 40 }, data: { label: '邮件通知', channel: 'email', title: '系统通知', content: '${n_manual.payload.message}' } },
+          { id: 'n_email', type: 'send_notification', position: { x: 400, y: 40 }, data: { label: '邮件通知', channel: 'email', smtp_host: '', smtp_port: '', use_ssl: true, smtp_username: '', smtp_password: '', from_email: '', recipients: '', cc: '', subject: '系统通知', body: '${n_manual.payload.message}' } },
           { id: 'n_webhook', type: 'http_request', position: { x: 400, y: 200 }, data: { label: 'Webhook 推送', method: 'POST', url: 'https://example.com/notify', body: '{"message": "${n_manual.payload.message}"}' } },
         ],
         edges: [
@@ -117,13 +117,13 @@ export function generateWorkflowSkeletonFromText(text) {
   }
   add('n_agent', 'ai_agent', 'AI 研判', {
     agent_id: null,
-    user_prompt: '请根据告警研判源 IP：{{payload.src_ip}}',
+    user_prompt: '请根据告警研判源 IP：${payload.src_ip}',
   })
   if (hasBan) {
-    add('n_block', 'block_ip', '封禁 IP', { ip: '{{payload.src_ip}}', duration: 86400 })
+    add('n_block', 'block_ip', '封禁 IP', { target_ip: '${payload.src_ip}', value: 24, unit: 'h' })
   }
   if (hasNotify) {
-    add('n_notify', 'send_notification', '发送通知', { channel: 'email', title: '处置完成', content: '工作流已执行' })
+    add('n_notify', 'send_notification', '发送通知', { channel: 'email', smtp_host: '', smtp_port: '', use_ssl: true, smtp_username: '', smtp_password: '', from_email: '', recipients: '', cc: '', subject: '处置完成', body: '工作流已执行' })
   }
   return { name, graph_config: { nodes, edges, variables: [] } }
 }

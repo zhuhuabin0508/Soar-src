@@ -20,6 +20,7 @@ from dataclasses import dataclass
 from datetime import datetime
 from typing import Any, Awaitable, Callable
 
+from app.core.tool_schema_infer import _normalize_param_schema
 from app.report.errors import (
     SRC_AUTH,
     SRC_HTTP_4XX,
@@ -216,7 +217,8 @@ class HttpToolFetcher:
             if tool.tool_type != "http":
                 raise ReportError(SRC_INVALID, f"工具不是 HTTP 类型: {tool.name}")
             http_config = tool.http_config or {}
-            schema = tool.parameters_schema or []
+            # parameters_schema 双格式兼容：JSON Schema 对象格式先归一化成平台数组
+            schema = _normalize_param_schema(tool.parameters_schema) or []
         finally:
             db.close()
 

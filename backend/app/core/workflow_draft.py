@@ -48,7 +48,15 @@ def generate_workflow_skeleton_from_text(text: str) -> dict[str, Any]:
     if has_notify:
         add("n_notify", "send_notification", "发送通知", {
             "channel": "email",
-            "title": "处置完成",
-            "content": "工作流已执行",
+            "smtp_host": "",
+            "smtp_port": "",
+            "use_ssl": True,
+            "smtp_username": "",
+            "smtp_password": "",
+            "from_email": "",
+            "recipients": "",
+            "cc": "",
+            "subject": "处置完成",
+            "body": "工作流已执行",
         })
     return {"name": name, "graph_config": {"nodes": nodes, "edges": edges, "variables": []}}

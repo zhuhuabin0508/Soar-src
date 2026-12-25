@@ -377,6 +377,14 @@ async def _drive_iteration(
     except (TypeError, ValueError):
         parallel = 1
     parallel = max(parallel, 1)
+    # Worker/beat 连接池很小（compose 里 2~3）。Dify 导入常用 parallel_nums=10，
+    # 每轮工具再开 Session，会打满 QueuePool。按本进程池大小封顶，给写 traces 留 1 条。
+    try:
+        from app.config import settings
+        pool_cap = max(1, int(settings.DB_POOL_SIZE or 1))
+        parallel = min(parallel, pool_cap)
+    except Exception:  # noqa: BLE001
+        pass
 
     def collect(val: Any) -> None:
         if node_data.get("flatten_output") and isinstance(val, list):
