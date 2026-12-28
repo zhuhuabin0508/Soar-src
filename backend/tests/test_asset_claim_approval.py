@@ -574,3 +574,65 @@ def test_mac_select_saves_mac_even_when_pool_sync_fails(monkeypatch):
     assert saved.mac == "AA:BB:CC:DD:EE:31"
 
 
+def test_claim_saves_config_before_inbound_review():
+    # 认领人先填归属单位、负责人、类型和备注，提交后才进入入库确认
+    _DB.add(User(id=8, username="owner", display_name="张三", password_hash="x",
+                 role="analyst", is_active=True, org_node_id=_DEPT, data_scope_all=False))
+    _DB.commit()
+    key = _host("QT", "qt-claim-cfg", "10.0.8.8", "AA:BB:CC:DD:EE:88")
+    result = asset_v7.claim_discovery(
+        ClaimIn(
+            discovery_key=key,
+            org_node_id=_DEPT,
+            owner_user_id=8,
+            category_l1="NETWORK",
+            category_l2="交换机",
+            remark="机房交换机",
+        ),
+        db=_DB,
+        current=CLAIMER,
+    )
+    asset = _DB.query(DepartmentAsset).filter_by(asset_code=result["asset_code"]).one()
+    assert asset.lifecycle_status == "PENDING_INBOUND"
+    assert asset.org_node_id == _DEPT
+    assert asset.category_l1 == "NETWORK"
+    assert asset.category_l2 == "交换机"
+    assert asset.app_ops_owner == "张三"
+    assert asset.remark == "机房交换机"
+    assert _DB.query(AssetLifecycleOrder).filter_by(order_no=result["order_no"]).one().status == "PENDING"
+
+
+def test_claim_rejects_owner_outside_selected_org():
+    _DB.add(User(id=9, username="other-owner", display_name="李四", password_hash="x",
+                 role="analyst", is_active=True, org_node_id=_OTHER_DEPT, data_scope_all=False))
+    _DB.commit()
+    key = _host("QT", "qt-claim-owner", "10.0.8.9", "AA:BB:CC:DD:EE:89")
+    with pytest.raises(HTTPException) as exc:
+        asset_v7.claim_discovery(
+            ClaimIn(discovery_key=key, org_node_id=_DEPT, owner_user_id=9, category_l1="NETWORK", category_l2="交换机"),
+            db=_DB,
+            current=CLAIMER,
+        )
+    assert exc.value.status_code == 422
+
+
+def test_claim_cannot_change_vdc_department():
+    # 网段已经给出部门时，认领不能改成别的单位，否则审批后对不上部门 + IP
+    _vdc("10.0.8.0/24", _DEPT)
+    key = _host("QT", "qt-claim-vdc", "10.0.8.10", "AA:BB:CC:DD:EE:8A")
+    with pytest.raises(HTTPException) as exc:
+        asset_v7.claim_discovery(
+            ClaimIn(discovery_key=key, org_node_id=_OTHER_DEPT, category_l1="NETWORK", category_l2="交换机"),
+            db=_DB,
+            current=CLAIMER,
+        )
+    assert exc.value.status_code == 422
+    result = asset_v7.claim_discovery(
+        ClaimIn(discovery_key=key, org_node_id=_DEPT, category_l1="NETWORK", category_l2="交换机"),
+        db=_DB,
+        current=CLAIMER,
+    )
+    asset = _DB.query(DepartmentAsset).filter_by(asset_code=result["asset_code"]).one()
+    assert asset.org_node_id == _DEPT
+
+

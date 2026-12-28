@@ -66,11 +66,12 @@ export const assetV7Api = {
 
   // 发现认领
   discoveryPool: (params) => request(`/asset/v7/discovery/pool${buildQuery(params)}`),
-  claim: (discoveryKey) =>
+  claim: (body) =>
     request('/asset/v7/discovery/claim', {
       method: 'POST',
-      body: { discovery_key: discoveryKey },
+      body: typeof body === 'string' ? { discovery_key: body } : body,
     }),
+  orgUsers: (orgNodeId) => request(`/asset/v7/org-users?org_node_id=${orgNodeId}`),
   unclaim: (discoveryKey) =>
     request('/asset/v7/discovery/unclaim', {
       method: 'POST',

@@ -23,7 +23,7 @@ from sqlalchemy.orm import Session
 
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context
-from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
+from app.core.data_scope import assert_in_scope, expand_descendants, org_name_map, resolve_org_scope
 from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
@@ -1176,6 +1176,40 @@ def org_options(
         "items": [
             {"id": node.id, "parent_id": node.parent_id, "name": node.name, "code": node.code}
             for node in nodes
+        ]
+    }
+
+
+@router.get("/org-users", dependencies=[Depends(require_permission("asset_list", "view"))])
+def org_users(
+    org_node_id: int = Query(..., ge=1),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """所选单位及其下级单位里的在职人员，供认领时选择责任负责人。"""
+    scope = resolve_org_scope(db, current)
+    if not assert_in_scope(org_node_id, scope):
+        raise HTTPException(status_code=404, detail="单位不存在")
+    node = db.query(OrgNode).filter(OrgNode.id == org_node_id, OrgNode.status == "active").first()
+    if node is None:
+        raise HTTPException(status_code=404, detail="单位不存在")
+    node_ids = expand_descendants(db, [org_node_id])
+    if not scope.all:
+        node_ids = {nid for nid in node_ids if nid in scope.node_ids}
+    users = (
+        db.query(User)
+        .filter(User.is_active.is_(True), User.org_node_id.in_(node_ids or [-1]))
+        .order_by(User.display_name, User.username, User.id)
+        .all()
+    )
+    return {
+        "items": [
+            {
+                "id": user.id,
+                "name": (user.display_name or user.username or "").strip() or user.username,
+                "org_node_id": user.org_node_id,
+            }
+            for user in users
         ]
     }
 

@@ -56,7 +56,7 @@ from app.core.asset_pool_status import (
 
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context, resolve_write_org_node
-from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
+from app.core.data_scope import assert_in_scope, expand_descendants, org_name_map, resolve_org_scope
 from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
@@ -1437,6 +1437,12 @@ class RelationIn(BaseModel):
 class ClaimIn(BaseModel):
     discovery_key: str = Field(..., max_length=128)
     version: int | None = None
+    # 认领配置：页面提交时带上；测试和旧调用可以不传，仍按 VDC 部门和来源类型开单
+    org_node_id: int | None = None
+    owner_user_id: int | None = None
+    category_l1: str | None = Field(None, max_length=32)
+    category_l2: str | None = Field(None, max_length=64)
+    remark: str | None = Field(None, max_length=500)
 
 
 class BatchMarkIn(BaseModel):
@@ -2835,23 +2841,68 @@ def _claim_pool_record(db: Session, discovery_key: str) -> dict | None:
             "host_name": row.asset_name or "", "asset_type": row.asset_type or ""}
 
 
+def _claim_owner_name(db: Session, org_node_id: int, owner_user_id: int) -> str:
+    """责任负责人必须是所选单位或其下级单位的在职人员。"""
+    owner = db.query(User).filter(User.id == owner_user_id, User.is_active.is_(True)).first()
+    if owner is None or owner.org_node_id is None:
+        raise _err(422, "责任负责人不在所选单位下，请重新选择")
+    allowed = expand_descendants(db, [org_node_id])
+    if int(owner.org_node_id) not in allowed:
+        raise _err(422, "责任负责人不在所选单位下，请重新选择")
+    return ((owner.display_name or owner.username or "").strip() or owner.username)[:128]
+
+
 def _open_claim_order(
     db: Session, mark: AssetDiscoveryMark, record: dict, current: User,
+    body: ClaimIn | None = None,
 ) -> tuple[DepartmentAsset, AssetLifecycleOrder]:
     """认领后开一张入库单：建一条待审批的占位记录，审批通过后才写入或补全总览。
 
     占位记录不算总览数据（待入库状态）。总览里已有同一匹配键、MAC 相同的记录时
     （补 IPv6 的情况），占位记录的 MAC 留空，避免和那条记录撞唯一键。
+    认领人填写的归属单位、类型、负责人和备注写进这条占位记录。
     """
     ip = record["ip"]
     mac = clean_mac(record["mac"])
     result = classify_pool_record(db, ip=ip, mac=record["mac"], ipv6=record["ipv6"])
     if result["kind"] == KIND_DONE:
         raise _err(409, "这条记录已经和总览对齐，不需要认领")
-    dept_id = result["dept_id"]
+    vdc_dept_id = result["dept_id"]
     placeholder_mac = "" if result["kind"] == "FILL_IPV6" else mac
-    if dept_id is not None and not assert_in_scope(dept_id, resolve_org_scope(db, current)):
+    scope = resolve_org_scope(db, current)
+    if vdc_dept_id is not None and not assert_in_scope(vdc_dept_id, scope):
         raise _err(403, "该记录归属的部门不在你的数据范围内，不能认领")
+
+    chosen_org = body.org_node_id if body is not None else None
+    dept_id = vdc_dept_id
+    if vdc_dept_id is not None:
+        # 网段已经给出部门时，匹配键就是这个部门 + IP，认领不能改成别的单位
+        if chosen_org is not None and int(chosen_org) != int(vdc_dept_id):
+            raise _err(422, "该 IP 的归属单位已由网段确定，请按网段单位认领")
+    elif chosen_org is not None:
+        dept_id = resolve_write_org_node(db, current, chosen_org, resource_label="资产")
+        node = db.query(OrgNode).filter(OrgNode.id == dept_id).first()
+        if node is None or node.status != "active":
+            raise _err(422, "所属单位已失效，请重新选择")
+
+    category_l1 = "TERMINAL" if record["asset_type"] == "terminal" else "UNKNOWN"
+    category_l2 = None
+    owner_name = None
+    remark = f"认领待审批：来源记录 {mark.discovery_key}"
+    if body is not None and body.category_l1:
+        code = _category_code(body.category_l1)
+        if code not in CATEGORY_LABELS or code == "SERVER_LEGACY":
+            raise _err(422, "资产类别不合法")
+        category_l1 = code
+    if body is not None and body.category_l2:
+        category_l2 = _clean(body.category_l2)
+    if body is not None and body.owner_user_id is not None:
+        if dept_id is None:
+            raise _err(422, "请先选择归属单位")
+        owner_name = _claim_owner_name(db, dept_id, body.owner_user_id)
+    if body is not None and body.remark:
+        remark = body.remark.strip()[:500] or remark
+
     # 同一匹配键下已经有相同的 IP+MAC 记录在审批中：不重复开单
     pending = (
         db.query(DepartmentAsset)
@@ -2879,15 +2930,17 @@ def _open_claim_order(
         asset_name=(record["host_name"] or ip)[:64],
         ip=ip,
         mac=placeholder_mac or None,
-        # 归属部门：VDC 反查给出的部门；给不出就空着，不猜
+        # 认领人选定的归属单位优先；没选时用 VDC 反查部门，给不出就空着
         org_node_id=dept_id,
-        category_l1="TERMINAL" if record["asset_type"] == "terminal" else "UNKNOWN",
+        category_l1=category_l1,
+        category_l2=category_l2,
+        app_ops_owner=owner_name,
         deploy_env="PROD",
         lifecycle_status="PENDING_INBOUND",
         review_status="PENDING",
         inbound_mode="CLAIM",
         claim_id=mark.id,
-        remark=f"认领待审批：来源记录 {mark.discovery_key}",
+        remark=remark,
         layer_business=False,
         version=1,
         created_by=current.id,
@@ -2915,7 +2968,7 @@ def claim_discovery(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> dict:
-    """认领一条发现记录：标记为已认领，并开一张入库单进入入库确认。
+    """认领一条发现记录：写入认领配置后开一张入库单，进入入库确认。
 
     审批通过之前不写总览、不补 MAC、不补 IPv6。标记行不存在时按发现键 upsert 创建。
     """
@@ -2939,7 +2992,7 @@ def claim_discovery(
     if record is None:
         raise _err(404, "这条发现记录已不在待认领池里，请刷新")
     try:
-        asset, order = _open_claim_order(db, mark, record, current)
+        asset, order = _open_claim_order(db, mark, record, current, body)
         mark.claim_status = "CLAIMED"
         mark.claimed_by = current.id
         mark.claimed_at = beijing_now()
@@ -2961,7 +3014,7 @@ def claim_discovery(
         _audit(db, current, "update", "asset_discovery_mark", mark.discovery_key,
                {"claim": "CLAIMED", "order_no": order.order_no})
         db.commit()
-    except ApiError:
+    except HTTPException:
         db.rollback()
         raise
     except ValueError as exc:
@@ -3140,6 +3193,9 @@ def _serialize_order(order: AssetLifecycleOrder, asset: DepartmentAsset, org_nam
         "ip": asset.ip,
         "category_l1": asset.category_l1,
         "category_l1_name": _category_name(asset.category_l1),
+        "category_l2": asset.category_l2 or "",
+        "owner": asset.app_ops_owner or "",
+        "remark": asset.remark or "",
         "org_node_id": asset.org_node_id,
         "org_name": org_names.get(int(asset.org_node_id)) if asset.org_node_id else None,
         "inbound_mode": asset.inbound_mode,
@@ -3274,6 +3330,7 @@ def _apply_claim_approval(
         if ipv6 and not (asset.ipv6 or ""):
             changes.append(("ipv6", asset.ipv6, ipv6))
             asset.ipv6 = ipv6
+        # 网段给出部门时写回该部门，保证之后仍按部门 + IP 对上；网段给不出时保留认领人选的单位
         if dept_id is not None and asset.org_node_id != dept_id:
             changes.append(("org_node_id", asset.org_node_id, dept_id))
             asset.org_node_id = dept_id
@@ -3285,7 +3342,10 @@ def _apply_claim_approval(
             )
         return {"target": asset, "merged": False, "claim": True}
 
-    # 合并进原行：先删掉占位记录和它的入库单，再改原行，避免唯一键冲突
+    # 合并进原行：认领时补上的类型、负责人，原行为空时带过去；先删占位记录再改原行，避免唯一键冲突
+    claim_category = asset.category_l1
+    claim_subtype = asset.category_l2
+    claim_owner = asset.app_ops_owner
     db.query(AssetSystemRel).filter(AssetSystemRel.asset_id == asset.id).delete()
     db.query(AssetTagRel).filter(AssetTagRel.asset_id == asset.id).delete()
     from app.models.asset_v7 import AssetApiEndpoint
@@ -3307,6 +3367,15 @@ def _apply_claim_approval(
     if ipv6 and not (target.ipv6 or ""):
         changes.append(("ipv6", target.ipv6, ipv6))
         target.ipv6 = ipv6
+    if claim_category and claim_category != "UNKNOWN" and (not target.category_l1 or target.category_l1 == "UNKNOWN"):
+        changes.append(("category_l1", target.category_l1, claim_category))
+        target.category_l1 = claim_category
+    if claim_subtype and not (target.category_l2 or ""):
+        changes.append(("category_l2", target.category_l2, claim_subtype))
+        target.category_l2 = claim_subtype
+    if claim_owner and not (target.app_ops_owner or ""):
+        changes.append(("app_ops_owner", target.app_ops_owner, claim_owner))
+        target.app_ops_owner = claim_owner
     for field, before, after in changes:
         _write_change(
             db, entity_type="ASSET", entity_id=target.id, asset_id=target.id,

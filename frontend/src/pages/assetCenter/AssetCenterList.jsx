@@ -6,6 +6,7 @@ import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
+import ClaimConfigDrawer from './ClaimConfigDrawer'
 import {
   Badge, Card, CompactSelect, DataTable, ErrorState, PageContainer, PageHeader, Pagination, SearchInput,
 } from '../../components/ui'
@@ -59,6 +60,7 @@ export default function AssetCenterList() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showMore, setShowMore] = useState(false)
+  const [claimRow, setClaimRow] = useState(null)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -94,20 +96,11 @@ export default function AssetCenterList() {
       .catch(() => setOrgOptions([]))
   }, [])
 
-  const claim = useCallback(async (row) => {
+  const claim = useCallback((row) => {
     if (!canEdit || !row) return
-    setBusyKey(row.discovery_key)
-    try {
-      // 认领后直接开入库单，进入入库确认；审批通过后才写入或补全总览
-      const res = await assetV7Api.claim(row.discovery_key)
-      toast.success(`已认领，进入入库确认（${res.order_no || ''}）`)
-      load()
-    } catch (e) {
-      toast.error(e.message || '认领失败')
-    } finally {
-      setBusyKey('')
-    }
-  }, [canEdit, load])
+    // 先打开认领配置，填完归属单位、负责人、类型后再提交入库确认
+    setClaimRow(row)
+  }, [canEdit])
 
   const register = useCallback(async (row) => {
     if (!canEdit || !row) return
@@ -297,7 +290,7 @@ export default function AssetCenterList() {
     <PageContainer>
       <PageHeader
         title="待认领资产"
-        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 与总览对齐的显示入库，其余认领后进入入库确认</span>}
+        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 认领时先补归属单位、负责人和类型，提交后进入入库确认</span>}
         actions={
           <>
             {canEdit && (
@@ -424,6 +417,16 @@ export default function AssetCenterList() {
         total={total}
         onPageChange={setPage}
         onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
+      />
+      <ClaimConfigDrawer
+        open={Boolean(claimRow)}
+        row={claimRow}
+        orgOptions={orgOptions}
+        onClose={() => setClaimRow(null)}
+        onSubmitted={() => {
+          setClaimRow(null)
+          load()
+        }}
       />
     </PageContainer>
   )
