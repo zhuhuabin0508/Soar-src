@@ -387,7 +387,6 @@ export const nodeCatalog = [
       body_form: [],
       timeout: 30,
       retry: 0,
-      response_format: 'json',
       // 超时拆分（0 = 用总超时 timeout）与 SSL 校验开关
       timeout_connect: 0,
       timeout_read: 0,
@@ -475,7 +474,7 @@ export const nodeCatalog = [
     icon: 'FileText',
     color: '#ea580c',
     category: 'human',
-    description: '生成工单记录（占位工单 ID），并输出标题/优先级/处理人等工单信息',
+    description: '向工单系统创建工单。尚未对接，运行会失败，不会生成占位工单号',
     defaultData: {
       label: '',
       description: '',

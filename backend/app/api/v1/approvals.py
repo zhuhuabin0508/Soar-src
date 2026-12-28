@@ -337,23 +337,20 @@ def approve_execution(
     redis_client.lpush(f"approval:{execution_id}", "approve")
     logger.info("approve 信号已写入: approval:%s", execution_id)
 
-    # P5-修复：worker 侧不再无限阻塞等待（brpop 超时即释放槽位），
-    # 审批通过后必须重新拉起执行任务，run_workflow 会检测
-    # waiting_for_approval + result.context 从断点恢复（不重放已执行节点）。
+    # P0-修复：审批通过后改走新引擎断点续跑（run_state.resume），
+    # 不再派发老引擎 execute_workflow——不重放已执行节点、不重复建审批单。
     try:
-        from app.tasks.workflow_tasks import execute_workflow
+        from app.tasks.workflow_tasks import run_workflow_task
 
-        wf = execution.workflow
-        saved = execution.result or {}
-        payload = (saved.get("context") or {}).get("payload", {})
-        # ⑤：优先用执行时保存的图快照，避免等待审批期间流程被改后跑错版本
-        graph = saved.get("graph_config") or (wf.graph_config if wf is not None else None)
-        if graph is not None and execution.workflow_id is not None:
-            execute_workflow.delay(
-                execution.workflow_id, payload, graph, execution.id
+        if execution.workflow_id is not None:
+            run_workflow_task.delay(
+                execution.id,
+                trigger_type="approval_resume",
+                resume=True,
+                resume_signal="approve",
             )
             logger.info(
-                "审批通过，已重新拉起工作流: execution_id=%s, workflow_id=%s",
+                "审批通过，已按断点续跑重新拉起工作流（新引擎）: execution_id=%s, workflow_id=%s",
                 execution_id,
                 execution.workflow_id,
             )

@@ -143,42 +143,6 @@ export function TextArea({ label, value, onChange, rows = 4, placeholder, hint, 
   )
 }
 
-// label 行右侧带按钮的通用容器（单行输入 + 变量按钮用）
-// children 传入不含 label 的控件（如 TextInput 不传 label），label 由本组件渲染
-export function FieldWithPicker({ label, hint, children, picker }) {
-  return (
-    <div>
-      <div className="mb-1 flex items-center gap-1.5">
-        <LabelWithTip label={label} hint={hint} />
-        {picker && <div className="ml-auto">{picker}</div>}
-      </div>
-      {children}
-    </div>
-  )
-}
-
-// 带右上角变量按钮的多行文本（提示词模板用）
-// picker: 右侧按钮 ReactNode（如变量引用选择器），与 label 同行、靠右对齐
-export function PromptTextArea({ label, value, onChange, rows = 4, placeholder, hint, picker }) {
-  const len = (value ?? '').length
-  return (
-    <div>
-      <div className="mb-1 flex items-center gap-1.5">
-        <LabelWithTip label={label} hint={hint} />
-        {picker && <div className="ml-auto">{picker}</div>}
-      </div>
-      <textarea
-        className={textareaCls}
-        rows={rows}
-        placeholder={placeholder}
-        value={value ?? ''}
-        onChange={(e) => onChange(e.target.value)}
-      />
-      <div className="mt-1 text-right text-[11px] text-muted-foreground">{len} 字符</div>
-    </div>
-  )
-}
-
 // 复选框行
 export function CheckRow({ label, checked, onChange, hint }) {
   return (

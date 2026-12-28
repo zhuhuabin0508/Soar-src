@@ -15,12 +15,13 @@ class WorkflowBase(BaseModel):
 class WorkflowCreate(WorkflowBase):
     """创建 Workflow 的请求体。"""
 
-    enabled: bool = Field(True, description="是否启用（禁用后 webhook 触发返回 404）")
+    # 新建默认草稿未启用：需显式发布（status=published）+ 启用后才可被触发
+    enabled: bool = Field(False, description="是否启用（禁用后 webhook 触发返回 404）")
     trigger_type: str = Field("webhook", description="触发方式：webhook / schedule / event / manual")
     category: Optional[str] = Field(None, description="业务场景分类")
     tags: Optional[list[str]] = Field(None, description="自定义标签数组")
     favorite: bool = Field(False, description="是否收藏常用工作流")
-    status: str = Field("published", description="生命周期状态：draft / published / disabled")
+    status: str = Field("draft", description="生命周期状态：draft / published / disabled")
     description: Optional[str] = Field(None, description="工作流描述/说明")
 
 

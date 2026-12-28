@@ -18,7 +18,7 @@ from app.core.dag import find_next_nodes
 from app.core.redis_client import get_redis
 from app.database import SessionLocal
 from app.devices.firewall import block_ip_on_firewall
-from app.models import Execution, ExecutionLog, ExecutionTrace
+from app.models import Execution, ExecutionLog, ExecutionTrace, Workflow
 
 logger = logging.getLogger(__name__)
 
@@ -65,6 +65,15 @@ def execute_workflow(
     execution_id: Optional[int] = None,
 ) -> dict:
     """异步执行工作流（支持条件路由 / AI 决策 / 封禁 / 人工审批）。
+
+    .. deprecated:: DEPRECATED（2026-12-28 工作流引擎统一）
+        老引擎。webhook / 审批续跑 / 审批超时三条触发链已全部改走
+        ``app.core.workflow_runner.run_workflow``（经 ``run_workflow_task``），
+        本函数与 ``_execute_node`` **不在任何触发链中使用**。
+        - 新代码禁止调用本函数 / 本模块的 ``_execute_node``，请改用新引擎。
+        - 其中 http_request / send_notification 历史上是 mock 占位（假 200 / 假 sent），
+          现已改为直接返回 error 字典，防止将来被误用时静默假成功。
+        保留仅为历史执行记录排查参考，后续可整体删除。
 
     Args:
         workflow_id: 工作流 ID。
@@ -305,8 +314,20 @@ def execute_workflow(
                     node_type, node_data, context, payload, log=log,
                     execution_id=execution_id,
                 )
-                logger.info("节点执行成功: id=%s, output=%s", node_id, output)
-                log(node_id, "info", f"节点执行成功: {output}")
+                # 老引擎节点失败时返回 error 字典，不能再记成功
+                if isinstance(output, dict) and output.get("error") not in (None, ""):
+                    exec_ok = False
+                    node_error = str(output.get("error"))
+                    logger.error("节点执行失败: id=%s, error=%s", node_id, node_error)
+                    log(node_id, "error", f"节点执行失败: {node_error}")
+                    if trace is not None:
+                        trace.status = "failed"
+                        trace.output = output
+                        trace.finished_at = beijing_now()
+                        db.commit()
+                else:
+                    logger.info("节点执行成功: id=%s, output=%s", node_id, output)
+                    log(node_id, "info", f"节点执行成功: {output}")
             except Exception as exc:
                 exec_ok = False
                 node_error = str(exc)
@@ -458,6 +479,135 @@ def execute_workflow(
         db.close()
 
 
+@celery_app.task(name="run_workflow_task", soft_time_limit=600, time_limit=660)
+def run_workflow_task(
+    execution_id: int,
+    payload: Optional[dict] = None,
+    trigger_type: str = "webhook",
+    resume: bool = False,
+    resume_signal: Optional[str] = None,
+) -> dict:
+    """新引擎执行任务（``core.workflow_runner.run_workflow``）。
+
+    webhook 触发、审批通过续跑、审批超时自动处理三条触发链统一走本任务，
+    与「测试运行 / 定时触发」同一条执行链路：失败判定、断点续跑（run_state）、
+    容器子图行为完全一致。老引擎 ``execute_workflow`` 仅保留作历史执行记录兼容，
+    不再被任何触发链调用。
+
+    Args:
+        execution_id: 关联的 Execution 记录 ID。
+        payload: 触发 payload；None 时（审批续跑）从 result.context.payload 取。
+        trigger_type: 触发类型标记（webhook / approval_resume / approval_timeout）。
+        resume: 是否断点续跑（按 run_state.completed 跳过已完成节点）。
+        resume_signal: 审批续跑信号（approve / continue / reject）。
+
+    Returns:
+        ``{"execution_id", "status"}`` 或 ``{"error": ...}``。
+    """
+    import asyncio
+
+    from app.core.security import decrypt_env_value
+    from app.core.workflow_runner import run_workflow
+
+    db = SessionLocal()
+    try:
+        ex = db.query(Execution).filter(Execution.id == execution_id).first()
+        if ex is None:
+            logger.warning("run_workflow_task: execution 不存在 id=%s", execution_id)
+            return {"error": "execution not found"}
+
+        prev_result = ex.result if isinstance(ex.result, dict) else {}
+        wf_id = ex.workflow_id
+
+        # 图来源：优先用执行时保存的图快照（审批恢复按快照跑，防等待期间流程被改）
+        graph = prev_result.get("graph_config")
+        if not isinstance(graph, dict) or not graph.get("nodes"):
+            wf = db.query(Workflow).filter(Workflow.id == wf_id).first()
+            if wf is None:
+                ex.status = "failed"
+                ex.result = {**prev_result, "error": "workflow not found"}
+                ex.finished_at = beijing_now()
+                db.commit()
+                return {"error": "workflow not found"}
+            graph = wf.graph_config
+        if not isinstance(graph, dict):
+            graph = {"nodes": [], "edges": []}
+
+        if payload is None:
+            payload = (prev_result.get("context") or {}).get("payload") or {}
+
+        ex.status = "running"
+        db.commit()
+
+        # 环境变量解密注入 ctx.env（供节点参数 ${env.名称} 引用）
+        env_vars_plain: dict[str, str] = {}
+        try:
+            wf_row = db.query(Workflow).filter(Workflow.id == wf_id).first()
+            for v in (getattr(wf_row, "env_vars", None) or []):
+                if isinstance(v, dict) and v.get("name"):
+                    env_vars_plain[v["name"]] = decrypt_env_value(v.get("value") or "")
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("加载环境变量失败（忽略继续）: %s", exc)
+
+        try:
+            result = asyncio.run(run_workflow(
+                graph_config=graph,
+                payload=payload,
+                trigger_type=trigger_type,
+                execution_id=execution_id,
+                workflow_id=wf_id,
+                env_vars=env_vars_plain,
+                resume=resume,
+                resume_signal=resume_signal,
+            ))
+        except Exception as exc:  # noqa: BLE001
+            logger.exception("工作流执行异常: execution_id=%s", execution_id)
+            db.refresh(ex)
+            prev = dict(ex.result) if isinstance(ex.result, dict) else {}
+            ex.status = "failed"
+            ex.result = {**prev, "error": str(exc)}
+            ex.finished_at = beijing_now()
+            db.commit()
+            return {"error": str(exc)}
+
+        status = result.get("status", "success")
+        for trace in result.get("traces", []) or []:
+            db.add(ExecutionTrace(
+                execution_id=execution_id,
+                node_id=trace.get("node_id"),
+                node_type=trace.get("node_type"),
+                input=trace.get("input"),
+                output=trace.get("output"),
+                status=trace.get("status", "success"),
+            ))
+        for entry in result.get("logs", []) or []:
+            db.add(ExecutionLog(
+                execution_id=execution_id,
+                node_id=entry.get("node_id"),
+                level=entry.get("level", "info"),
+                message=entry.get("message", ""),
+            ))
+
+        # 运行期间 run_workflow 已把 run_state / 审批工单信息写进 result，
+        # 重新读再合并，别覆盖丢失（outcome/handled_by/review_meta/graph_config）
+        db.refresh(ex)
+        prev = dict(ex.result) if isinstance(ex.result, dict) else {}
+        final_result = {
+            **prev,
+            "context": result.get("ctx", {}),
+            "outputs": result.get("outputs", {}) or {},
+        }
+        ex.status = status
+        ex.result = final_result
+        if status != "waiting_for_approval":
+            ex.finished_at = beijing_now()
+        db.commit()
+        logger.info("工作流执行完成: execution_id=%s, status=%s", execution_id, status)
+        return {"execution_id": execution_id, "status": status}
+    finally:
+        db.close()
+
+
 def _execute_node(
     node_type: str,
     node_data: dict,
@@ -467,6 +617,12 @@ def _execute_node(
     execution_id: Optional[int] = None,
 ) -> dict:
     """根据节点类型执行对应逻辑并返回输出。
+
+    .. deprecated:: DEPRECATED（2026-12-28）
+        老引擎节点执行器，仅被同文件已废弃的 ``execute_workflow`` 调用。
+        新代码请使用 ``app.core.node_executors.execute_node`` + 新引擎
+        ``run_workflow``。http_request / send_notification 的 mock 分支
+        已改为返回 error 字典。
 
     Args:
         node_type: 节点类型。
@@ -495,10 +651,16 @@ def _execute_node(
         return {"received": True, "alert_data": payload}
 
     if node_type == "http_request":
-        url = node_data.get("url", "mock://request")
-        logger.info("http_request: mock 请求 url=%s", url)
-        _emit("info", f"http_request: mock 请求 url={url}")
-        return {"status_code": 200, "body": "ok", "url": url}
+        # DEPRECATED 老引擎：历史上这里是 mock 假 200。新引擎已接管（真实请求），
+        # 此处改为直接报错，防止老引擎被误用时静默假成功。
+        url = node_data.get("url", "")
+        logger.error("http_request: 老引擎已废弃（mock 分支移除），url=%s", url)
+        _emit("error", "http_request: 老引擎已废弃，请使用新引擎（run_workflow）")
+        return {
+            "error": "老引擎 execute_workflow 已废弃：http_request 不再提供 mock 假成功，"
+            "请走新引擎 app.core.workflow_runner.run_workflow",
+            "status": None,
+        }
 
     if node_type == "ai_agent":
         logger.info("ai_agent: 调用 AI 决策, payload=%s", payload)
@@ -561,9 +723,16 @@ def _execute_node(
         return result
 
     if node_type == "send_notification":
-        logger.info("send_notification: mock 发送通知")
-        _emit("info", "send_notification: mock 发送通知")
-        return {"sent": True, "channel": node_data.get("channel", "email")}
+        # DEPRECATED 老引擎：历史上这里是 mock 假 sent。新引擎已接管（真实发送），
+        # 此处改为直接报错，防止老引擎被误用时静默假成功。
+        logger.error("send_notification: 老引擎已废弃（mock 分支移除）")
+        _emit("error", "send_notification: 老引擎已废弃，请使用新引擎（run_workflow）")
+        return {
+            "sent": False,
+            "error": "老引擎 execute_workflow 已废弃：send_notification 不再提供 mock 假发送，"
+            "请走新引擎 app.core.workflow_runner.run_workflow",
+            "channel": node_data.get("channel", "email"),
+        }
 
     if node_type == "end":
         logger.info("end: 工作流结束节点")
@@ -591,9 +760,12 @@ def _execute_node(
 
         return asyncio.run(_run_human_review())
 
-    logger.warning("未知节点类型，返回默认结果: type=%s", node_type)
-    _emit("warning", f"未知节点类型，返回默认结果: type={node_type}")
-    return {"executed": True}
+    logger.error("未知节点类型，拒绝假成功: type=%s", node_type)
+    _emit("error", f"未知节点类型，无法执行: type={node_type}")
+    return {
+        "error": f"老引擎 execute_workflow 已废弃：未知节点类型 {node_type} 不再返回假成功",
+        "executed": False,
+    }
 
 
 def _build_node_input(

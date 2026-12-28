@@ -259,6 +259,8 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
 
   // 选中的连线 id（用 ref 暂存，避免额外渲染；快捷键删除时读取）
   const selectedEdgeIdsRef = useRef([])
+  // 拖动起点（用于区分「纯点击」与真实拖动）
+  const dragStartRef = useRef(null)
 
   // ============ 选中变化：同步多选集合到 store ============
   const onSelectionChange = useCallback(
@@ -331,9 +333,27 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
     setRenameTarget(null)
   }
 
+  // 拖动开始：记录节点绝对坐标（mouse down 也会触发，点击后坐标不变）
+  const onNodeDragStart = useCallback((_, node) => {
+    const p = node.positionAbsolute || node.position || { x: 0, y: 0 }
+    dragStartRef.current = { id: node.id, x: p.x, y: p.y }
+  }, [])
+
   // 拖动结束：按中心点判定落入哪个容器，决定挂到容器内还是移出到顶层
   const onNodeDragStop = useCallback((_, node) => {
     if (!node) return
+    // 纯点击（无位移）不触发重挂载：否则点一下容器内子节点就可能被误判
+    // 「移出容器」，既置脏「未发布更改」又破坏 parentId 结构
+    const start = dragStartRef.current
+    const cur = node.positionAbsolute || node.position || { x: 0, y: 0 }
+    if (
+      start &&
+      start.id === node.id &&
+      Math.abs(start.x - cur.x) < 1 &&
+      Math.abs(start.y - cur.y) < 1
+    ) {
+      return
+    }
     const t = node.type
     // 容器自身与起始点不参与重挂载
     if (t === 'iteration' || t === 'loop' || t === 'iteration-start') return
@@ -482,6 +502,7 @@ function FlowCanvasInner({ isFullscreen = false, onToggleFullscreen }) {
         onDragOver={onDragOver}
         onNodeDoubleClick={onNodeDoubleClick}
         onNodeDragStop={onNodeDragStop}
+        onNodeDragStart={onNodeDragStart}
         onNodeContextMenu={onNodeContextMenu}
         onSelectionChange={onSelectionChange}
         fitView

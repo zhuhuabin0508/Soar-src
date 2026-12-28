@@ -1,8 +1,9 @@
 """Execution 数据模型。"""
-from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, func
+from sqlalchemy import Column, DateTime, ForeignKey, Integer, String, text
 from sqlalchemy.dialects.postgresql import JSON
 from sqlalchemy.orm import relationship
 
+from app.core.timezone import beijing_now
 from app.database import Base
 
 
@@ -17,7 +18,14 @@ class Execution(Base):
     agent_id = Column(Integer, nullable=True, index=True)
     status = Column(String(50), default="pending")
     result = Column(JSON, nullable=True)
-    created_at = Column(DateTime, server_default=func.now())
+    # 创建时间：统一北京时间（与 finished_at 的 beijing_now() 同一时区）。
+    # now() 默认返回 DB 会话时区（容器内为 UTC），会导致耗时统计 +8h，
+    # 这里显式转换成 Asia/Shanghai 墙上时间。
+    created_at = Column(
+        DateTime,
+        default=beijing_now,
+        server_default=text("timezone('Asia/Shanghai', now())"),
+    )
     # 执行完成时间，用于 MTTR（平均响应时间）计算
     finished_at = Column(DateTime, nullable=True)
     # 触发类型：webhook（线上）/ test_run（节点/流程测试）/ manual（手动）/ agent_test（智能体测试）

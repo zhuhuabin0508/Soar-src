@@ -616,6 +616,16 @@ function CustomNode({ id, type, data, selected, width, height, parentId }) {
         }
       >
         <div className="flex flex-col gap-3">
+          {/* 运行状态：与后端统一失败判定一致（error 字典 / HTTP>=400 / sent=false → failed） */}
+          <div
+            className={`inline-flex w-fit items-center rounded px-2 py-0.5 text-xs font-medium ${
+              runResult?.status === 'failed'
+                ? 'bg-destructive/10 text-destructive'
+                : 'bg-emerald-500/10 text-success-300'
+            }`}
+          >
+            {runResult?.status === 'failed' ? '运行失败（详见输出与日志）' : '运行成功'}
+          </div>
           {/* 输出 */}
           <div>
             <div className="mb-1 text-xs font-medium text-muted-foreground">输出（output）</div>

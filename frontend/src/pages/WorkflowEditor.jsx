@@ -50,11 +50,15 @@ function WorkflowEditor() {
   )
 
   const idParam = searchParams.get('id')
+  // 记录「上一次已按 URL 加载的 id」：URL id 变化必须强制加载新工作流，
+  // 不依赖 store.workflowId 判断（避免任何回写竞态导致停在旧图、URL 改回旧 id）
+  const loadedIdRef = useRef(null)
 
   // 检测到 ?id= 时从后端拉取工作流并灌入 store
   useEffect(() => {
     let alive = true
     if (!idParam) {
+      loadedIdRef.current = null
       const tpl = loadStashedWorkflowTemplate()
       if (tpl && alive) {
         loadWorkflow({ id: null, name: tpl.template.name, graph_config: tpl.template.graph_config })
@@ -74,12 +78,14 @@ function WorkflowEditor() {
         alive = false
       }
     }
-    // 如果 store 里已经是该 id，不重复加载
-    if (workflowId && String(workflowId) === String(idParam)) {
+    // URL id 与上次已加载的 id 相同才跳过；id 变化（含 store 已载入别的工作流）
+    // 一律强制拉取并切换到新图
+    if (loadedIdRef.current != null && String(loadedIdRef.current) === String(idParam)) {
       return () => {
         alive = false
       }
     }
+    loadedIdRef.current = idParam
     setLoading(true)
     setError('')
     ;(async () => {
@@ -166,7 +172,7 @@ function WorkflowEditor() {
       <Toolbar isFullscreen={isFullscreen} onToggleFullscreen={toggleFullscreen} />
 
       {/* 主体三栏：左节点库/变量面板 / 中画布 / 右属性面板 */}
-      <div className="workflow-editor-main flex min-h-0 flex-1">
+      <div className="workflow-editor-main flex min-h-0 flex-1 overflow-x-auto">
         <aside className="flex w-[220px] shrink-0 flex-col border-r border-border bg-card">
           <div className="shrink-0 p-2">
             <PillTabs
@@ -182,7 +188,9 @@ function WorkflowEditor() {
             {leftTab === 'library' ? <NodeLibrary /> : <VariablePanel />}
           </div>
         </aside>
-        <main className="relative min-w-0 flex-1 bg-background">
+        {/* 窄视口下画布不被左右面板挤成 0 宽（React Flow 004 警告）：
+            给 main 一个最小宽度，超出时整行横向滚动 */}
+        <main className="relative min-w-[560px] flex-1 bg-background">
           {loading && (
             <div className="absolute inset-0 z-dropdown flex items-center justify-center bg-background text-sm text-muted-foreground">
               加载工作流中...

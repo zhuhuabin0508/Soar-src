@@ -37,6 +37,10 @@ def check_approval_timeouts() -> dict:
         for ex in rows:
             result = dict(ex.result or {})
             meta = result.get("review_meta") or {}
+            # 已处理过的单直接跳过（人工已审批 / 上一轮超时已自动处理），
+            # 避免老 waiting 单每 10 分钟被来回重扫、重复拉起
+            if result.get("handled_at") or result.get("outcome"):
+                continue
             try:
                 timeout_hours = float(meta.get("timeout_hours") or 24)
             except (TypeError, ValueError):
@@ -72,6 +76,20 @@ def check_approval_timeouts() -> dict:
             result["handled_at"] = beijing_now_iso()
             result["handled_by"] = "system_timeout"
             ex.result = result
+
+            if signal == "reject":
+                # 超时拒绝：直接置终态，不重新拉起工作流
+                ex.status = "rejected"
+                ex.finished_at = beijing_now()
+                db.commit()
+                handled += 1
+                logger.info(
+                    "审批超时自动处理（拒绝，置终态）: execution_id=%s", ex.id
+                )
+                continue
+
+            # 超时视为通过 / 继续执行：续跑前先置 running，避免下一轮扫描重复处理
+            ex.status = "running"
             db.commit()
 
             try:
@@ -81,16 +99,22 @@ def check_approval_timeouts() -> dict:
             except Exception:  # noqa: BLE001
                 logger.exception("写入审批超时信号失败: execution_id=%s", ex.id)
 
+            # P0-修复：改走新引擎断点续跑（与人工审批通过同一条链路），
+            # 不重放已执行节点、不重复建审批单；执行结束后由任务写终态
             try:
-                from app.tasks.workflow_tasks import execute_workflow
+                from app.tasks.workflow_tasks import run_workflow_task
 
-                wf = ex.workflow
-                payload = (result.get("context") or {}).get("payload", {})
-                graph = result.get("graph_config") or (
-                    wf.graph_config if wf is not None else None
-                )
-                if graph is not None and ex.workflow_id is not None:
-                    execute_workflow.delay(ex.workflow_id, payload, graph, ex.id)
+                if ex.workflow_id is not None:
+                    run_workflow_task.delay(
+                        ex.id,
+                        trigger_type="approval_timeout",
+                        resume=True,
+                        resume_signal=signal,
+                    )
+                else:
+                    logger.warning(
+                        "审批超时自动处理但 workflow 缺失，无法拉起: execution_id=%s", ex.id
+                    )
             except Exception:  # noqa: BLE001
                 logger.exception("审批超时后重新拉起工作流失败: execution_id=%s", ex.id)
 

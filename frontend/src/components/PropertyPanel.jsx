@@ -2,13 +2,13 @@ import { useEffect, useState, useMemo, useRef, useCallback } from 'react'
 import {
   Wrench,
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
-  User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
+  User, Code2, Repeat, RefreshCw, CircleStop, LogOut, Clock,
   AlertTriangle,
   Play, Copy, Check, Plus, Trash2, ChevronDown, Settings,
 } from 'lucide-react'
 import { useWorkflowStore } from '../store/workflowStore'
-import { getNodeDefinition, nodeCatalog, NODE_CATEGORIES } from '../constants/nodeCatalog'
-import NodeLibrary, { NodeIcon } from './NodeLibrary'
+import { getNodeDefinition } from '../constants/nodeCatalog'
+import NodeLibrary from './NodeLibrary'
 import { getNodeSchema } from '../constants/nodeSchemas'
 import { NODE_TYPE_LABELS } from '../constants/nodeOutputs'
 import { workflows as workflowsApi, tools as toolsApi, llmConfigs as llmApi, devices as devicesApi, agents as agentsApi, knowledgeBases } from '../api/client'
@@ -56,7 +56,7 @@ function WorkflowEndIcon({ className = 'h-4 w-4' }) {
 const ICON_MAP = {
   WorkflowEnd: WorkflowEndIcon,
   Webhook, Shuffle, Globe, Bot, MessageSquare, Ban, Shield, Megaphone,
-  Wrench, User, Code2, Repeat, RefreshCw, CircleStop, LogOut,
+  Wrench, User, Code2, Repeat, RefreshCw, CircleStop, LogOut, Clock,
 }
 
 // 根据 icon 字段渲染 lucide 图标，未命中时回退到 Wrench
@@ -621,7 +621,7 @@ function CodeExecuteForm({ node, update }) {
 
   return (
     <>
-      <Section title="语言与代码" hint="在受限环境中执行 Python3 代码。可用变量：input_data（上游输入）、ctx（工作流上下文）。代码可写 def main(参数名, ...): 返回值作为节点输出（旧写法 result = ... 仍可用）。">
+      <Section title="语言与代码" hint="在受限沙箱中执行 Python3 代码。json / re / math / datetime / hashlib / base64 已预注入为全局名，直接使用即可（不能 import，也不能用 eval/exec/open 等内置）。代码写 def main(参数名, ...)，参数值来自下方「输入参数」；返回值作为节点输出。">
         {/* 语言标签（暂仅支持 Python） */}
         <div>
           <span className="inline-flex items-center rounded-md border border-primary bg-primary/20 px-2.5 py-1 text-xs font-medium text-primary">
@@ -664,7 +664,7 @@ function CodeExecuteForm({ node, update }) {
                 value={node.data.code}
                 onChange={(e) => setField('code')(e.target.value)}
                 spellCheck={false}
-                placeholder={'# 可用变量：input_data、ctx\n# 将结果赋值给 result\nresult = {"echo": input_data}'}
+                placeholder={'# json/re/math/datetime/hashlib/base64 已预注入，直接用，不能 import\n# 具名参数从 def main(...) 接收，字面值按字符串传入\n# 示例：\n# def main(items):\n#     return {"count": len(items)}'}
               />
             </div>
           </div>
@@ -730,7 +730,7 @@ function CodeExecuteForm({ node, update }) {
         </button>
       </Section>
 
-      <Section title="可用模块" hint="已内置以下模块，可直接 import 使用。">
+      <Section title="可用模块" hint="以下模块已预注入为全局名，直接使用即可；沙箱内不能 import 任何模块。">
         <div className="rounded-md border border-border bg-muted p-2 font-mono text-[11px] text-muted-foreground">
           json · re · math · datetime · hashlib · base64
         </div>
@@ -1138,6 +1138,11 @@ function ApproverPicker({ label = '审批人', value = [], onChange }) {
   const update = (idx, v) => onChange(list.map((x, i) => (i === idx ? v : x)))
   const remove = (idx) => onChange(list.filter((_, i) => i !== idx))
   const add = () => onChange([...list, ''])
+  // 老数据兼容提示：早期版本审批人按中文姓名保存，现按用户名校验，
+  // 姓名不在用户名列表里的提示用户重选（不自动改值）
+  const unmatched = list.filter(
+    (u) => u && !users.some((usr) => usr.username === u || usr.display_name === u)
+  )
 
   return (
     <div>
@@ -1175,6 +1180,11 @@ function ApproverPicker({ label = '审批人', value = [], onChange }) {
           + 添加审批人
         </button>
       </div>
+      {unmatched.length > 0 && (
+        <p className="mt-1 rounded-md border border-warning/40 bg-warning/10 px-2 py-1.5 text-[11px] text-warning">
+          检测到旧版按姓名保存的审批人（{unmatched.join('、')}）：现在按用户名校验，请重新选择后保存，否则这些人的审批会被拒绝。
+        </p>
+      )}
       <p className="mt-1 text-[11px] text-muted-foreground">只允许名单里的人在工作台点同意/拒绝（管理员除外）</p>
     </div>
   )
@@ -1983,11 +1993,12 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
             </CollapsibleSection>
           </Section>
 
-          <Section title="图片输入（多模态）" hint="开启后 user 消息按多模态数组发送（仅 OpenAI 兼容分支生效）">
+          <Section title="图片输入（多模态）" hint="开启后 user 消息按多模态数组发送（仅 OpenAI 兼容分支生效）。注意：所选模型必须支持视觉输入，否则调用会直接报错（节点判失败）。">
             <CheckRow
               label="启用图片输入（多模态）"
               checked={!!node.data.enable_vision}
               onChange={setField('enable_vision')}
+              hint="仅多模态模型可用；普通文本模型开启后执行会失败"
             />
             {node.data.enable_vision && (
               <>
@@ -2220,11 +2231,14 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                     onChange={setField('smtp_username')}
                     placeholder="请输入发件邮箱地址"
                   />
-                  <TextInput
+                  <VariableBindField
                     label="密码 / 授权码"
-                    value={node.data.smtp_password}
+                    value={node.data.smtp_password ?? ''}
                     onChange={setField('smtp_password')}
-                    placeholder="QQ 邮箱填授权码"
+                    currentNodeId={node.id}
+                    insertStyle="dollar"
+                    placeholder="QQ 邮箱填授权码；推荐用 ${env.变量名} 引用环境变量，避免明文存库"
+                    hint="支持 ${env.名称} 引用环境变量（需先在工作流「环境变量」里配置）"
                   />
                   <TextInput
                     label="发件人地址（可选）"
@@ -2260,7 +2274,7 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
                 placeholder="选择变量，或切到固定值"
               />
               <div className="rounded-md border border-border bg-muted p-2 text-[11px] leading-relaxed text-muted-foreground">
-                im/sms 为模拟发送，暂未对接，仅记录日志
+                im/sms 尚未对接企业微信/钉钉/短信网关，运行会失败
               </div>
             </Section>
           )}
@@ -2587,6 +2601,12 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               max={50}
               hint="1=串行；大于1=同一时间最多同时跑 N 个迭代项"
             />
+            <SwitchRow
+              label="展开输出 (flatten_output)"
+              checked={node.data.flatten_output !== false}
+              onChange={setField('flatten_output')}
+              hint="开启后：子图输出是数组时展开合并进顶层结果；关闭则每轮结果整体作为一个元素"
+            />
           </Section>
 
           <Section title="输出变量" hint="选择迭代体内要收集的字段；不选则收集每轮完整输出">
@@ -2678,8 +2698,14 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
               label="等待时长（秒）"
               value={node.data.duration}
               onChange={setField('duration')}
+              min={1}
+              max={300}
+              hint="单次等待上限 300 秒；超过 300 秒按 300 秒执行"
             />
           )}
+          <div className="rounded-md border border-border bg-muted p-2 text-[11px] text-muted-foreground">
+            等待时长上限 300 秒；「等待到时间」若目标时间超过 300 秒，也只等到 300 秒后继续。
+          </div>
         </Section>
       )
     }
@@ -2707,7 +2733,10 @@ function renderForm(node, update, toolOptions, toolsList, llmOptions, agentOptio
 
     case 'ticket_create': {
       return (
-        <Section title="工单">
+        <Section title="工单" hint="尚未对接真实工单系统。运行会失败，不会生成占位工单号。">
+          <div className="rounded-md border border-warning/40 bg-warning/10 px-3 py-2 text-[11px] text-warning">
+            尚未对接：该节点当前不能创建真实工单，运行会失败，也不会生成占位工单号。
+          </div>
           <TextInput
             label="标题"
             value={node.data.title}
@@ -3859,13 +3888,13 @@ function PropertyPanel() {
         timestamp: l.timestamp || new Date().toISOString(),
       }))
       setRunLogs(logs)
-      // 写入内嵌结果面板
+      // 写入内嵌结果面板（status 用后端统一失败判定的结果，不再一律 success）
       setInlineResult({
         input: inputData,
         output: res?.output,
         logs,
         duration_ms: Math.round(performance.now() - start),
-        status: 'success',
+        status: res?.status || 'success',
         ts: new Date().toISOString(),
       })
       setInlineResultOpen(true)

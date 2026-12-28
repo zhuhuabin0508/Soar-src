@@ -159,6 +159,8 @@ function TestRunDrawer({ open, onClose }) {
   // 节点执行卡片状态
   const [cards, setCards] = useState([])
   const [error, setError] = useState('')
+  // end 节点声明的输出变量（工作流最终 outputs）
+  const [outputs, setOutputs] = useState(null)
   // 中止标志 + 逐步动画定时器
   const abortRef = useRef({ aborted: false })
   const stepTimerRef = useRef(null)
@@ -171,6 +173,7 @@ function TestRunDrawer({ open, onClose }) {
       setMode(null)
       setCards([])
       setError('')
+      setOutputs(null)
       abortRef.current = { aborted: false }
     }
   }, [open])
@@ -276,6 +279,7 @@ function TestRunDrawer({ open, onClose }) {
     clearRunLogs()
     setRunTraces([])
     setError('')
+    setOutputs(null)
     setCards(initCards())
 
     try {
@@ -284,6 +288,7 @@ function TestRunDrawer({ open, onClose }) {
       applyTraces(res?.traces || [])
       setRunLogs(res?.logs || [])
       setRunTraces(res?.traces || [])
+      setOutputs(res?.outputs || null)
       const finalStatus = res?.status === 'failed' ? 'failed' : 'success'
       setRunStatus(finalStatus)
       if (finalStatus === 'failed') {
@@ -341,6 +346,7 @@ function TestRunDrawer({ open, onClose }) {
     clearRunLogs()
     setRunTraces([])
     setError('')
+    setOutputs(null)
     setCards(initCards())
 
     let traces = []
@@ -352,6 +358,7 @@ function TestRunDrawer({ open, onClose }) {
       traces = Array.isArray(res?.traces) ? res.traces : []
       logs = Array.isArray(res?.logs) ? res.logs : []
       finalStatus = res?.status === 'failed' ? 'failed' : 'success'
+      setOutputs(res?.outputs || null)
     } catch (err) {
       if (abortRef.current.aborted) return
       setRunStatus('failed')
@@ -586,6 +593,28 @@ function TestRunDrawer({ open, onClose }) {
           </div>
         )}
       </div>
+
+      {/* 输出变量：end 节点声明的最终输出 */}
+      {outputs != null && Object.keys(outputs).length > 0 && (
+        <div className="mt-3">
+          <div className="mb-2 text-xs font-medium text-muted-foreground">
+            输出变量（end 节点）
+          </div>
+          <div className="flex flex-col gap-1.5">
+            {Object.entries(outputs).map(([name, val]) => (
+              <div
+                key={name}
+                className="rounded-md border border-border bg-muted px-2.5 py-1.5"
+              >
+                <div className="font-mono text-[11px] text-primary">{name}</div>
+                <pre className="mt-0.5 max-h-32 overflow-auto whitespace-pre-wrap font-mono text-[11px] text-muted-foreground">
+                  {typeof val === 'string' ? val : (() => { try { return JSON.stringify(val, null, 2) } catch { return String(val) } })()}
+                </pre>
+              </div>
+            ))}
+          </div>
+        </div>
+      )}
     </Drawer>
   )
 }

@@ -104,7 +104,10 @@ function Studio() {
       agents: agents.length,
       workflows: workflows.length,
       published: agents.filter((a) => isAgentPublished(a)).length,
-      drafts: agents.filter((a) => !isAgentPublished(a)).length,
+      // 草稿数 = 未发布智能体 + status='draft' 的工作流（不只数 agents）
+      drafts:
+        agents.filter((a) => !isAgentPublished(a)).length +
+        workflows.filter((w) => (w?.status || '') === 'draft').length,
     }),
     [agents, workflows]
   )

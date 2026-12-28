@@ -55,59 +55,9 @@ function migrateContainerChildLayout(nodes) {
   )
 }
 
-// 发送通知里这些字段是手填项。历史图如果整段写成变量引用，加载时清空，
-// 避免打开任意工作流都把 ${...} / {{...}} 直接显示在输入框里。
-const SEND_NOTIFY_TYPED_FIELDS = [
-  'smtp_host',
-  'smtp_port',
-  'smtp_username',
-  'smtp_password',
-  'from_email',
-  'recipients',
-  'cc',
-]
-const SEND_NOTIFY_CONTENT_FIELDS = ['subject', 'body']
-const ENV_ONLY_VALUE = /^\$\{env\.[^}]+\}$/
-const VAR_ONLY_VALUE = /^(\$\{[^}]+\}|\{\{[^}]+\}\})$/
-
-function normalizeSendNotificationAttachments(value) {
-  const raw = Array.isArray(value)
-    ? value
-    : typeof value === 'string' && value.trim()
-      ? [value.trim()]
-      : []
-  return raw
-    .map((item) => (typeof item === 'string' ? item.trim() : ''))
-    .filter((item) => VAR_ONLY_VALUE.test(item))
-}
-
-function migrateSendNotificationTypedFields(nodes) {
-  return nodes.map((n) => {
-    if (n.type !== 'send_notification' || !n.data) return n
-    let changed = false
-    const data = { ...n.data }
-    SEND_NOTIFY_TYPED_FIELDS.forEach((key) => {
-      const value = data[key]
-      if (typeof value === 'string' && ENV_ONLY_VALUE.test(value.trim())) {
-        data[key] = ''
-        changed = true
-      }
-    })
-    SEND_NOTIFY_CONTENT_FIELDS.forEach((key) => {
-      const value = data[key]
-      if (typeof value === 'string' && VAR_ONLY_VALUE.test(value.trim())) {
-        data[key] = ''
-        changed = true
-      }
-    })
-    const attachmentRefs = normalizeSendNotificationAttachments(data.attachments)
-    if (JSON.stringify(attachmentRefs) !== JSON.stringify(data.attachments ?? [])) {
-      data.attachments = attachmentRefs
-      changed = true
-    }
-    return changed ? { ...n, data } : n
-  })
-}
+// 说明：曾有一个 migrateSendNotificationTypedFields 迁移，把 ${env.*} / ${节点.变量}
+// 形式的 subject/body/smtp_password 清空，导致打开工作流再保存就丢授权码/正文/主题。
+// 总原则「打开工作流不能改任何值」，该迁移已整体移除，加载时原样保留节点数据。
 
 // 容器内子节点按连线顺序（拓扑）排
 function orderChildren(kids, edges) {
@@ -341,13 +291,30 @@ export const useWorkflowStore = create((set, get) => ({
     // 删除操作记录历史（其他变更如拖动不记录，避免历史栈爆炸）
     const hasRemove = changes.some((c) => c.type === 'remove')
     if (hasRemove) get().pushHistory()
-    set({ nodes: recalcContainers(applyNodeChanges(changes, get().nodes)), isDirty: true })
+    // 纯视觉变更（加载时的尺寸测量 dimensions / 点选 select）不置脏：
+    // 打开工作流不应亮「未发布更改」，也不应触发离开页导航拦截。
+    // 另外点击节点体（无任何位移）时 React Flow 会发幽灵变更
+    // {type:'position', dragging:false}（无 position 字段），同样不置脏；
+    // 真实拖动会带 position 字段 / dragging:true，不受影响。
+    const visualOnly = changes.every(
+      (c) =>
+        c.type === 'dimensions' ||
+        c.type === 'select' ||
+        (c.type === 'position' && c.dragging === false && c.position == null)
+    )
+    const nextNodes = recalcContainers(applyNodeChanges(changes, get().nodes))
+    if (visualOnly) set({ nodes: nextNodes })
+    else set({ nodes: nextNodes, isDirty: true })
   },
 
   onEdgesChange: (changes) => {
     const hasRemove = changes.some((c) => c.type === 'remove')
     if (hasRemove) get().pushHistory()
-    set({ edges: applyEdgeChanges(changes, get().edges), isDirty: true })
+    // 点选节点会连带 select 相连边：纯 select 不置脏，
+    // 与 onNodesChange 的 dimensions/select 过滤保持一致
+    const visualOnly = changes.every((c) => c.type === 'select')
+    if (visualOnly) set({ edges: applyEdgeChanges(changes, get().edges) })
+    else set({ edges: applyEdgeChanges(changes, get().edges), isDirty: true })
   },
 
   onConnect: (connection) => {
@@ -665,17 +632,16 @@ export const useWorkflowStore = create((set, get) => ({
     const rawNodes = Array.isArray(graph.nodes) ? graph.nodes : []
     const rawEdges = Array.isArray(graph.edges) ? graph.edges : []
     const variables = Array.isArray(graph.variables) ? graph.variables : []
-    // 防御性处理：确保每个 node 都有合法的 position 对象
-    const nodes = migrateSendNotificationTypedFields(
-      migrateContainerChildLayout(
-        rawNodes.map((n) => ({
-          ...n,
-          position: {
-            x: n.position?.x ?? (n.x ?? 0),
-            y: n.position?.y ?? (n.y ?? 0),
-          },
-        }))
-      )
+    // 防御性处理：确保每个 node 都有合法的 position 对象。
+    // 注意：这里不做任何字段「迁移清洗」——打开工作流不能改任何值。
+    const nodes = migrateContainerChildLayout(
+      rawNodes.map((n) => ({
+        ...n,
+        position: {
+          x: n.position?.x ?? (n.x ?? 0),
+          y: n.position?.y ?? (n.y ?? 0),
+        },
+      }))
     )
     // 构建 condition_branch 节点查找表，用于迁移旧版 sourceHandle
     const cbNodeMap = new Map()

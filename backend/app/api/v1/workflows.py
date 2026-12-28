@@ -20,7 +20,7 @@ from app.core.security import (
     encrypt_env_value,
     generate_webhook_secret,
 )
-from app.core.workflow_runner import run_workflow
+from app.core.workflow_runner import _post_execute_failure, run_workflow
 from app.core.workflow_validator import validate_workflow
 from app.database import get_db
 from app.dependencies import check_resource_ownership, compute_can_edit_ids, get_current_user, is_admin, require_any_permission, require_permission, resource_can_edit
@@ -345,7 +345,7 @@ def import_workflow(body: ImportRequest, db: Session = Depends(get_db)) -> Workf
     db_workflow = Workflow(
         name=name,
         graph_config=body.graph_config,
-        enabled=True,
+        enabled=False,  # 导入后默认停用（草稿），与「新建默认草稿未启用」一致，需手动启用
         webhook_secret=generate_webhook_secret(),
         trigger_type=body.trigger_type,
         category=body.category,
@@ -785,6 +785,13 @@ async def test_run_workflow(
         raise HTTPException(status_code=404, detail="Workflow not found")
     # 资源级 owner 校验：仅 admin/owner/被授权用户可测试运行
     check_resource_ownership(current_user, db, "workflow", workflow_id, workflow)
+    # 停用/禁用的工作流不允许试运行。草稿一律放行（调试本身就需要试跑，
+    # 且新建/草稿默认 enabled=False，不能因未启用而挡住试运行）；
+    # 已发布工作流若把启用开关关掉（enabled=False）视为「停用」。
+    if workflow.status == "disabled" or (
+        workflow.enabled is False and workflow.status != "draft"
+    ):
+        raise HTTPException(status_code=400, detail="工作流已停用，不能试运行")
 
     # 创建执行记录（测试触发）
     execution = Execution(
@@ -863,13 +870,16 @@ async def test_run_workflow(
         )
         db.add(db_log)
 
+    # 保留 runner 已写入的 run_state（断点续跑依据）与审批工单信息
+    # （review_meta/context/graph_config），避免被整体覆盖丢掉。
+    # 注意：refresh 必须在 status 赋值之前，否则会把刚赋的终态覆盖回 running。
+    db.refresh(execution)
     execution.status = status
-    # 保留 runner 已写入的 run_state（断点续跑依据），避免被覆盖丢掉
-    final_result = {"context": result.get("ctx", {}), "outputs": workflow_outputs}
-    if isinstance(execution.result, dict) and execution.result.get("run_state"):
-        final_result["run_state"] = execution.result["run_state"]
+    prev = dict(execution.result) if isinstance(execution.result, dict) else {}
+    final_result = {**prev, "context": result.get("ctx", {}), "outputs": workflow_outputs}
     execution.result = final_result
-    execution.finished_at = beijing_now()
+    if status != "waiting_for_approval":
+        execution.finished_at = beijing_now()
     db.commit()
     db.refresh(execution)
 
@@ -925,4 +935,12 @@ async def test_node(
         output = {"error": str(exc)}
         node_logs = logs + [{"node_id": node_id, "level": "error", "message": str(exc)}]
 
-    return {"output": output, "logs": node_logs}
+    # 与 run_workflow 走同一套统一失败判定（error 字典 / HTTP >=400 / sent=false），
+    # 让 test-node 的结果区正确显示失败，而不是把 error 字典当成功输出
+    failure_reason = _post_execute_failure(node_type, output)
+    if failure_reason:
+        node_logs = node_logs + [
+            {"node_id": node_id, "level": "error", "message": failure_reason}
+        ]
+
+    return {"output": output, "logs": node_logs, "status": "failed" if failure_reason else "success"}

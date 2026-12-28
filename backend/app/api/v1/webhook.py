@@ -17,7 +17,7 @@ from app.core.limiter import limiter
 from app.database import get_db
 from app.dependencies import verify_webhook_secret
 from app.models import Execution, Workflow
-from app.tasks.workflow_tasks import execute_workflow
+from app.tasks.workflow_tasks import run_workflow_task
 
 logger = logging.getLogger(__name__)
 
@@ -68,6 +68,14 @@ async def trigger_workflow(
     if not workflow.enabled:
         logger.warning("Workflow disabled, webhook rejected: id=%s", workflow_id)
         raise HTTPException(status_code=404, detail="Workflow not found")
+    # 触发门槛收紧：仅 enabled 不够，草稿/未发布工作流不允许 webhook 触发
+    if (workflow.status or "") != "published":
+        logger.warning(
+            "Workflow not published, webhook rejected: id=%s, status=%s",
+            workflow_id,
+            workflow.status,
+        )
+        raise HTTPException(status_code=404, detail="Workflow not found")
 
     # per-workflow 密钥校验
     verify_webhook_secret(workflow, request.headers.get("X-Webhook-Secret"))
@@ -75,16 +83,16 @@ async def trigger_workflow(
     logger.debug("Webhook payload: %s", payload)
 
     # 创建执行记录，初始状态 pending
-    execution = Execution(workflow_id=workflow_id, status="pending")
+    execution = Execution(workflow_id=workflow_id, status="pending", trigger_type="webhook")
     db.add(execution)
     db.commit()
     db.refresh(execution)
     logger.info("Execution created: id=%s, status=pending", execution.id)
 
-    # 异步派发 Celery 任务（传入 execution_id 以便回写状态与节点轨迹）
-    execute_workflow.delay(workflow_id, payload, workflow.graph_config, execution.id)
+    # 异步派发 Celery 任务（新引擎 run_workflow，与 test-run/定时同一条链路）
+    run_workflow_task.delay(execution.id, payload=payload, trigger_type="webhook")
     logger.info(
-        "Celery task dispatched: workflow_id=%s, execution_id=%s",
+        "Celery task dispatched (new engine): workflow_id=%s, execution_id=%s",
         workflow_id,
         execution.id,
     )

@@ -3,7 +3,6 @@
 
 def main(resp=None, url="") -> dict:
     """resp 为文章详情接口返回的 JSON（形如 {"data": {title/digest/author/update_time/content}}）。"""
-    KEEP_SECTIONS = ["安全通告", "漏洞信息", "威胁评估", "处置建议"]
     MAX_CONTENT_SIZE = 70000  # 字符串限制 80000，留余量
 
     def _decode_entities(text):

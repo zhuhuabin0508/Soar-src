@@ -143,7 +143,21 @@ def validate_workflow(graph_config: dict) -> dict:
             in_degree[target] += 1
             out_degree[source] += 1
 
-    entry_nodes: list[str] = [nid for nid, deg in in_degree.items() if deg == 0]
+    # 入口判定范围：只看顶层可执行节点。容器内子节点（含 iteration-start）
+    # 由 runner 驱动子图执行，annotation/group 是标记类节点，都不算工作流入口，
+    # 否则 schedule_trigger 工作流会被误报「多入口」「非 Webhook 触发器」。
+    _ENTRY_EXCLUDED_TYPES = {"iteration-start", "annotation", "group"}
+    node_by_id = {n.get("id"): n for n in nodes}
+
+    def _is_entry_candidate(nid: str) -> bool:
+        n = node_by_id.get(nid) or {}
+        if n.get("parentId") or n.get("parent_id"):
+            return False
+        return (n.get("type") or "") not in _ENTRY_EXCLUDED_TYPES
+
+    entry_nodes: list[str] = [
+        nid for nid, deg in in_degree.items() if deg == 0 and _is_entry_candidate(nid)
+    ]
 
     if not entry_nodes:
         # 整体成环，无入口
@@ -152,15 +166,18 @@ def validate_workflow(graph_config: dict) -> dict:
         # 4.1 多入口警告
         if len(entry_nodes) > 1:
             warnings.append(f"存在多个入口节点：{entry_nodes}，建议仅保留一个触发器入口")
-        # 4.2 入口类型警告
+        # 4.2 入口类型警告：只对「非触发器」类型的入口报警。
+        # webhook/schedule/event/manual 四种触发器都是合法入口，
+        # schedule_trigger 工作流不应被误报「不是 Webhook 触发器」。
+        _TRIGGER_TYPES = {"webhook_trigger", "schedule_trigger", "event_trigger", "manual_trigger"}
         for nid in entry_nodes:
             node = next((n for n in nodes if n.get("id") == nid), None)
             if node is None:
                 continue
             ntype = node.get("type", "unknown")
-            if ntype != "webhook_trigger":
+            if ntype not in _TRIGGER_TYPES:
                 warnings.append(
-                    f"入口节点 {nid}({ntype}) 不是 Webhook 触发器，可能无法被外部事件触发"
+                    f"入口节点 {nid}({ntype}) 不是触发器节点，可能无法被外部事件触发"
                 )
 
     # 5. 悬空节点警告（既无入边也无出边，且不是唯一节点）

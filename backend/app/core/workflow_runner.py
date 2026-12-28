@@ -278,8 +278,17 @@ async def _run_subgraph(
         log(node_id, "info", f"开始执行子节点 type={node_type}")
         try:
             output = await execute_node(node_type, node_data, node_input, ctx, log)
-            node_status = "success"
-            log(node_id, "info", f"子节点执行完成 type={node_type}")
+            fail_reason = _post_execute_failure(node_type, output)
+            if fail_reason:
+                node_status = "failed"
+                if isinstance(output, dict):
+                    output = {**output, "error": fail_reason}
+                else:
+                    output = {"error": fail_reason}
+                log(node_id, "error", f"子节点执行失败: {fail_reason}")
+            else:
+                node_status = "success"
+                log(node_id, "info", f"子节点执行完成 type={node_type}")
         except Exception as exc:  # noqa: BLE001
             logger.exception("子节点执行异常: %s", node_id)
             output = {"error": str(exc)}
@@ -538,8 +547,8 @@ async def _drive_loop(
     return new_output
 
 
-def _load_run_state(execution_id):
-    """从 Execution.result['run_state'] 读上次运行状态；异常/无记录返回 None。"""
+def _load_execution_result(execution_id):
+    """读取 Execution.result 全量（含 run_state / review_meta / context）；异常返回 None。"""
     if not execution_id:
         return None
     try:
@@ -551,14 +560,125 @@ def _load_run_state(execution_id):
             ex = db.query(Execution).filter(Execution.id == execution_id).first()
             if ex is None:
                 return None
-            res = ex.result if isinstance(ex.result, dict) else {}
-            st = res.get("run_state")
-            return st if isinstance(st, dict) else None
+            return ex.result if isinstance(ex.result, dict) else {}
         finally:
             db.close()
     except Exception:  # noqa: BLE001
-        logger.exception("读取 run_state 失败")
+        logger.exception("读取 Execution result 失败")
         return None
+
+
+def _post_execute_failure(node_type: str, output: Any) -> Optional[str]:
+    """节点执行完成后的统一失败判定；返回失败原因，``None`` 表示成功。
+
+    - ``output`` 是 dict 且 ``error`` 非空 → 失败
+      （http_request / tool / send_notification / llm 等执行器失败时都返回 error 字典）
+    - ``http_request``：响应状态码缺失或 >= 400 → 失败
+    - ``send_notification``：``sent is False`` → 失败
+    """
+    if not isinstance(output, dict):
+        return None
+    err = output.get("error")
+    if err not in (None, ""):
+        return str(err)
+    if node_type == "http_request":
+        status = output.get("status")
+        if status is None:
+            return "HTTP 请求失败（无响应状态码）"
+        try:
+            code = int(status)
+        except (TypeError, ValueError):
+            return f"HTTP 响应状态码异常: {status!r}"
+        if code >= 400:
+            return f"HTTP 响应状态码 {code}（>= 400）"
+    if node_type == "send_notification" and output.get("sent") is False:
+        return "通知发送失败（sent=false）"
+    return None
+
+
+def _save_approval_ticket(
+    execution_id,
+    node_id: str,
+    node_data: dict,
+    ctx: dict,
+    payload: dict,
+    graph_config: dict,
+    log: Callable[[str, str, str], None],
+) -> None:
+    """human_review 暂停时，把当前 Execution 落成审批工单。
+
+    复用同一行 Execution（status=waiting_for_approval），把 review_meta（标题/
+    说明/审批人/分级/超时配置）、context 快照与 graph_config 图快照写入 result，
+    供工作台展示、审批通过后按 run_state 断点续跑、以及超时升级扫描。
+    异常不抛（工单信息写失败不阻断暂停本身）。
+    """
+    if not execution_id:
+        return
+    from app.core.timezone import beijing_now
+
+    title = node_data.get("title") or node_data.get("label") or "人工审批工单"
+    instructions = node_data.get("instructions") or ""
+    try:
+        from app.database import SessionLocal
+        from app.models.execution import Execution
+
+        db = SessionLocal()
+        try:
+            ex = db.query(Execution).filter(Execution.id == execution_id).first()
+            if ex is None:
+                return
+            res = dict(ex.result) if isinstance(ex.result, dict) else {}
+            res["alert_data"] = payload
+            res["review_meta"] = {
+                "title": title,
+                "instructions": instructions,
+                "node_id": node_id,
+                "approvers": node_data.get("approvers") or [],
+                "approval_levels": node_data.get("approval_levels") or [],
+                "timeout_hours": node_data.get("timeout_hours") or 24,
+                "on_timeout": node_data.get("on_timeout") or "approve",
+                "escalate_to": node_data.get("escalate_to") or "",
+            }
+            res["context"] = _safe_jsonable(
+                {k: v for k, v in ctx.items() if not str(k).startswith("_")}
+            )
+            res["graph_config"] = _safe_jsonable(graph_config)
+            ex.result = res
+            ex.status = "waiting_for_approval"
+            db.commit()
+        finally:
+            db.close()
+        log(node_id, "info", f"已生成审批工单（execution_id={execution_id}）")
+    except Exception:  # noqa: BLE001
+        logger.exception("写入审批工单信息失败: execution_id=%s", execution_id)
+        log(node_id, "error", "审批工单信息写入失败（不影响暂停）")
+
+    # 产生待审批任务时走通知规则路由派发通知
+    try:
+        from app.core.notification_dispatch import dispatch_notification
+        from app.database import SessionLocal
+
+        db2 = SessionLocal()
+        try:
+            dispatch_notification(
+                db2,
+                event_type="approval_pending",
+                title=f"待审批：{title}",
+                content=(
+                    f"产生新的待审批任务。\n"
+                    f"标题：{title}\n"
+                    f"执行 ID：{execution_id}\n"
+                    f"说明：{instructions or '无'}\n"
+                    f"时间：{beijing_now().strftime('%Y-%m-%d %H:%M:%S')}"
+                ),
+                related_type="execution",
+                related_id=execution_id,
+                created_by="system",
+            )
+        finally:
+            db2.close()
+    except Exception as exc:  # noqa: BLE001
+        log(node_id, "error", f"派发 approval_pending 通知失败: {exc}")
 
 
 def _save_run_state(execution_id, state):
@@ -594,6 +714,7 @@ async def run_workflow(
     env_vars: Optional[dict[str, str]] = None,
     sub_workflow_depth: int = 0,
     resume: bool = False,
+    resume_signal: Optional[str] = None,
 ) -> dict:
     """异步执行工作流图。
 
@@ -606,6 +727,9 @@ async def run_workflow(
         workflow_id: 工作流 ID（注入到 ctx 供 ${workflow_id} 引用）。
         env_vars: 已解密的环境变量字典 ``{name: value}``，注入到 ctx.env 供
             节点参数中 ``${env.名称}`` 引用。None 或空字典则不注入 env 字段。
+        resume: 断点续跑；按 Execution.result.run_state.completed 跳过已完成节点。
+        resume_signal: 审批续跑信号（approve / continue / reject）。与 resume 连用：
+            把暂停的 human_review 节点按审批结果标记为已完成，不重建审批单。
 
     Returns:
         ``{"status", "traces", "ctx", "logs"}``。
@@ -677,17 +801,42 @@ async def run_workflow(
     # 断点续跑：把上次已成功节点的输出回填进 ctx，主循环里直接跳过这些节点
     completed_outputs: dict[str, Any] = {}
     if resume and execution_id:
-        st = _load_run_state(execution_id)
-        if st:
-            saved = st.get("completed") or {}
-            if isinstance(saved, dict):
-                completed_outputs = dict(saved)
-                for nid, out in completed_outputs.items():
-                    ctx[nid] = out
-                if isinstance(st.get("variables"), dict):
-                    ctx.setdefault("variables", {})
-                    ctx["variables"].update(st["variables"])
-                log("workflow", "info", f"断点续跑：跳过已完成节点 {list(completed_outputs.keys())}")
+        ex_result = _load_execution_result(execution_id) or {}
+        st = ex_result.get("run_state") if isinstance(ex_result.get("run_state"), dict) else {}
+        saved = st.get("completed") or {}
+        if isinstance(saved, dict) and saved:
+            completed_outputs = dict(saved)
+        elif isinstance(ex_result.get("context"), dict):
+            # 老引擎工单没有 run_state：退回 result.context 做断点（key=节点 id 的输出）
+            for _k, _v in ex_result["context"].items():
+                if _k in node_map and isinstance(_v, dict):
+                    completed_outputs[_k] = _v
+        for nid, out in completed_outputs.items():
+            ctx[nid] = out
+        if isinstance(st.get("variables"), dict):
+            ctx.setdefault("variables", {})
+            ctx["variables"].update(st["variables"])
+        # 定位暂停的 human_review 节点（新引擎 run_state.paused_node；
+        # 老数据兜底 review_meta.node_id / 顶层 review_node_id）
+        paused_node = st.get("paused_node")
+        if not paused_node:
+            meta = ex_result.get("review_meta") or {}
+            if isinstance(meta, dict) and meta.get("node_id"):
+                paused_node = meta["node_id"]
+            elif ex_result.get("review_node_id"):
+                paused_node = ex_result.get("review_node_id")
+        # 审批续跑：把暂停的 human_review 节点按审批结果标记为已完成，
+        # 直接跳过（不重新建审批单、不重放已执行节点）
+        if resume_signal and paused_node and paused_node not in completed_outputs:
+            review_out = {
+                "status": "approved" if resume_signal in ("approve", "continue") else "rejected",
+                "signal": resume_signal,
+            }
+            completed_outputs[paused_node] = review_out
+            ctx[paused_node] = review_out
+            log("workflow", "info", f"断点续跑：审批节点 {paused_node} 已处理（signal={resume_signal}），直接跳过")
+        if completed_outputs:
+            log("workflow", "info", f"断点续跑：跳过已完成节点 {list(completed_outputs.keys())}")
 
     # 1. 拓扑排序校验 DAG（检测环）
     try:
@@ -725,18 +874,26 @@ async def run_workflow(
     queue: deque[str] = deque(entry_nodes)
     visited: set[str] = set()
     status = "success"
+    paused_node_id: Optional[str] = None
 
-    while queue:
-        node_id = queue.popleft()
-        if node_id in visited:
-            continue
-        visited.add(node_id)
+    # 顶层前驱表：parallel 并发分支识别「汇合点」用
+    pred_map: dict[str, list[str]] = {}
+    for _e in edges:
+        _s, _t = _e.get("source"), _e.get("target")
+        if _s in top_ids and _t in top_ids:
+            pred_map.setdefault(_t, []).append(_s)
+
+    async def process(node_id: str) -> tuple[list[str], bool]:
+        """执行单个顶层节点（含断点续跑跳过），返回 ``(下游节点列表, 是否中断主循环)``。
+
+        主循环与 parallel 并发分支共用这一份节点执行逻辑，行为保持一致。
+        """
+        nonlocal status, end_outputs, paused_node_id
 
         node = node_map.get(node_id)
         if node is None:
             log(node_id, "warning", f"节点不在图中，跳过: {node_id}")
-            continue
-
+            return [], False
         node_type: str = node.get("type", "unknown")
 
         # 断点续跑：该节点上次已成功，直接复用输出并沿原路由继续
@@ -757,16 +914,14 @@ async def run_workflow(
                 "resumed": True,
             })
             log(node_id, "info", "断点续跑：跳过已完成节点，复用上次输出")
-            route = ctx.get("_route") if node_type == "condition_branch" else (
-                out.get("_route")
-                if node_type == "intent_recognition" and isinstance(out, dict)
-                else None
-            )
+            route: Optional[str] = None
+            if node_type == "condition_branch" and isinstance(out, dict):
+                # 新引擎条件输出是 _route，老引擎工单是 decision
+                route = out.get("_route") or out.get("decision")
+            elif node_type == "intent_recognition" and isinstance(out, dict):
+                route = out.get("_route")
             next_ids = [nid for nid in find_next_nodes(edges, node_id, route) if nid in top_ids]
-            for nid in next_ids:
-                if nid not in visited:
-                    queue.append(nid)
-            continue
+            return next_ids, False
 
         node_data: dict = {**(node.get("data", {}) or {}), "id": node_id}
         # 执行前解析节点 data 中的 ${var} 变量引用（深拷贝后替换，不污染原图）
@@ -808,8 +963,18 @@ async def run_workflow(
         log(node_id, "info", f"开始执行节点 type={node_type}")
         try:
             output = await execute_node(node_type, node_data, node_input, ctx, log)
-            node_status = "success"
-            log(node_id, "info", f"节点执行完成 type={node_type}")
+            # 统一失败判定：error 字典 / HTTP 4xx / 未发送等，失败走 on_failure
+            fail_reason = _post_execute_failure(node_type, output)
+            if fail_reason:
+                node_status = "failed"
+                if isinstance(output, dict):
+                    output = {**output, "error": fail_reason}
+                else:
+                    output = {"error": fail_reason}
+                log(node_id, "error", f"节点执行失败: {fail_reason}")
+            else:
+                node_status = "success"
+                log(node_id, "info", f"节点执行完成 type={node_type}")
         except Exception as exc:  # noqa: BLE001
             logger.exception("节点执行异常: %s", node_id)
             output = {"error": str(exc)}
@@ -878,15 +1043,21 @@ async def run_workflow(
                 log(node_id, "warning", f"节点执行失败，但 on_failure=continue，继续执行下游")
             else:
                 status = "failed"
-                break
+                return [], True
 
+        # 人工审批暂停：把当前 Execution 落成审批工单（复用同一行，不另建子单），
+        # 记录暂停节点后中断主循环，等待审批通过后按 run_state 断点续跑
         if node_type == "human_review" and isinstance(output, dict):
             if output.get("status") == "waiting_for_approval":
+                paused_node_id = node_id
+                _save_approval_ticket(
+                    execution_id, node_id, node_data, ctx, payload, graph_config, log
+                )
                 status = "waiting_for_approval"
                 log(node_id, "info", "工作流在人工审批节点暂停")
-                break
+                return [], True
 
-        route: Optional[str] = None
+        route = None
         if node_type == "condition_branch":
             route = ctx.get("_route")
         elif node_type == "intent_recognition" and isinstance(output, dict):
@@ -895,6 +1066,78 @@ async def run_workflow(
         # 只沿顶层边继续；容器内子节点由子图执行负责，不在顶层 BFS 里跑
         next_ids = [nid for nid in next_ids if nid in top_ids]
         log(node_id, "info", f"下游节点: {next_ids}")
+        return next_ids, False
+
+    # parallel 真并发：各分支同时执行（受 DB 连接池上限约束），汇合点等全部分支完成
+    try:
+        from app.config import settings as _settings
+
+        _branch_cap = max(2, int(getattr(_settings, "DB_POOL_SIZE", 0) or 2))
+    except Exception:  # noqa: BLE001
+        _branch_cap = 4
+    branch_sem = asyncio.Semaphore(_branch_cap)
+
+    async def run_branch(start_id: str) -> set[str]:
+        """并发执行 parallel 的一个分支：BFS 到汇合点/终点为止，返回待汇合节点。"""
+        joins: set[str] = set()
+        bq: deque[str] = deque([start_id])
+        async with branch_sem:
+            while bq:
+                nid = bq.popleft()
+                if nid in visited:
+                    continue
+                visited.add(nid)
+                nexts, broke = await process(nid)
+                if broke:
+                    return joins
+                for nx in nexts:
+                    if nx in visited:
+                        continue
+                    # 其他分支还有前驱没跑完 → 是汇合点，等全部分支结束后由主循环执行
+                    if any(p != nid and p not in visited for p in pred_map.get(nx, [])):
+                        joins.add(nx)
+                    else:
+                        bq.append(nx)
+        return joins
+
+    while queue:
+        node_id = queue.popleft()
+        if node_id in visited:
+            continue
+        visited.add(node_id)
+
+        node = node_map.get(node_id)
+        if node is None:
+            log(node_id, "warning", f"节点不在图中，跳过: {node_id}")
+            continue
+        node_type: str = node.get("type", "unknown")
+
+        # parallel 节点：先执行自身，再把各分支用 asyncio.gather 真并发跑
+        if node_type == "parallel":
+            branch_starts, broke = await process(node_id)
+            if broke:
+                break
+            starts = [nid for nid in branch_starts if nid not in visited]
+            if len(starts) > 1:
+                log(node_id, "info", f"parallel 节点：{len(starts)} 个分支并发执行（并发上限 {_branch_cap}）")
+                join_sets = await asyncio.gather(*[run_branch(s) for s in starts])
+                if status != "success":
+                    break
+                join_nodes: set[str] = set()
+                for js in join_sets:
+                    join_nodes |= js
+                for nid in join_nodes:
+                    if nid not in visited:
+                        queue.append(nid)
+            else:
+                for nid in starts:
+                    if nid not in visited:
+                        queue.append(nid)
+            continue
+
+        next_ids, broke = await process(node_id)
+        if broke:
+            break
         for nid in next_ids:
             if nid not in visited:
                 queue.append(nid)
@@ -913,6 +1156,9 @@ async def run_workflow(
                 if t.get("status") == "failed":
                     final_state["failed_node"] = t.get("node_id")
                     break
+        # 审批暂停时记录暂停节点，供审批通过后 resume 精准跳过 human_review
+        if status == "waiting_for_approval" and paused_node_id:
+            final_state["paused_node"] = paused_node_id
         _save_run_state(execution_id, final_state)
 
     return {

@@ -173,10 +173,10 @@ def _compare(actual: Any, operator: str, expected: Any) -> bool:
     类型化比较：==/!= 两边都能转数字时按数值比（bool 除外），> < >= <=
     数值失败后尝试 ISO 时间比较；expected 是 "true" 而 actual 是布尔时按布尔比。
     """
-    # expected 为字符串、actual 为布尔：先按语义转布尔再比
+    # expected 为字符串、actual 为布尔：先按语义转布尔，再与 actual 比较
     if isinstance(expected, str) and isinstance(actual, bool) and operator in ("==", "!="):
         exp_bool = expected.strip().lower() in ("true", "1", "yes")
-        return exp_bool if operator == "==" else not exp_bool
+        return (actual == exp_bool) if operator == "==" else (actual != exp_bool)
 
     if operator in ("==", "!="):
         if not isinstance(actual, bool) and not isinstance(expected, bool):
@@ -219,14 +219,15 @@ def _compare(actual: Any, operator: str, expected: Any) -> bool:
     if operator == "in":
         if isinstance(expected, (list, tuple)):
             return actual in expected
-        if isinstance(actual, str) and isinstance(expected, str):
-            return actual in expected
+        # number 与 str 比较时先统一转字符串（5 in "5" → True）
+        if isinstance(actual, (str, int, float)) and isinstance(expected, (str, int, float)):
+            return str(actual) in str(expected)
         return False
     if operator == "not_in":
         if isinstance(expected, (list, tuple)):
             return actual not in expected
-        if isinstance(actual, str) and isinstance(expected, str):
-            return actual not in expected
+        if isinstance(actual, (str, int, float)) and isinstance(expected, (str, int, float)):
+            return str(actual) not in str(expected)
         return True
     if operator == "matches":
         import re
@@ -367,7 +368,18 @@ async def execute_http_request(
             else:
                 form_data = kv
     auth_cfg = node_data.get("auth")
-    timeout = node_data.get("timeout") or 30
+    raw_timeout = node_data.get("timeout")
+    if raw_timeout in (None, ""):
+        timeout: Any = 30
+    else:
+        try:
+            timeout = float(raw_timeout)
+        except (TypeError, ValueError):
+            log(nid, _ERROR, f"HTTP 超时配置非法: timeout={raw_timeout!r}")
+            return {"error": f"HTTP 超时配置非法: timeout={raw_timeout!r}", "status": None}
+        if timeout <= 0:
+            log(nid, _ERROR, f"HTTP 超时配置非法（timeout={timeout}，必须大于 0）")
+            return {"error": f"HTTP 超时配置非法（timeout={timeout}，必须大于 0）", "status": None}
     retry = int(node_data.get("retry") or 0)
     retry_interval = float(node_data.get("retry_interval") or 0)
 
@@ -438,8 +450,8 @@ async def execute_http_request(
                 "body": resp_body,
             }
         except Exception as exc:  # noqa: BLE001
-            last_error = str(exc)
-            log(nid, _WARN, f"HTTP 请求失败(第{attempt + 1}次): {exc}")
+            last_error = repr(exc)
+            log(nid, _WARN, f"HTTP 请求失败(第{attempt + 1}次): {exc!r}")
             if attempt >= retry:
                 break
             if retry_interval > 0:
@@ -460,7 +472,7 @@ async def execute_knowledge_retrieval(
 
     nid = _node_id(node_data)
 
-    # 查询语句：兼容 {{...}} 引用；为空时退回上游输入
+    # 查询语句：兼容 {{...}} 引用；为空时退回上游输入的 query 字段
     query = node_data.get("query") or ""
     if isinstance(query, str):
         text = query.strip()
@@ -468,11 +480,11 @@ async def execute_knowledge_retrieval(
             query = _resolve_variable(ctx, text[2:-2].strip())
         else:
             query = text
-    if not query:
-        if isinstance(input_data, dict) and input_data.get("query"):
-            query = input_data.get("query")
-        else:
-            query = str(input_data)
+    if not query and isinstance(input_data, dict) and input_data.get("query"):
+        query = input_data.get("query")
+    if not str(query or "").strip():
+        log(nid, _ERROR, "知识库检索节点：查询语句（query）为空，无法检索")
+        return {"error": "查询语句（query）为空，无法检索，请配置 query 或上游输入 query 字段"}
     query = str(query)
 
     try:
@@ -484,19 +496,16 @@ async def execute_knowledge_retrieval(
     except (TypeError, ValueError):
         score_threshold = 0.0
 
-    kb_ids = [int(x) for x in (node_data.get("kb_ids") or []) if str(x).strip()]
-    if not kb_ids:
-        # 未指定时检索所有启用知识库
-        from app.database import SessionLocal
-        from app.models.knowledge_base import KnowledgeBase
-
-        db = SessionLocal()
+    kb_ids: list[int] = []
+    for x in node_data.get("kb_ids") or []:
         try:
-            # KnowledgeBase 模型没有 enabled 字段：未指定 kb_ids 时查全部知识库
-            rows = db.query(KnowledgeBase.id).all()
-            kb_ids = [r[0] for r in rows]
-        finally:
-            db.close()
+            kb_ids.append(int(x))
+        except (TypeError, ValueError):
+            log(nid, _ERROR, f"kb_ids 含非数字 ID: {x!r}")
+            return {"error": f"kb_ids 含非数字 ID: {x!r}", "query": query}
+    if not kb_ids:
+        log(nid, _ERROR, "知识库检索节点：未配置知识库（kb_ids 为空），不再回退检索全部知识库")
+        return {"error": "未选择知识库（kb_ids 为空），请先在节点里配置要检索的知识库", "query": query}
 
     hits: list[dict[str, Any]] = []
     for kb_id in kb_ids:
@@ -827,7 +836,7 @@ async def execute_send_notification(
       password（QQ 邮箱填授权码）/from_email/recipients/cc/subject/body。
       subject/body 中的 ``{{变量路径}}`` 会从 ctx 解析后替换。
     - **webhook**：用 httpx POST 到指定 URL（含 auth headers）。
-    - **im** / **sms**：记录日志，预留对接企业微信/钉钉/短信网关。
+    - **im** / **sms**：尚未对接企业微信/钉钉/短信网关，直接失败，不再记成功。
 
     node_data 字段（email）：smtp_host/smtp_port/use_ssl/smtp_username/smtp_password/
     from_email/recipients/cc/subject/body/charset/attachments。
@@ -1044,15 +1053,16 @@ async def execute_send_notification(
             log(nid, _ERROR, f"webhook 发送失败: {exc}")
             return {"sent": False, "error": str(exc), "channel": "webhook"}
 
-    # im / sms 渠道：记录日志，预留对接
-    log(nid, _WARN, f"{channel} 渠道尚未对接真实发送，仅记录")
+    # im / sms 及其他未对接渠道：没有真实网关，不能记成功
+    msg = f"{channel} 渠道尚未对接企业微信/钉钉/短信网关，无法真实发送"
+    log(nid, _ERROR, msg)
     return {
-        "sent": True,
+        "sent": False,
+        "error": msg,
         "channel": channel,
         "subject": subject,
         "body": body,
         "severity": severity,
-        "note": f"{channel} 渠道为模拟发送，需对接企业微信/钉钉/短信网关",
     }
 
 
@@ -1169,13 +1179,13 @@ async def execute_human_review_node(
 ) -> dict:
     """human_review：人工介入节点。
 
-    创建审批工单（Execution 记录，status=waiting_for_approval）到数据库，
-    使其出现在工作台的待审批列表中。工作人员可在工作台点击「同意」或「拒绝」。
+    仅返回「等待审批」状态与审批配置，**不再自行创建审批工单**。
+    审批工单落库（review_meta / context 快照 / 图快照写入当前 Execution，
+    status 置 waiting_for_approval）由 ``workflow_runner`` 在暂停时统一完成，
+    复用同一行 Execution，避免一次暂停在工作台出现两条待审批记录。
 
-    同步测试模式下不阻塞等待，仅创建工单并返回工单信息。
-    线上 Celery 执行时会通过 Redis brpop 阻塞等待审批结果。
-
-    node_data 字段：``title`` / ``instructions`` / ``description``。
+    node_data 字段：``title`` / ``instructions`` / ``approvers`` /
+    ``approval_levels`` / ``timeout_hours`` / ``on_timeout`` / ``escalate_to``。
     """
     nid = _node_id(node_data)
     title = node_data.get("title") or node_data.get("label") or "人工审批工单"
@@ -1183,78 +1193,12 @@ async def execute_human_review_node(
 
     log(nid, _INFO, f"人工介入节点: title={title}")
 
-    # 创建审批工单到数据库（使工作台可见）
-    from datetime import datetime
-    from app.core.timezone import beijing_now
-    from app.database import LinkageSessionLocal
-    from app.models import Execution
-
-    workflow_id = ctx.get("workflow_id")
-    execution_id = None
-    try:
-        db = LinkageSessionLocal()
-        execution = Execution(
-            workflow_id=workflow_id,
-            status="waiting_for_approval",
-            result={
-                "alert_data": input_data,
-                "review_meta": {
-                    "title": title,
-                    "instructions": instructions,
-                    "node_id": nid,
-                    # 多级审批 + 超时处理配置
-                    "approvers": node_data.get("approvers") or [],
-                    "approval_levels": node_data.get("approval_levels") or [],
-                    "timeout_hours": node_data.get("timeout_hours") or 24,
-                    "on_timeout": node_data.get("on_timeout") or "approve",
-                    "escalate_to": node_data.get("escalate_to") or "",
-                },
-                "context": {k: v for k, v in ctx.items() if k != "_loop_config"} if ctx else None,
-            },
-            created_at=beijing_now(),
-        )
-        db.add(execution)
-        db.commit()
-        db.refresh(execution)
-        execution_id = execution.id
-        db.close()
-        log(nid, _INFO, f"已创建审批工单: execution_id={execution_id}")
-
-        # 产生待审批任务时走通知规则路由派发通知
-        try:
-            from app.core.notification_dispatch import dispatch_notification
-
-            db2 = LinkageSessionLocal()
-            try:
-                dispatch_notification(
-                    db2,
-                    event_type="approval_pending",
-                    title=f"待审批：{title}",
-                    content=(
-                        f"产生新的待审批任务。\n"
-                        f"标题：{title}\n"
-                        f"执行 ID：{execution_id}\n"
-                        f"说明：{instructions or '无'}\n"
-                        f"时间：{beijing_now().strftime('%Y-%m-%d %H:%M:%S')}"
-                    ),
-                    related_type="execution",
-                    related_id=execution_id,
-                    created_by="system",
-                )
-                log(nid, _INFO, "approval_pending 通知已派发")
-            finally:
-                db2.close()
-        except Exception as exc:  # noqa: BLE001
-            log(nid, _ERROR, f"派发 approval_pending 通知失败: {exc}")
-    except Exception as exc:  # noqa: BLE001
-        log(nid, _ERROR, f"创建审批工单失败: {exc}")
-
     return {
         "status": "waiting_for_approval",
         "message": "人工审批节点，等待工作人员处理",
         "title": title,
         "instructions": instructions,
-        "execution_id": execution_id,
+        "execution_id": ctx.get("execution_id"),
         "current_level": 0,
         "total_levels": max(1, len(node_data.get("approval_levels") or [])),
     }
@@ -1269,13 +1213,32 @@ async def execute_device_action(
     实际调用设备 API 执行封禁/解封/隔离等操作。
     """
     nid = _node_id(node_data)
-    device_id = node_data.get("device_id")
-    action_id = node_data.get("action_id")
+    raw_device_id = node_data.get("device_id")
+    raw_action_id = node_data.get("action_id")
     params = node_data.get("params") or {}
 
-    if not device_id or not action_id:
+    if not raw_device_id or not raw_action_id:
         log(nid, _ERROR, "设备动作节点：未配置设备或动作")
         return {"error": "未配置设备或动作", "output": None}
+    try:
+        device_id = int(raw_device_id)
+        action_id = int(raw_action_id)
+    except (TypeError, ValueError):
+        # 参数错误给友好提示，而不是把裸 SQL 异常（InvalidTextRepresentation）抛给用户
+        log(
+            nid,
+            _ERROR,
+            f"设备动作节点：device_id/action_id 必须是数字"
+            f"（当前 device_id={raw_device_id!r}, action_id={raw_action_id!r}）",
+        )
+        return {
+            "error": (
+                f"设备/动作 ID 必须是数字（device_id={raw_device_id!r}, "
+                f"action_id={raw_action_id!r}），请在属性面板重新选择设备与动作"
+            ),
+            "output": None,
+            "success": False,
+        }
 
     from app.database import LinkageSessionLocal
     from app.models.device import Device, DeviceAction
@@ -1699,6 +1662,8 @@ async def execute_llm(
     # 多模态图片输入
     enable_vision = bool(node_data.get("enable_vision"))
     image_urls = node_data.get("image_urls") or []
+    if enable_vision:
+        log(nid, _INFO, "LLM 节点：已启用视觉输入（请确认所选模型支持多模态，否则调用会失败）")
 
     # 变量解析：把 ${node.field} 替换为 ctx 中的值
     var_pattern = re.compile(r"\$\{([\w.]+)\}")
@@ -1725,7 +1690,21 @@ async def execute_llm(
     try:
         cfg = None
         if model_config_id:
-            cfg = db.query(LLMConfig).filter(LLMConfig.id == int(model_config_id)).first()
+            try:
+                cfg = db.query(LLMConfig).filter(LLMConfig.id == int(model_config_id)).first()
+            except (TypeError, ValueError):
+                cfg = None
+            if cfg is None:
+                # 指定了配置但不存在：显式报错，不静默回退默认模型（避免跑错模型无感知）
+                log(
+                    nid,
+                    _ERROR,
+                    f"LLM 节点：指定的模型配置不存在 model_config_id={model_config_id}，不回退默认配置",
+                )
+                return {
+                    "text": "",
+                    "error": f"模型配置不存在: model_config_id={model_config_id}，请重新选择模型",
+                }
         if cfg is None:
             # 回退到默认配置
             cfg = db.query(LLMConfig).filter(LLMConfig.is_default.is_(True)).first()
@@ -1828,7 +1807,7 @@ async def execute_llm(
     return {"text": text}
 
 
-_WAIT_MAX_SECONDS = 10
+_WAIT_MAX_SECONDS = 300
 
 
 def _text_from_input(input_data: Any) -> str:
@@ -1906,7 +1885,7 @@ async def execute_wait(
             duration = 0.0
         slept = min(max(duration, 0.0), float(_WAIT_MAX_SECONDS))
     if slept > 0:
-        log(nid, _INFO, f"wait 暂停 {slept:.1f}s（测试运行上限 {_WAIT_MAX_SECONDS}s）")
+        log(nid, _INFO, f"wait 暂停 {slept:.1f}s（上限 {_WAIT_MAX_SECONDS}s）")
         await asyncio.sleep(slept)
     return {"wait_mode": mode, "slept_seconds": slept}
 
@@ -2215,19 +2194,16 @@ async def execute_variable_assign(
 async def execute_ticket_create(
     node_data: dict, input_data: dict, ctx: dict, log: Callable[[str, str, str], None]
 ) -> dict:
-    import uuid
-
     nid = _node_id(node_data)
-    title = node_data.get("title") or node_data.get("label") or "工单"
-    ticket_id = str(uuid.uuid4())
-    log(nid, _INFO, f"ticket_create 已创建占位工单 ticket_id={ticket_id}")
+    msg = "工单创建尚未对接真实工单系统，不能生成占位工单号"
+    log(nid, _ERROR, msg)
     return {
-        "ticket_id": ticket_id,
-        "title": title,
+        "error": msg,
+        "status": "failed",
+        "title": node_data.get("title") or node_data.get("label") or "",
         "priority": node_data.get("priority") or "medium",
         "assignee": node_data.get("assignee") or "",
         "description": node_data.get("description_content") or "",
-        "status": "open",
     }
 
 
@@ -2437,6 +2413,6 @@ async def execute_node(
     executor = NODE_EXECUTORS.get(node_type)
     if executor is None:
         nid = _node_id(node_data)
-        log(nid, _INFO, f"未知节点类型 {node_type}，透传执行")
-        return {"executed": True, "node_type": node_type}
+        log(nid, _ERROR, f"未知节点类型 {node_type}，无法执行")
+        return {"error": f"未知节点类型 {node_type}，无法执行"}
     return await executor(node_data, input_data, ctx, log)

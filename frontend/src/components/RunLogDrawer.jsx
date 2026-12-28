@@ -226,6 +226,30 @@ function ExecutionRow({ exec, onRerun, rerunning }) {
           )}
           {detail && (
             <>
+              {/* 输出变量（end 节点）与运行状态（断点/续跑） */}
+              {(() => {
+                const result = detail.execution?.result
+                if (!result || typeof result !== 'object') return null
+                const outputs = result.outputs
+                const runState = result.run_state
+                const hasOutputs = outputs && Object.keys(outputs).length > 0
+                if (!hasOutputs && !runState) return null
+                return (
+                  <div className="mb-2 flex flex-col gap-1">
+                    {hasOutputs && (
+                      <CollapsibleJson label="输出变量（end 节点）" data={outputs} />
+                    )}
+                    {runState && (
+                      <CollapsibleJson
+                        label={`运行状态 run_state（${runState.status || '-'}${
+                          runState.paused_node ? `，暂停于 ${runState.paused_node}` : ''
+                        }${runState.failed_node ? `，失败于 ${runState.failed_node}` : ''}）`}
+                        data={runState}
+                      />
+                    )}
+                  </div>
+                )
+              })()}
               {/* 节点轨迹列表 */}
               <div className="mb-2">
                 <div className="mb-1 text-xs font-medium text-muted-foreground">
