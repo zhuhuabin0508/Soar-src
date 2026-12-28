@@ -56,7 +56,6 @@ export default function AssetCenterList() {
   const [showMark, setShowMark] = useState(false)
   const [markForm, setMarkForm] = useState(EMPTY_MARK_FORM)
   const [marking, setMarking] = useState(false)
-  const [busyKey, setBusyKey] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showMore, setShowMore] = useState(false)
@@ -98,32 +97,9 @@ export default function AssetCenterList() {
 
   const claim = useCallback((row) => {
     if (!canEdit || !row) return
-    // 先打开认领配置，填完归属单位、负责人、类型后再提交入库确认
+    // 先打开认领配置，填完资产名称、归属单位、负责人、类型后再提交入库确认
     setClaimRow(row)
   }, [canEdit])
-
-  const register = useCallback(async (row) => {
-    if (!canEdit || !row) return
-    setBusyKey(row.discovery_key)
-    try {
-      // 带着发现键去登记页，填好资产信息后提交入库单；提交入库单时才算认领
-      const params = new URLSearchParams({
-        mode: 'claim',
-        claim_key: row.discovery_key,
-      })
-      // 资产名称先用清洗后的名称；之后有人导入或编辑时以人工填写的值为准
-      if (row.ip) params.set('ip', row.ip)
-      if (row.host_name) params.set('name', row.host_name.slice(0, 64))
-      // 登记时带上清洗记录里的 MAC；终端类别带终端
-      if (row.mac) params.set('mac', row.mac)
-      if (row.asset_type === 'terminal') params.set('category', 'TERMINAL')
-      navigate(`/assets/center/entry-v7?${params.toString()}`)
-    } catch (e) {
-      toast.error(e.message || '操作失败')
-    } finally {
-      setBusyKey('')
-    }
-  }, [canEdit, navigate])
 
   const submitBatchMark = useCallback(async () => {
     if (!selectedKeys.length) {
@@ -225,10 +201,9 @@ export default function AssetCenterList() {
       cols.push({
         key: '_actions',
         header: '操作',
-        width: '120px',
-        sticky: showMore ? 'right' : undefined,
+        width: '88px',
+        sticky: 'right',
         render: (r) => {
-          const busy = busyKey === r.discovery_key
           if (r.pool_status === 'IN_STORAGE' || r.pool_status === 'OUT_OF_USE') {
             return r.ledger_asset_code ? (
               <button
@@ -240,7 +215,7 @@ export default function AssetCenterList() {
               </button>
             ) : '—'
           }
-          // 流转中（审批中或被退回）的记录不再提供「认领」「登记资产」：
+          // 流转中（审批中或被退回）的记录不再提供「认领」：
           // 被退回的去修改原资产，改完由原提交人在入库确认页重新提交；审批中的没有可做的操作
           if (r.pool_status === 'IN_FLOW') {
             return r.ledger_review_status === 'REJECTED' && r.ledger_asset_code ? (
@@ -258,29 +233,17 @@ export default function AssetCenterList() {
               <button
                 type="button"
                 className="text-xs text-brand hover:underline"
-                disabled={busy}
                 onClick={() => claim(r)}
               >
                 认领
               </button>
-              {/* 补充 MAC、补充 IPv6 的记录只认领，不另开登记表单；其余记录可以先填资产信息再提交入库单 */}
-              {!['FILL_MAC', 'FILL_IPV6'].includes(r.match_kind) && (
-              <button
-                type="button"
-                className="text-xs text-brand hover:underline"
-                disabled={busy}
-                onClick={() => register(r)}
-              >
-                登记资产
-              </button>
-              )}
             </div>
           )
         },
       })
     }
     return cols
-  }, [busyKey, canEdit, claim, register, navigate, showMore])
+  }, [canEdit, claim, navigate, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -290,7 +253,7 @@ export default function AssetCenterList() {
     <PageContainer>
       <PageHeader
         title="待认领资产"
-        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 认领时先补归属单位、负责人和类型，提交后进入入库确认</span>}
+        extra={<span className="text-xs text-muted-foreground">认领池（清洗后有 IP 和 MAC 的主机、终端、测绘）· 认领时先补资产名称、归属单位、负责人和类型，提交后进入入库确认</span>}
         actions={
           <>
             {canEdit && (

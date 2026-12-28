@@ -126,6 +126,13 @@ export default function AssetLedger() {
           return <span className="text-muted-foreground">—</span>
         },
       },
+      {
+        key: 'ipv6',
+        header: 'IPv6',
+        width: '220px',
+        className: '!px-2 font-mono tabular-nums',
+        render: (r) => <CellText value={r.ipv6} mono />,
+      },
       { key: 'org_name', header: '部门', width: '140px', render: (r) => <CellText value={r.org_name} /> },
       {
         key: 'status',
@@ -169,14 +176,6 @@ export default function AssetLedger() {
           </button>
         ),
       },
-      {
-        key: 'ipv6',
-        header: 'IPv6',
-        width: '220px',
-        className: 'font-mono tabular-nums',
-        // IPv6 以台账字段为准：有值显示原值，没有就空着
-        render: (r) => <span className="block truncate" title={r.ipv6 || undefined}>{r.ipv6 || ''}</span>,
-      },
       { key: 'system_name', header: '关联信息系统', width: '170px', render: (r) => <CellText value={r.system_name} /> },
       { key: 'category', header: '资产类别', width: '100px', render: (r) => <CellText value={r.category_l1_name} /> },
       { key: 'category_l2', header: '二级分类', width: '100px', render: (r) => <CellText value={r.category_l2} /> },
@@ -204,7 +203,7 @@ export default function AssetLedger() {
         key: '_actions',
         header: '操作',
         width: '108px',
-        sticky: showMore ? 'right' : undefined,
+        sticky: 'right',
         render: (r) => (
           <div className="flex gap-2 whitespace-nowrap">
             <button type="button" className="text-xs text-brand hover:underline" onClick={() => setDetailCode(r.asset_code)}>

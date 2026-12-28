@@ -56,7 +56,7 @@ from app.core.asset_pool_status import (
 
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context, resolve_write_org_node
-from app.core.data_scope import assert_in_scope, expand_descendants, org_name_map, resolve_org_scope
+from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
 from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
@@ -1439,7 +1439,8 @@ class ClaimIn(BaseModel):
     version: int | None = None
     # 认领配置：页面提交时带上；测试和旧调用可以不传，仍按 VDC 部门和来源类型开单
     org_node_id: int | None = None
-    owner_user_id: int | None = None
+    asset_name: str | None = Field(None, max_length=64)
+    owner: str | None = Field(None, max_length=128)
     category_l1: str | None = Field(None, max_length=32)
     category_l2: str | None = Field(None, max_length=64)
     remark: str | None = Field(None, max_length=500)
@@ -2815,6 +2816,63 @@ def list_discovery_pool(
     return {"items": items, "total": total, "page": page, "size": page_size}
 
 
+def _overview_rows_for_claim(db: Session, ip: str, dept_id: int | None) -> list[DepartmentAsset]:
+    """认领时按当前匹配键现查总览已入库记录。
+
+    有部门：部门 + IP。没有部门：只比 IP。这里把命中的行都返回，供认领页展示；
+    只比 IP 且命中多条时，认领定性仍按未命中处理，不在这里改匹配规则。
+    """
+    query = db.query(DepartmentAsset).filter(
+        DepartmentAsset.ip == ip,
+        DepartmentAsset.lifecycle_status == "IN_USE",
+    )
+    if dept_id is not None:
+        query = query.filter(func.coalesce(DepartmentAsset.org_node_id, 0) == dept_id)
+    return query.order_by(DepartmentAsset.id).all()
+
+
+def _serialize_claim_overview(asset: DepartmentAsset, org_names: dict[int, str]) -> dict:
+    return {
+        "id": asset.id,
+        "asset_code": asset.asset_code,
+        "asset_name": asset.asset_name or "",
+        "ip": asset.ip or "",
+        "mac": asset.mac or "",
+        "ipv6": asset.ipv6 or "",
+        "org_node_id": asset.org_node_id,
+        "org_name": org_names.get(int(asset.org_node_id)) if asset.org_node_id else None,
+        "lifecycle_status": asset.lifecycle_status,
+        "status_label": "入库",
+    }
+
+
+@router.get("/discovery/claim-preview", dependencies=[Depends(require_permission("asset_list", "view"))])
+def preview_claim_overview(
+    discovery_key: str = Query(..., min_length=1, max_length=128),
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """打开认领配置时现查资产总览：命中则返回总览记录，未命中则标明不在总览。"""
+    record = _claim_pool_record(db, discovery_key)
+    if record is None:
+        raise _err(404, "这条发现记录已不在待认领池里，请刷新")
+    classified = classify_pool_record(db, ip=record["ip"], mac=record["mac"], ipv6=record["ipv6"])
+    hits = _overview_rows_for_claim(db, record["ip"], classified["dept_id"])
+    org_names = org_name_map(db, [row.org_node_id for row in hits if row.org_node_id])
+    overview = [_serialize_claim_overview(row, org_names) for row in hits]
+    return {
+        "discovery_key": discovery_key,
+        "ip": record["ip"],
+        "mac": clean_mac(record["mac"] or "") or record["mac"] or "",
+        "ipv6": record["ipv6"] or "",
+        "match_kind": classified["kind"],
+        "match_kind_label": MATCH_KIND_LABELS.get(classified["kind"], ""),
+        "in_overview": bool(overview),
+        "overview": overview,
+        "message": "" if overview else "该资产不在资产总览里头",
+    }
+
+
 # ============ 发现认领 ============
 
 def _claim_pool_record(db: Session, discovery_key: str) -> dict | None:
@@ -2839,17 +2897,6 @@ def _claim_pool_record(db: Session, discovery_key: str) -> dict | None:
         return None
     return {"ip": row.ip, "mac": row.mac or "", "ipv6": row.ipv6 or "",
             "host_name": row.asset_name or "", "asset_type": row.asset_type or ""}
-
-
-def _claim_owner_name(db: Session, org_node_id: int, owner_user_id: int) -> str:
-    """责任负责人必须是所选单位或其下级单位的在职人员。"""
-    owner = db.query(User).filter(User.id == owner_user_id, User.is_active.is_(True)).first()
-    if owner is None or owner.org_node_id is None:
-        raise _err(422, "责任负责人不在所选单位下，请重新选择")
-    allowed = expand_descendants(db, [org_node_id])
-    if int(owner.org_node_id) not in allowed:
-        raise _err(422, "责任负责人不在所选单位下，请重新选择")
-    return ((owner.display_name or owner.username or "").strip() or owner.username)[:128]
 
 
 def _open_claim_order(
@@ -2885,6 +2932,14 @@ def _open_claim_order(
         if node is None or node.status != "active":
             raise _err(422, "所属单位已失效，请重新选择")
 
+    # 资产名称：认领人填写优先；没填时用清洗名称，名称不足 2 个字就改用 IP
+    discovered_name = (record["host_name"] or "").strip()
+    asset_name = discovered_name if 2 <= len(discovered_name) <= 64 else ip
+    if body is not None and body.asset_name is not None:
+        asset_name = body.asset_name.strip()
+        if not (2 <= len(asset_name) <= 64):
+            raise _err(422, "资产名称需 2–64 个字符")
+
     category_l1 = "TERMINAL" if record["asset_type"] == "terminal" else "UNKNOWN"
     category_l2 = None
     owner_name = None
@@ -2896,10 +2951,12 @@ def _open_claim_order(
         category_l1 = code
     if body is not None and body.category_l2:
         category_l2 = _clean(body.category_l2)
-    if body is not None and body.owner_user_id is not None:
-        if dept_id is None:
-            raise _err(422, "请先选择归属单位")
-        owner_name = _claim_owner_name(db, dept_id, body.owner_user_id)
+    if body is not None and body.category_l1:
+        owner_name = (body.owner or "").strip()[:128]
+        if not owner_name:
+            raise _err(422, "请填写责任负责人")
+    elif body is not None and body.owner:
+        owner_name = body.owner.strip()[:128] or None
     if body is not None and body.remark:
         remark = body.remark.strip()[:500] or remark
 
@@ -2927,7 +2984,7 @@ def _open_claim_order(
         raise _err(409, "资产编号生成冲突，请重试")
     asset = DepartmentAsset(
         asset_code=code,
-        asset_name=(record["host_name"] or ip)[:64],
+        asset_name=asset_name,
         ip=ip,
         mac=placeholder_mac or None,
         # 认领人选定的归属单位优先；没选时用 VDC 反查部门，给不出就空着

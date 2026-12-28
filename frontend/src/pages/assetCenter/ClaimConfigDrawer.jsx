@@ -24,49 +24,61 @@ const SUBTYPE_OPTIONS = {
 }
 
 const EMPTY_FORM = {
+  asset_name: '',
   org_node_id: '',
-  owner_user_id: '',
+  owner: '',
   category_l1: '',
   category_l2: '',
   remark: '',
 }
 
+function defaultAssetName(row) {
+  const name = (row?.host_name || '').trim()
+  if (name.length >= 2 && name.length <= 64) return name
+  return (row?.ip || '').slice(0, 64)
+}
+
+function FieldLabel({ children, required = false }) {
+  return (
+    <span className="text-xs text-muted-foreground">
+      {children}
+      {required ? <span className="ml-0.5 text-danger">*</span> : null}
+    </span>
+  )
+}
+
 export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSubmitted }) {
   const navigate = useNavigate()
   const [form, setForm] = useState(EMPTY_FORM)
-  const [owners, setOwners] = useState([])
-  const [loadingOwners, setLoadingOwners] = useState(false)
   const [submitting, setSubmitting] = useState(false)
+  const [preview, setPreview] = useState(null)
+  const [previewLoading, setPreviewLoading] = useState(false)
+  const [previewError, setPreviewError] = useState('')
 
   useEffect(() => {
     if (!open || !row) return
     setForm({
       ...EMPTY_FORM,
+      asset_name: defaultAssetName(row),
       org_node_id: row.vdc_org_node_id ? String(row.vdc_org_node_id) : '',
       category_l1: row.asset_type === 'terminal' ? 'TERMINAL' : '',
     })
-    setOwners([])
-  }, [open, row])
-
-  useEffect(() => {
-    if (!open || !form.org_node_id) {
-      setOwners([])
-      return undefined
-    }
+    setPreview(null)
+    setPreviewError('')
+    setPreviewLoading(true)
     let cancelled = false
-    setLoadingOwners(true)
-    assetV7Api.orgUsers(form.org_node_id)
+    assetV7Api.claimPreview(row.discovery_key)
       .then((res) => {
-        if (!cancelled) setOwners(res.items || [])
+        if (!cancelled) setPreview(res)
       })
-      .catch(() => {
-        if (!cancelled) setOwners([])
+      .catch((e) => {
+        if (!cancelled) setPreviewError(e.message || '查询资产总览失败')
       })
       .finally(() => {
-        if (!cancelled) setLoadingOwners(false)
+        if (!cancelled) setPreviewLoading(false)
       })
     return () => { cancelled = true }
-  }, [open, form.org_node_id])
+  }, [open, row])
 
   const subtypes = useMemo(
     () => SUBTYPE_OPTIONS[form.category_l1] || [],
@@ -77,16 +89,18 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
 
   const submit = async () => {
     if (!row) return
+    if (!form.asset_name.trim() || form.asset_name.trim().length < 2) return toast.error('请填写资产名称（2–64 个字符）')
     if (!form.org_node_id) return toast.error('请选择归属单位')
+    if (!form.owner.trim()) return toast.error('请填写责任负责人')
     if (!form.category_l1) return toast.error('请选择资产类型')
     if (!form.category_l2) return toast.error('请选择细分类型')
-    if (owners.length > 0 && !form.owner_user_id) return toast.error('请选择责任负责人')
     setSubmitting(true)
     try {
       const res = await assetV7Api.claim({
         discovery_key: row.discovery_key,
         org_node_id: Number(form.org_node_id),
-        owner_user_id: form.owner_user_id ? Number(form.owner_user_id) : null,
+        asset_name: form.asset_name.trim(),
+        owner: form.owner.trim(),
         category_l1: form.category_l1,
         category_l2: form.category_l2,
         remark: form.remark.trim() || null,
@@ -119,21 +133,76 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
     >
       {row && (
         <div className="space-y-4">
-          <div className="rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs text-muted-foreground">
-            <div className="font-mono text-foreground">{row.ip || '—'}</div>
-            <div className="mt-1">
-              {[row.host_name, row.mac, row.source_label].filter(Boolean).join(' · ') || '待认领记录'}
-            </div>
+          <div className="space-y-1.5 rounded-lg border border-border bg-secondary/40 px-3 py-2 text-xs">
+            {[
+              ['IP', row.ip, true],
+              ['MAC', row.mac, true],
+              ['资产名称', row.host_name, false],
+              ['部门', row.vdc_org_name, false],
+              ['来源', row.source_label, false],
+            ].map(([label, value, mono]) => (
+              <div key={label} className="flex items-start gap-3">
+                <span className="w-14 shrink-0 text-muted-foreground">{label}</span>
+                <span className={`min-w-0 break-all text-foreground ${mono ? 'font-mono tabular-nums' : ''}`}>
+                  {value || '—'}
+                </span>
+              </div>
+            ))}
+          </div>
+
+          <div className="space-y-2 rounded-lg border border-border px-3 py-2 text-xs">
+            <div className="font-medium text-foreground">资产总览</div>
+            {previewLoading ? (
+              <div className="text-muted-foreground">正在查询资产总览…</div>
+            ) : previewError ? (
+              <div className="text-danger">{previewError}</div>
+            ) : preview?.in_overview ? (
+              <div className="space-y-2">
+                {(preview.overview || []).map((item) => (
+                  <div key={item.id || item.asset_code} className="space-y-1.5">
+                    {[
+                      ['资产编号', item.asset_code, false],
+                      ['资产名称', item.asset_name, false],
+                      ['IP', item.ip, true],
+                      ['MAC', item.mac, true],
+                      ['IPv6', item.ipv6, true],
+                      ['部门', item.org_name, false],
+                      ['状态', item.status_label, false],
+                    ].map(([label, value, mono]) => (
+                      <div key={label} className="flex items-start gap-3">
+                        <span className="w-14 shrink-0 text-muted-foreground">{label}</span>
+                        <span className={`min-w-0 break-all text-foreground ${mono ? 'font-mono tabular-nums' : ''}`}>
+                          {value || '—'}
+                        </span>
+                      </div>
+                    ))}
+                  </div>
+                ))}
+              </div>
+            ) : (
+              <div className="text-muted-foreground">{preview?.message || '该资产不在资产总览里头'}</div>
+            )}
           </div>
 
           <label className="block space-y-1.5">
-            <span className="text-xs text-muted-foreground">归属单位</span>
+            <FieldLabel required>资产名称</FieldLabel>
+            <input
+              className="input-base h-9 w-full"
+              maxLength={64}
+              placeholder="2–64 个字符"
+              value={form.asset_name}
+              onChange={(e) => setField('asset_name', e.target.value)}
+            />
+          </label>
+
+          <label className="block space-y-1.5">
+            <FieldLabel required>归属单位</FieldLabel>
             <CompactSelect
               block
               searchable
               disabled={Boolean(row.vdc_org_node_id)}
               value={form.org_node_id}
-              onChange={(e) => setForm((prev) => ({ ...prev, org_node_id: e.target.value, owner_user_id: '' }))}
+              onChange={(e) => setField('org_node_id', e.target.value)}
             >
               <option value="">输入单位名称关键字模糊搜索...</option>
               {orgOptions.map((item) => (
@@ -146,25 +215,18 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
           </label>
 
           <label className="block space-y-1.5">
-            <span className="text-xs text-muted-foreground">责任负责人</span>
-            <CompactSelect
-              block
-              searchable
-              disabled={!form.org_node_id || loadingOwners}
-              value={form.owner_user_id}
-              onChange={(e) => setField('owner_user_id', e.target.value)}
-            >
-              <option value="">
-                {!form.org_node_id ? '请先选择归属单位' : (loadingOwners ? '加载中…' : (owners.length ? '请选择' : '该单位暂无人员'))}
-              </option>
-              {owners.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
-              ))}
-            </CompactSelect>
+            <FieldLabel required>责任负责人</FieldLabel>
+            <input
+              className="input-base h-9 w-full"
+              maxLength={128}
+              placeholder="填写负责人姓名"
+              value={form.owner}
+              onChange={(e) => setField('owner', e.target.value)}
+            />
           </label>
 
           <label className="block space-y-1.5">
-            <span className="text-xs text-muted-foreground">资产类型</span>
+            <FieldLabel required>资产类型</FieldLabel>
             <CompactSelect
               block
               value={form.category_l1}
@@ -178,7 +240,16 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
           </label>
 
           <div className="space-y-1.5">
-            <span className="text-xs text-muted-foreground">细分类型</span>
+            <div className="flex items-center justify-between gap-2">
+              <FieldLabel required>细分类型</FieldLabel>
+              <button
+                type="button"
+                className="text-xs text-brand hover:underline"
+                onClick={() => navigate('/assets/center/tags')}
+              >
+                维护分类
+              </button>
+            </div>
             <CompactSelect
               block
               disabled={!form.category_l1}
@@ -190,17 +261,10 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
                 <option key={item} value={item}>{item}</option>
               ))}
             </CompactSelect>
-            <button
-              type="button"
-              className="btn-secondary btn-sm"
-              onClick={() => navigate('/assets/center/tags')}
-            >
-              维护
-            </button>
           </div>
 
           <label className="block space-y-1.5">
-            <span className="text-xs text-muted-foreground">认领备注</span>
+            <FieldLabel>认领备注</FieldLabel>
             <textarea
               className="min-h-[96px] w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-brand"
               maxLength={500}

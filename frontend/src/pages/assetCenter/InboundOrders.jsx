@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { CheckCircle2, RefreshCw } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
+import { Modal } from '../../components/Dialog'
 import { useAuthStore } from '../../store/authStore'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
@@ -39,6 +40,9 @@ export default function InboundOrders() {
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [showMore, setShowMore] = useState(false)
+  const [rejectRow, setRejectRow] = useState(null)
+  const [rejectReason, setRejectReason] = useState('')
+  const [rejecting, setRejecting] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -101,22 +105,38 @@ export default function InboundOrders() {
     }
   }, [load])
 
-  const reject = useCallback(async (row) => {
+  const openReject = useCallback((row) => {
+    setRejectRow(row)
+    setRejectReason('')
+  }, [])
+
+  const closeReject = useCallback(() => {
+    if (rejecting) return
+    setRejectRow(null)
+    setRejectReason('')
+  }, [rejecting])
+
+  const submitReject = useCallback(async () => {
+    if (!rejectRow) return
+    const reason = rejectReason.trim()
     // 退回原因必填 5–200 字（V7 §4.6.4）
-    const reason = window.prompt('请填写退回原因（至少 5 个字）', '')
-    if (!reason) return
-    if (reason.trim().length < 5) {
+    if (reason.length < 5) {
       toast.error('退回原因至少 5 个字')
       return
     }
+    setRejecting(true)
     try {
-      await assetV7Api.rejectInbound(row.order_no, { version: row.version, reason: reason.trim() })
+      await assetV7Api.rejectInbound(rejectRow.order_no, { version: rejectRow.version, reason })
       toast.success('已退回，等待提交人修改')
+      setRejectRow(null)
+      setRejectReason('')
       load()
     } catch (e) {
       toast.error(e.message || '退回失败')
+    } finally {
+      setRejecting(false)
     }
-  }, [load])
+  }, [rejectRow, rejectReason, load])
 
   const resubmit = useCallback(async (row) => {
     const ok = await confirm({
@@ -168,16 +188,20 @@ export default function InboundOrders() {
     cols.push({
       key: '_actions',
       header: '操作',
-      width: '170px',
-      sticky: showMore ? 'right' : undefined,
+      width: '190px',
+      sticky: 'right',
       render: (r) => (
         <div className="flex gap-2 whitespace-nowrap">
           {canConfirm && r.status === 'PENDING' && (
             <>
-              <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>
-                确认入库
-              </button>
-              <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => reject(r)}>
+              {Number(r.applicant_id) === Number(currentUserId) ? (
+                <span className="text-xs text-muted-foreground">待他人确认</span>
+              ) : (
+                <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>
+                  确认入库
+                </button>
+              )}
+              <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => openReject(r)}>
                 退回
               </button>
             </>
@@ -203,7 +227,7 @@ export default function InboundOrders() {
       ),
     })
     return cols
-  }, [tab, canConfirm, approve, reject, resubmit, navigate, currentUserId, showMore])
+  }, [tab, canConfirm, approve, openReject, resubmit, navigate, currentUserId, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -264,6 +288,41 @@ export default function InboundOrders() {
         onPageChange={setPage}
         onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
       />
+
+      <Modal
+        open={Boolean(rejectRow)}
+        title="退回修改"
+        onClose={closeReject}
+        size="sm"
+        footer={(
+          <>
+            <button type="button" className="btn-secondary btn-sm" onClick={closeReject} disabled={rejecting}>
+              取消
+            </button>
+            <button type="button" className="btn-primary btn-sm" onClick={submitReject} disabled={rejecting}>
+              {rejecting ? '提交中…' : '确认退回'}
+            </button>
+          </>
+        )}
+      >
+        {rejectRow && (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              将「{rejectRow.asset_name || rejectRow.ip}」（{rejectRow.ip || '—'}）退回给提交人修改。
+            </p>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-muted-foreground">退回原因</span>
+              <textarea
+                className="min-h-[96px] w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-brand"
+                maxLength={200}
+                placeholder="至少 5 个字，说明需要改什么"
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+              />
+            </label>
+          </div>
+        )}
+      </Modal>
     </PageContainer>
   )
 }

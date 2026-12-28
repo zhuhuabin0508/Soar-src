@@ -2,6 +2,7 @@ import { useCallback, useEffect, useMemo, useState } from 'react'
 import { Plus, RefreshCw } from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
+import { Modal } from '../../components/Dialog'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
 import {
@@ -44,6 +45,9 @@ export default function OutboundOrders() {
   const [applyForm, setApplyForm] = useState({ asset_code: '', reason_type: 'OFFLINE', reason: '' })
   const [submitting, setSubmitting] = useState(false)
   const [showMore, setShowMore] = useState(false)
+  const [rejectRow, setRejectRow] = useState(null)
+  const [rejectReason, setRejectReason] = useState('')
+  const [rejecting, setRejecting] = useState(false)
 
   const load = useCallback(async () => {
     setLoading(true)
@@ -104,21 +108,37 @@ export default function OutboundOrders() {
     }
   }, [load])
 
-  const reject = useCallback(async (row) => {
-    const reason = window.prompt('请填写驳回原因（至少 5 个字）', '')
-    if (!reason) return
-    if (reason.trim().length < 5) {
+  const openReject = useCallback((row) => {
+    setRejectRow(row)
+    setRejectReason('')
+  }, [])
+
+  const closeReject = useCallback(() => {
+    if (rejecting) return
+    setRejectRow(null)
+    setRejectReason('')
+  }, [rejecting])
+
+  const submitReject = useCallback(async () => {
+    if (!rejectRow) return
+    const reason = rejectReason.trim()
+    if (reason.length < 5) {
       toast.error('驳回原因至少 5 个字')
       return
     }
+    setRejecting(true)
     try {
-      await assetV7Api.rejectOutbound(row.order_no, { version: row.version, reason: reason.trim() })
+      await assetV7Api.rejectOutbound(rejectRow.order_no, { version: rejectRow.version, reason })
       toast.success('已驳回，资产保持在用')
+      setRejectRow(null)
+      setRejectReason('')
       load()
     } catch (e) {
       toast.error(e.message || '驳回失败')
+    } finally {
+      setRejecting(false)
     }
-  }, [load])
+  }, [rejectRow, rejectReason, load])
 
   const cancel = useCallback(async (row) => {
     const ok = await confirm({
@@ -168,13 +188,13 @@ export default function OutboundOrders() {
       key: '_actions',
       header: '操作',
       width: '140px',
-      sticky: showMore ? 'right' : undefined,
+      sticky: 'right',
       render: (r) => (
         <div className="flex gap-2 whitespace-nowrap">
           {canApply && r.status === 'PENDING' && (
             <>
               <button type="button" className="text-xs text-brand hover:underline" onClick={() => approve(r)}>通过</button>
-              <button type="button" className="text-xs text-danger hover:underline" onClick={() => reject(r)}>驳回</button>
+              <button type="button" className="text-xs text-danger hover:underline" onClick={() => openReject(r)}>驳回</button>
               <button type="button" className="text-xs text-muted-foreground hover:underline" onClick={() => cancel(r)}>撤回</button>
             </>
           )}
@@ -182,7 +202,7 @@ export default function OutboundOrders() {
       ),
     })
     return cols
-  }, [canApply, approve, reject, cancel, showMore])
+  }, [canApply, approve, openReject, cancel, showMore])
 
   if (error) {
     return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
@@ -277,6 +297,41 @@ export default function OutboundOrders() {
         onPageChange={setPage}
         onPageSizeChange={(size) => { setPageSize(size); setPage(1) }}
       />
+
+      <Modal
+        open={Boolean(rejectRow)}
+        title="驳回退库"
+        onClose={closeReject}
+        size="sm"
+        footer={(
+          <>
+            <button type="button" className="btn-secondary btn-sm" onClick={closeReject} disabled={rejecting}>
+              取消
+            </button>
+            <button type="button" className="btn-primary btn-sm" onClick={submitReject} disabled={rejecting}>
+              {rejecting ? '提交中…' : '确认驳回'}
+            </button>
+          </>
+        )}
+      >
+        {rejectRow && (
+          <div className="space-y-3">
+            <p className="text-sm text-muted-foreground">
+              驳回「{rejectRow.asset_name || rejectRow.ip}」的退库申请后，资产保持在用。
+            </p>
+            <label className="block space-y-1.5">
+              <span className="text-xs text-muted-foreground">驳回原因</span>
+              <textarea
+                className="min-h-[96px] w-full rounded-lg border border-border bg-background px-3 py-2 text-sm text-foreground outline-none focus:border-brand"
+                maxLength={200}
+                placeholder="至少 5 个字"
+                value={rejectReason}
+                onChange={(e) => setRejectReason(e.target.value)}
+              />
+            </label>
+          </div>
+        )}
+      </Modal>
     </PageContainer>
   )
 }

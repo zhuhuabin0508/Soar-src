@@ -83,12 +83,12 @@ const COLUMNS = {
     base: [
       { key: 'ip', header: 'IPv4', width: '132px', sticky: 'left', ...mono, render: (r) => text(r.ip) },
       { key: 'mac', header: 'MAC', width: '148px', ...mono, render: (r) => text(r.mac) },
+      { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
       FLOW_COLUMN,
       { key: 'asset_name', header: '资产名称', width: '160px', render: (r) => text(r.asset_name) },
       { key: 'source_code', header: '来源', width: '80px', render: (r) => sourceTag(r.source_code) },
     ],
     extra: [
-      { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
       { key: 'asset_type', header: '类型', width: '80px', render: (r) => label(TYPE_LABELS, r.asset_type) },
       { key: 'status', header: '在线状态', width: '90px', render: (r) => statusBadge(r.status, STATUS_LABELS) },
       { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => text(r.updated_at) },
@@ -98,12 +98,12 @@ const COLUMNS = {
     base: [
       { key: 'ip', header: 'IPv4', width: '132px', sticky: 'left', ...mono, render: (r) => text(r.ip) },
       { key: 'mac', header: 'MAC', width: '148px', ...mono, render: (r) => text(r.mac) },
+      { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
       FLOW_COLUMN,
       SURFACE_KIND_COLUMN,
       { key: 'source_code', header: '来源', width: '80px', render: (r) => sourceTag(r.source_code) },
     ],
     extra: [
-      { key: 'ipv6', header: 'IPv6', width: '220px', ...mono, render: (r) => text(r.ipv6) },
       { key: 'state', header: '在线状态', width: '90px', render: (r) => statusBadge(r.state, STATUS_LABELS) },
       { key: 'discover_way', header: '探测方式', width: '110px', render: (r) => text(r.discover_way) },
       { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => text(r.updated_at) },
