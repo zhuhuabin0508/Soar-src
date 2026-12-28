@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.api.v1 import asset_v7
 from app.api.v1.asset_v7 import AssetIn, ClaimIn, OrderActionIn
+from app.core import asset_pool_status
 from app.core.asset_pool_status import sync_pool_inbound_status
 from app.database import Base
 from app.models.asset_v7 import (
@@ -65,6 +66,14 @@ def db():
     def _register_pg_functions(dbapi_connection, _record):
         dbapi_connection.create_function("concat", -1, lambda *parts: "".join(str(p) for p in parts if p is not None))
         dbapi_connection.create_function("btrim", 1, lambda value: value.strip() if isinstance(value, str) else value)
+        dbapi_connection.create_function(
+            "split_part", 3,
+            lambda value, delimiter, index: (
+                str(value).split(delimiter)[int(index) - 1]
+                if value is not None and 0 <= int(index) - 1 < len(str(value).split(delimiter))
+                else ""
+            ),
+        )
 
     swapped = []
     for table in _TABLES:
@@ -539,5 +548,29 @@ def test_inbound_auto_link_uses_ip_and_mac_for_host_and_surface():
     assert "JT:jt-97" in linked
     assert "FY:fy-97" in linked
     assert "TQ:tq-97" not in linked
+
+
+def test_mac_select_saves_mac_even_when_pool_sync_fails(monkeypatch):
+    """选 MAC 时回写失败只记警告：MAC 仍然保存成功，接口不报错。"""
+    asset = _ledger("10.0.9.31", mac=None)
+    _host("QT", "qt-931", "10.0.9.31", "AA:BB:CC:DD:EE:31")
+
+    def _boom(*args, **kwargs):
+        raise RuntimeError("模拟回写失败")
+
+    monkeypatch.setattr(asset_pool_status, "sync_pool_inbound_status_for_ips", _boom)
+
+    result = asset_v7.ledger_select_mac(
+        asset.asset_code,
+        asset_v7.MacSelectIn(mac="AA:BB:CC:DD:EE:31", reason="人工确认"),
+        db=_DB,
+        current=ADMIN,
+    )
+
+    assert result["mac"] == "AA:BB:CC:DD:EE:31"
+    assert result["pool_status_error"]
+    _DB.expire_all()
+    saved = _DB.query(DepartmentAsset).filter(DepartmentAsset.id == asset.id).one()
+    assert saved.mac == "AA:BB:CC:DD:EE:31"
 
 

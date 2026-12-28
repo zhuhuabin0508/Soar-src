@@ -2980,6 +2980,7 @@ def confirm_import(
 
     imported, failed = 0, 0
     written_asset_ids: list[int] = []
+    written_ips: set[str] = set()
     writer_fn = _confirm_writers[batch.template_code]
     for row in rows:
         normalized = row.normalized_data or {}
@@ -2990,6 +2991,9 @@ def confirm_import(
             row.target_id = target_id
             if target_table == "department_assets":
                 written_asset_ids.append(target_id)
+                ip = str(normalized.get("ip") or "").strip()
+                if ip:
+                    written_ips.add(ip)
             imported += 1
         except RowError as exc:
             row.validation_status = "ERROR"
@@ -3002,9 +3006,11 @@ def confirm_import(
             row.error_message = f"写入失败：{exc}"[:500]
             failed += 1
     # 导入不自动补 MAC：MAC 空着就保持空着，等对应的待认领记录认领、审批通过后再补
-    # 台账有变化：按批回写待认领池和总览的比较结果，页面打开时不再逐条现算；
-    # 回写在保存点里执行，失败不影响已经写入的资产
-    pool_status, pool_status_error = sync_pool_inbound_status_safely(db)
+    # 台账有变化：只回写本次写入资产涉及的 IP；回写失败不影响已经写入的资产
+    if written_ips:
+        pool_status, pool_status_error = sync_pool_inbound_status_safely(db, written_ips)
+    else:
+        pool_status, pool_status_error = {}, ""
     batch.imported_rows = imported
     batch.error_rows = batch.error_rows + failed
     batch.status = "COMPLETED" if failed == 0 else "COMPLETED_WITH_ERRORS"
@@ -3283,6 +3289,7 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
         for item in normalized.get("extra_systems") or []
     )
     primary_linked = False
+    linked_any = False
     for position, (system_id, subsystem_id, system_name, subsystem_name) in enumerate(links):
         system = None
         if system_id is not None:
@@ -3317,6 +3324,7 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
                 created_by=current.id,
             )
         )
+        linked_any = True
         if position == 0:
             asset.system_id = system.id
             asset.system_name = system.system_name
@@ -3327,6 +3335,8 @@ def _confirm_asset_import(db: Session, normalized: dict, batch: AssetImportBatch
         # 系统对不上的资产只保留填写的名称，后续可在资产详情里重新关联
         asset.system_name = normalized["system_name"]
         asset.subsystem_name = normalized.get("subsystem_name")
+    # 分层标记与手工录入/系统关联接口保持一致：真正挂上至少一条系统关联才算业务层资产
+    asset.layer_business = linked_any
     db.flush()
     return "department_assets", asset.id
 

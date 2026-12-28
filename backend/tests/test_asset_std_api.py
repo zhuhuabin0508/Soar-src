@@ -82,6 +82,14 @@ def _reset_tables(tmp_path):
     @event.listens_for(_engine, "connect")
     def _set_wal(dbapi_connection, _record):
         dbapi_connection.execute("PRAGMA journal_mode=WAL")
+        dbapi_connection.create_function(
+            "split_part", 3,
+            lambda value, delimiter, index: (
+                str(value).split(delimiter)[int(index) - 1]
+                if value is not None and 0 <= int(index) - 1 < len(str(value).split(delimiter))
+                else ""
+            ),
+        )
 
     _SessionLocal = sessionmaker(bind=_engine, autoflush=False, autocommit=False)
     # SQLite 渲染不了 PostgreSQL 的 JSONB，建表期间把这些列临时按普通 JSON 处理

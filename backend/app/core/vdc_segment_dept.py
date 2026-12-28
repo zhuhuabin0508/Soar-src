@@ -181,8 +181,19 @@ def lookup_vdc_dept(db: Session, ip: str, *, index=None) -> dict:
     - 这一组绑定了不止一个部门：给不出部门，部门为空（``dept_status='multi_dept'``）。
 
     ``index`` 是 ``load_vdc_index`` 的结果，批量查询时传入可以避免重复加载网段。
+    非法 IPv4 按未命中返回，不向调用方抛异常。
     """
-    address = ipaddress.IPv4Address(str(ip).strip())
+    try:
+        address = ipaddress.IPv4Address(str(ip).strip())
+    except ValueError:
+        return {
+            "ip": str(ip or "").strip(),
+            "matched": False,
+            "segments": [],
+            "org_node_id": None,
+            "org_name": None,
+            "dept_status": "miss",
+        }
     best = _longest_segments(load_vdc_index(db) if index is None else index, address)
     result = {
         "ip": str(address),

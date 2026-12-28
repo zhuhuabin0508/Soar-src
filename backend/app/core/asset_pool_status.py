@@ -178,29 +178,39 @@ def classify_pool_record(db: Session, *, ip: str, mac: str, ipv6: str, lock: boo
     return result
 
 
-def sync_pool_inbound_status(db: Session) -> dict:
-    """按批比较待认领池和总览，把比较结果回写到认领标记表，返回统计。"""
+def _sync_pool_inbound_status(db: Session, ips: set[str] | None = None) -> dict:
+    """比较待认领池和总览，把比较结果回写到认领标记表，返回统计。
+
+    ``ips`` 为空表示全量回写；传入 IP 集合时只重算这些 IP 对应的池行与标记，
+    同一 IP 的 MAC 计数仍按该 IP 在清洗表里的全部真实 MAC 计算。
+    """
     from app.api.v1.asset_v7 import _discovery_pool_subquery
 
     # 先把本次事务里对台账的修改送到数据库，下面的查询才能读到最新值
     db.flush()
     pool = _discovery_pool_subquery()
-    pool_rows = db.execute(select(
+    pool_stmt = select(
         pool.c.source_code, pool.c.source_table, pool.c.source_id, pool.c.ip, pool.c.mac, pool.c.ipv6,
-    )).all()
+    )
+    if ips is not None:
+        pool_stmt = pool_stmt.where(pool.c.ip.in_(sorted(ips)))
+    pool_rows = db.execute(pool_stmt).all()
     vdc_index = load_vdc_index(db)
-    ips = sorted({row[3] for row in pool_rows if row[3]})
-    dept_by_ip = {ip: lookup_vdc_dept(db, ip, index=vdc_index)["org_node_id"] for ip in ips}
-    real_macs = real_mac_counts(db, ips)
+    ips_in_pool = sorted({row[3] for row in pool_rows if row[3]})
+    dept_by_ip = {ip: lookup_vdc_dept(db, ip, index=vdc_index)["org_node_id"] for ip in ips_in_pool}
+    real_macs = real_mac_counts(db, ips_in_pool)
 
     # 总览索引：有部门按 (部门, IP)，没有部门按 IP；只统计已入库的记录
     by_dept_ip: dict[tuple[int, str], list] = defaultdict(list)
     by_ip: dict[str, list] = defaultdict(list)
     lifecycle_by_id: dict[int, str] = {}
-    for asset_id, ip, mac, ipv6, org_id, lifecycle in db.query(
+    ledger_query = db.query(
         DepartmentAsset.id, DepartmentAsset.ip, DepartmentAsset.mac,
         DepartmentAsset.ipv6, DepartmentAsset.org_node_id, DepartmentAsset.lifecycle_status,
-    ):
+    )
+    if ips is not None:
+        ledger_query = ledger_query.filter(DepartmentAsset.ip.in_(sorted(ips)))
+    for asset_id, ip, mac, ipv6, org_id, lifecycle in ledger_query:
         lifecycle_by_id[asset_id] = lifecycle or ""
         if lifecycle != "IN_USE" or not ip:
             continue
@@ -232,7 +242,11 @@ def sync_pool_inbound_status(db: Session) -> dict:
         "pool_rows": len(pool_rows), "linked": 0, "new_links": 0, "cleared_links": 0,
         "by_kind": dict(Counter(item["kind"] for item in results.values())),
     }
-    existing = {mark.discovery_key: mark for mark in db.query(AssetDiscoveryMark).all()}
+    keys = list(results.keys())
+    existing = {
+        mark.discovery_key: mark
+        for mark in db.query(AssetDiscoveryMark).filter(AssetDiscoveryMark.discovery_key.in_(keys))
+    } if keys else {}
     for key, item in results.items():
         mark = existing.get(key)
         if mark is None:
@@ -282,14 +296,32 @@ def sync_pool_inbound_status(db: Session) -> dict:
     return stats
 
 
-def sync_pool_inbound_status_safely(db: Session) -> tuple[dict, str]:
+def sync_pool_inbound_status(db: Session) -> dict:
+    """全量比较一次待认领池和总览（启动回写、清洗完成后使用）。"""
+    return _sync_pool_inbound_status(db, None)
+
+
+def sync_pool_inbound_status_for_ips(db: Session, ips) -> dict:
+    """按 IP 集合增量回写：只重算这些 IP 的池行与标记。
+
+    同一 IP 的 MAC 计数仍取该 IP 在清洗表里的全部真实 MAC，与全量回写口径一致；
+    请求路径（选 MAC、入库审批、导入确认）用它避免全表扫描。
+    """
+    wanted = {str(ip).strip() for ip in (ips or ()) if str(ip or "").strip()}
+    if not wanted:
+        return {"pool_rows": 0, "linked": 0, "new_links": 0, "cleared_links": 0, "by_kind": {}}
+    return _sync_pool_inbound_status(db, wanted)
+
+
+def sync_pool_inbound_status_safely(db: Session, ips=None) -> tuple[dict, str]:
     """在保存点里回写：回写失败只回滚回写本身，不影响同一事务里已经完成的清洗或导入。
 
-    返回 ``(统计, 失败原因)``；成功时失败原因为空字符串。
+    ``ips`` 传入时按 IP 增量回写，不传则全量。返回 ``(统计, 失败原因)``；
+    成功时失败原因为空字符串。
     """
     try:
         with db.begin_nested():
-            stats = sync_pool_inbound_status(db)
+            stats = sync_pool_inbound_status_for_ips(db, ips) if ips else sync_pool_inbound_status(db)
         return stats, ""
     except Exception as exc:  # noqa: BLE001
         logger.warning("认领池比较结果回写失败: %s", exc)

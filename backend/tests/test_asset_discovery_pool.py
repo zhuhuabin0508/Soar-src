@@ -52,8 +52,16 @@ def db():
 
     @event.listens_for(engine, "connect")
     def _register_pg_functions(dbapi_connection, _record):
-        # 认领池列表接口用了 PostgreSQL 的 concat，SQLite 里补一个同名的
+        # 认领池用了 PostgreSQL 的 concat / split_part，SQLite 里补同名函数
         dbapi_connection.create_function("concat", -1, lambda *parts: "".join(str(p) for p in parts if p is not None))
+        dbapi_connection.create_function(
+            "split_part", 3,
+            lambda value, delimiter, index: (
+                str(value).split(delimiter)[int(index) - 1]
+                if value is not None and 0 <= int(index) - 1 < len(str(value).split(delimiter))
+                else ""
+            ),
+        )
     swapped = []
     for table in _TABLES:
         for column in table.columns:

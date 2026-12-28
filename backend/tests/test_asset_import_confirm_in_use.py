@@ -15,6 +15,7 @@ from sqlalchemy.pool import StaticPool
 
 sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
+from app.api.v1 import asset_v7
 from app.api.v1 import asset_v7_import as imp
 from app.api.v1.asset_v7_import import RowError, TEMPLATES
 from app.database import Base
@@ -57,6 +58,14 @@ def _session():
     @event.listens_for(engine, "connect")
     def _register_btrim(dbapi_connection, _record):
         dbapi_connection.create_function("btrim", 1, lambda value: value.strip() if isinstance(value, str) else value)
+        dbapi_connection.create_function(
+            "split_part", 3,
+            lambda value, delimiter, index: (
+                str(value).split(delimiter)[int(index) - 1]
+                if value is not None and 0 <= int(index) - 1 < len(str(value).split(delimiter))
+                else ""
+            ),
+        )
 
     swapped = []
     for table in _TABLES:
@@ -259,3 +268,27 @@ def test_confirm_import_does_not_fill_mac():
     mark = _DB.query(AssetDiscoveryMark).filter(AssetDiscoveryMark.source_code == "QT").one()
     assert mark.match_kind == "FILL_MAC" and mark.ledger_asset_id == imported.id
     assert _DB.query(AssetLifecycleOrder).count() == 0
+
+
+def test_import_with_system_sets_layer_business(db):
+    """导入行挂上业务系统后，业务层标记与手工录入一致，按「业务层 = 是」能筛到。"""
+    _import("TPL-01", _one_sheet("关联IP资产信息", LINK_ROW))
+    asset = _ledger("10.0.0.10")[0]
+    assert asset.system_id is not None
+    assert asset.layer_business is True
+
+    query = asset_v7._apply_ledger_filters(
+        _DB, _DB.query(DepartmentAsset),
+        keyword=None, lifecycle_status="ALL", org_ids=None, system_id=None, category=None,
+        category_group=None, risk=None, inbound_mode=None, deploy_env=None,
+        host_protection=None, terminal_protection=None, mlps_level=None, is_critical_infra=None,
+        layer_business="true", layer_database=None, updated_days=None, ip_range=None,
+    )
+    assert [row.ip for row in query.all()] == ["10.0.0.10"]
+
+
+def test_import_without_system_keeps_layer_business_false(db):
+    _import("TPL-04", _one_sheet("IP资产信息", DEVICE_ROW))
+    asset = _ledger("10.0.0.9")[0]
+    assert asset.system_id is None
+    assert asset.layer_business is False

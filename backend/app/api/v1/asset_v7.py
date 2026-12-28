@@ -32,10 +32,11 @@ from typing import Any, Iterable
 from fastapi import APIRouter, Depends, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from pydantic import BaseModel, Field
-from sqlalchemy import String, and_, case, func, literal, or_, select, union_all
+from sqlalchemy import Integer, String, and_, case, cast, func, literal, or_, select, union_all
 from sqlalchemy.orm import Session, aliased
 
 from app.core.asset_cleaners import clean_mac
+from app.core.csv_export import csv_formula_safe
 from app.core.vdc_segment_dept import lookup_vdc_dept
 from app.core.asset_mac import MacConflict, mac_candidates, select_ledger_mac
 from app.core.asset_pool_status import (
@@ -50,7 +51,6 @@ from app.core.asset_pool_status import (
     NEED_CLAIM_KINDS,
     classify_pool_record,
     ledger_hits,
-    sync_pool_inbound_status,
     sync_pool_inbound_status_safely,
 )
 
@@ -1098,7 +1098,7 @@ def export_ledger(
             "remark": asset.remark or "",
             "updated_at": to_beijing_iso(asset.updated_at) or "",
         }
-        writer.writerow([values.get(key, "") for key, _ in EXPORT_COLUMNS])
+        writer.writerow([csv_formula_safe(values.get(key, "")) for key, _ in EXPORT_COLUMNS])
     buffer.seek(0)
     filename = f"asset_ledger_{beijing_now().strftime('%Y%m%d_%H%M%S')}.csv"
     return StreamingResponse(
@@ -1859,13 +1859,13 @@ def ledger_select_mac(
     asset.version = int(asset.version or 1) + 1
     asset.updated_by = current.id
     _audit(db, current, "mac_select", "department_asset", asset_code, {"mac": asset.mac, "source": source})
-    # 台账的 MAC 变了：按批回写待认领池和总览的比较结果
-    pool_status = sync_pool_inbound_status(db)
+    # 台账的 MAC 变了：只回写这个 IP 的比较结果；回写失败只记警告，不影响 MAC 保存
+    pool_status, pool_status_error = sync_pool_inbound_status_safely(db, [asset.ip] if asset.ip else None)
     db.commit()
     db.refresh(asset)
     return {
         "asset_code": asset.asset_code, "ip": asset.ip, "mac": asset.mac,
-        "mac_source": source, "pool_status": pool_status,
+        "mac_source": source, "pool_status": pool_status, "pool_status_error": pool_status_error,
     }
 
 
@@ -2608,17 +2608,23 @@ def _valid_mac_sql(column):
 
 
 def _single_ipv4_sql(column):
-    """IP 是单个 IPv4 地址：只含数字和点，恰好 3 个点，没有空段。"""
+    """IP 是单个合法 IPv4：只含数字和点、恰好 3 个点、没有空段，且每段在 0-255。"""
     value = func.coalesce(column, "")
     stripped = func.replace(func.replace(func.replace(func.replace(func.replace(func.replace(
         func.replace(func.replace(func.replace(func.replace(value, "0", ""), "1", ""), "2", ""), "3", ""),
         "4", ""), "5", ""), "6", ""), "7", ""), "8", ""), "9", "")
-    return and_(
+    shape = and_(
         func.length(stripped) == 3,
         value.notlike("%..%"),
         value.notlike(".%"),
         value.notlike("%."),
     )
+    # 段值范围只在形状已满足时判断（CASE 保证不会对非数字段做 cast）
+    octets = and_(*[
+        cast(func.nullif(func.split_part(value, ".", index), ""), Integer).between(0, 255)
+        for index in range(1, 5)
+    ])
+    return and_(shape, case((shape, octets), else_=False))
 
 
 def _discovery_pool_subquery():
@@ -2958,9 +2964,12 @@ def claim_discovery(
     except ApiError:
         db.rollback()
         raise
+    except ValueError as exc:
+        db.rollback()
+        raise _err(422, f"认领失败：发现记录的 IP 无法解析（{exc}）") from exc
     except Exception as exc:  # noqa: BLE001
         db.rollback()
-        raise _err(409, "认领失败：这条记录可能已有认领在审批中，请刷新后重试") from exc
+        raise _err(409, "认领失败，请刷新后重试") from exc
     return {
         "discovery_key": mark.discovery_key,
         "claim_status": mark.claim_status,
@@ -3210,6 +3219,21 @@ def _get_order(db: Session, order_no: str, order_type: str) -> AssetLifecycleOrd
     return order
 
 
+def _require_order_asset_in_scope(
+    db: Session, order: AssetLifecycleOrder, current: User,
+) -> DepartmentAsset:
+    """单据对应资产必须在调用人的组织范围内，否则按不存在处理，不暴露单据是否存在。
+
+    与单据列表 ``_order_base_query`` 的 apply_scope 保持同一口径；审批、退回、
+    重新提交、撤回等写操作都要在判断单据状态和提交人之前先过这一层。
+    提示语与 ``_get_order`` 的「单据不存在」保持一致，不暴露单据是否存在及其状态。
+    """
+    asset = db.query(DepartmentAsset).filter(DepartmentAsset.id == order.asset_id).first()
+    if asset is None or not assert_in_scope(asset.org_node_id, resolve_org_scope(db, current)):
+        raise _err(404, "单据不存在")
+    return asset
+
+
 def _apply_claim_approval(
     db: Session, order: AssetLifecycleOrder, asset: DepartmentAsset, current: User,
 ) -> dict:
@@ -3311,15 +3335,13 @@ def approve_inbound(
     这里不再自动补 MAC：MAC、IPv6 只来自认领的那条记录；手工录入、导入的记录 MAC 空着就保持空着。
     """
     order = _get_order(db, order_no, "INBOUND")
+    asset = _require_order_asset_in_scope(db, order, current)
     if order.status != "PENDING":
         raise _err(409, "该入库单已被处理，请刷新列表")
     if body.version is not None and int(body.version) != int(order.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
     if int(order.applicant_id) == int(current.id):
         raise _err(409, "提交人不能确认本人提交的入库，请联系其他运维人员")
-    asset = db.query(DepartmentAsset).filter(DepartmentAsset.id == order.asset_id).first()
-    if asset is None:
-        raise _err(404, "资产不存在")
     try:
         claim_result = _apply_claim_approval(db, order, asset, current)
         target = claim_result["target"]
@@ -3362,8 +3384,10 @@ def approve_inbound(
                 after_value="认领合并进原行",
                 current=current,
             )
-        # 总览有变化：按批回写待认领池和总览的比较结果
-        pool_status, pool_status_error = sync_pool_inbound_status_safely(db)
+        # 总览有变化：只回写涉及的这个 IP；回写失败只记警告，不影响已经完成的审批
+        pool_status, pool_status_error = sync_pool_inbound_status_safely(
+            db, [target.ip] if target.ip else None,
+        )
         _audit(db, current, "update", "asset_lifecycle_order", order_no,
                {"action": "approve", "merged_into": target.asset_code if merged else None})
         db.commit()
@@ -3395,13 +3419,11 @@ def reject_inbound(
     if not reason or len(reason) < 5:
         raise _err(422, "请填写退回原因（至少 5 个字）")
     order = _get_order(db, order_no, "INBOUND")
+    asset = _require_order_asset_in_scope(db, order, current)
     if order.status != "PENDING":
         raise _err(409, "该入库单已被处理，请刷新列表")
     if body.version is not None and int(body.version) != int(order.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
-    asset = db.query(DepartmentAsset).filter(DepartmentAsset.id == order.asset_id).first()
-    if asset is None:
-        raise _err(404, "资产不存在")
     order.status = "REJECTED"
     order.reviewer_id = current.id
     order.reviewed_at = beijing_now()
@@ -3444,15 +3466,13 @@ def resubmit_inbound(
     重开的单确认入库后显示「已入库」。
     """
     order = _get_order(db, order_no, "INBOUND")
+    asset = _require_order_asset_in_scope(db, order, current)
     if order.status != "REJECTED":
         raise _err(409, "只有已退回的入库单可以重新提交")
     if int(order.applicant_id) != int(current.id):
         raise _err(403, "只有原提交人可以重新提交这张入库单")
     if body.version is not None and int(body.version) != int(order.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
-    asset = db.query(DepartmentAsset).filter(DepartmentAsset.id == order.asset_id).first()
-    if asset is None:
-        raise _err(404, "资产不存在")
     if asset.lifecycle_status != "PENDING_INBOUND" or asset.review_status != "REJECTED":
         raise _err(409, "这条资产已经重新提交或不在待入库状态，请刷新")
     now = beijing_now()
@@ -3630,15 +3650,13 @@ def approve_outbound(
 ) -> dict:
     """退库审批通过（V7 §6.4）：资产 OUT_OF_USE、活跃发现链接置失效。"""
     order = _get_order(db, order_no, "OUTBOUND")
+    asset = _require_order_asset_in_scope(db, order, current)
     if order.status != "PENDING":
         raise _err(409, "该退库单已被处理，请刷新列表")
     if body.version is not None and int(body.version) != int(order.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
     if int(order.applicant_id) == int(current.id):
         raise _err(409, "申请人不能审批本人提交的退库申请")
-    asset = db.query(DepartmentAsset).filter(DepartmentAsset.id == order.asset_id).first()
-    if asset is None:
-        raise _err(404, "资产不存在")
     order.status = "APPROVED"
     order.reviewer_id = current.id
     order.reviewed_at = beijing_now()
@@ -3682,6 +3700,7 @@ def reject_outbound(
     if not reason or len(reason) < 5:
         raise _err(422, "请填写驳回原因（至少 5 个字）")
     order = _get_order(db, order_no, "OUTBOUND")
+    _require_order_asset_in_scope(db, order, current)
     if order.status != "PENDING":
         raise _err(409, "该退库单已被处理，请刷新列表")
     if body.version is not None and int(body.version) != int(order.version or 1):
@@ -3720,6 +3739,7 @@ def cancel_outbound(
 ) -> dict:
     """申请人撤回退库申请（V7 §4.7.4 步骤 6）。"""
     order = _get_order(db, order_no, "OUTBOUND")
+    _require_order_asset_in_scope(db, order, current)
     if order.status != "PENDING":
         raise _err(409, "该退库单已被处理，请刷新列表")
     if int(order.applicant_id) != int(current.id):

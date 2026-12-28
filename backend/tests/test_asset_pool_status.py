@@ -17,7 +17,12 @@ sys.path.insert(0, str(Path(__file__).resolve().parent.parent))
 
 from app.api.v1 import asset_v7
 from app.core import asset_pool_status
-from app.core.asset_pool_status import FLOW_LABELS, flow_status, sync_pool_inbound_status
+from app.core.asset_pool_status import (
+    FLOW_LABELS,
+    flow_status,
+    sync_pool_inbound_status,
+    sync_pool_inbound_status_for_ips,
+)
 from app.database import Base
 from app.models.asset_v7 import (
     AssetDiscoveryMark,
@@ -55,6 +60,14 @@ def db():
     @event.listens_for(engine, "connect")
     def _register_pg_functions(dbapi_connection, _record):
         dbapi_connection.create_function("concat", -1, lambda *parts: "".join(str(p) for p in parts if p is not None))
+        dbapi_connection.create_function(
+            "split_part", 3,
+            lambda value, delimiter, index: (
+                str(value).split(delimiter)[int(index) - 1]
+                if value is not None and 0 <= int(index) - 1 < len(str(value).split(delimiter))
+                else ""
+            ),
+        )
 
     swapped = []
     for table in _TABLES:
@@ -353,3 +366,51 @@ def test_ledger_lifecycle_labels_use_the_four_names():
     assert _display_status(asset, True)[1] == "流转中"
     asset.lifecycle_status = "OUT_OF_USE"
     assert _display_status(asset, False) == ("OUT_OF_USE", "退库")
+
+
+# ---------- 按 IP 增量回写 ----------
+
+def _mark(key):
+    return _DB.query(AssetDiscoveryMark).filter_by(discovery_key=key).one()
+
+
+def test_incremental_only_updates_target_ip():
+    key_a = _host("QT", "inc-a", "10.0.0.21", "AA:BB:CC:DD:EE:21")
+    key_b = _host("QT", "inc-b", "10.0.0.22", "AA:BB:CC:DD:EE:22")
+    _ledger("10.0.0.21", mac="AA:BB:CC:DD:EE:21")
+    _ledger("10.0.0.22", mac="AA:BB:CC:DD:EE:22")
+    sync_pool_inbound_status(_DB)
+    _DB.commit()
+    assert _mark(key_a).match_kind == "DONE" and _mark(key_b).match_kind == "DONE"
+    version_b = _mark(key_b).version
+
+    # 只动 10.0.0.21：删掉台账行后按 IP 增量回写
+    _DB.query(DepartmentAsset).filter(DepartmentAsset.ip == "10.0.0.21").delete()
+    _DB.commit()
+    stats = sync_pool_inbound_status_for_ips(_DB, ["10.0.0.21"])
+    _DB.commit()
+
+    assert stats["pool_rows"] == 1
+    assert _mark(key_a).match_kind == "NEW"
+    # 另一个 IP 的标记不被重写
+    assert _mark(key_b).match_kind == "DONE"
+    assert _mark(key_b).version == version_b
+
+
+def test_incremental_multi_mac_matches_full_sync():
+    _host("QT", "mac-1", "10.0.0.23", "AA:BB:CC:DD:EE:31")
+    _host("JT", "mac-2", "10.0.0.23", "AA:BB:CC:DD:EE:32")
+    _ledger("10.0.0.23")
+
+    sync_pool_inbound_status_for_ips(_DB, ["10.0.0.23"])
+    _DB.commit()
+    incremental = {m.discovery_key: m.match_kind for m in _DB.query(AssetDiscoveryMark).all()}
+
+    _DB.query(AssetDiscoveryMark).delete()
+    _DB.commit()
+    sync_pool_inbound_status(_DB)
+    _DB.commit()
+    full = {m.discovery_key: m.match_kind for m in _DB.query(AssetDiscoveryMark).all()}
+
+    assert incremental == full
+    assert set(full.values()) == {"MULTI_MAC"}

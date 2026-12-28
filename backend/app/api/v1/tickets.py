@@ -39,6 +39,8 @@ from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.core.ip_region import resolve_ban_region
+from app.core.csv_export import csv_cell_value as _csv_cell_value
+from app.core.csv_export import csv_formula_safe as _csv_formula_safe
 from app.core.sanitizer import sanitize_text
 from app.core.audit import get_client_ip
 from app.core.ticket_enrichment import (
@@ -2838,26 +2840,6 @@ def _snapshot_field_labels(snapshot: dict) -> dict[str, str]:
                         if isinstance(rf, dict) and rf.get("key"):
                             m[rf["key"]] = rf.get("label") or rf["key"]
     return m
-
-
-def _csv_cell_value(v) -> str:
-    """字段值 → CSV 单元格文本（布尔转是/否，其余字符串化）。"""
-    if v is None:
-        return ""
-    if isinstance(v, bool):
-        return "是" if v else "否"
-    return str(v)
-
-
-# CSV 公式注入：以 = + - @（及制表符/回车）开头的单元格在 Excel/WPS 打开时会被当公式执行
-_CSV_FORMULA_PREFIXES = ("=", "+", "-", "@", "\t", "\r")
-
-
-def _csv_formula_safe(v) -> str:
-    """整格文本防公式注入：危险前缀前置单引号（仅对独占单元格的文本使用，
-    拼接在「【节点】label：」前缀后的字段值不会被 Excel 解释为公式，保持原样）。"""
-    s = _csv_cell_value(v)
-    return ("'" + s) if s[:1] in _CSV_FORMULA_PREFIXES else s
 
 
 @router.get("/export")
