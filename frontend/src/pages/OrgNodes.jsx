@@ -127,7 +127,7 @@ function OrgNodeModal({
               className={inputCls}
               value={form.code}
               onChange={(e) => setForm((prev) => ({ ...prev, code: e.target.value }))}
-              placeholder="可选，导入时优先匹配"
+              placeholder="不填则自动生成，导入时优先匹配"
             />
           </div>
           <div>

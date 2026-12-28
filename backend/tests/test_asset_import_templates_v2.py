@@ -259,7 +259,7 @@ def test_department_columns_use_latest_org_dropdown(code, sheet, columns):
         ranges = " ".join(_dept_dropdown_columns(ws))
         for letter in columns:
             assert f"{letter}5:{letter}504" in ranges
-        # 部门名单写在隐藏列表里，下载时带上当前启用部门，停用部门不进下拉
+        # 部门名单写在隐藏列表里，下载时带上当前启用部门的路径，停用部门不进下拉
         dept_names = []
         for col in wb["_lists"].iter_cols(min_row=1, max_col=wb["_lists"].max_column, max_row=wb["_lists"].max_row):
             values = [cell.value for cell in col if cell.value]
@@ -268,7 +268,7 @@ def test_department_columns_use_latest_org_dropdown(code, sheet, columns):
                 break
         assert "运维部" in dept_names
         assert "总部" in dept_names
-        assert "信息中心" in dept_names
+        assert "总部 / 信息中心" in dept_names
         assert "已停用部门" not in dept_names
         ref = wb["现有部门"]
         assert [cell.value for cell in ref[1]] == ["序号", "部门名称", "部门编码", "组织路径"]
@@ -527,9 +527,50 @@ def test_ambiguous_department_fails_the_row():
     _DB.add(OrgNode(name="信息中心", status="active"))
     _DB.commit()
     _DB.expire_all()
+    _DB.info.pop("_import_org_index", None)
     for code, sheet, row in (("TPL-01", "信息系统信息", SYSTEM_ROW), ("TPL-04", "IP资产信息", DEVICE_ROW)):
         error = _error(code, sheet, {**row, "运维单位/部门": "信息中心", "应用运维单位/部门": "信息中心"})
         assert error.code == "E-ORG-AMB"
+
+
+def test_department_matches_code_path_and_dropdown_label():
+    parent = OrgNode(name="总部", code="10", status="active")
+    _DB.add(parent)
+    _DB.flush()
+    child = OrgNode(name="信息中心", code="11", parent_id=parent.id, status="active")
+    other = OrgNode(name="信息中心", code="12", status="active")
+    _DB.add_all([child, other])
+    _DB.commit()
+    _DB.info.pop("_import_org_index", None)
+
+    by_code = _row("TPL-04", "IP资产信息", {**DEVICE_ROW, "应用运维单位/部门": "11"})
+    by_path = _row("TPL-04", "IP资产信息", {**DEVICE_ROW, "应用运维单位/部门": "总部 / 信息中心"})
+    by_label = _row("TPL-04", "IP资产信息", {**DEVICE_ROW, "应用运维单位/部门": "总部 / 信息中心 [11]"})
+    assert by_code["org_node_id"] == child.id
+    assert by_path["org_node_id"] == child.id
+    assert by_label["org_node_id"] == child.id
+    assert _error("TPL-04", "IP资产信息", {**DEVICE_ROW, "应用运维单位/部门": "信息中心"}).code == "E-ORG-AMB"
+
+
+def test_department_dropdown_includes_path_and_code():
+    parent = OrgNode(name="总部", code="10", status="active", sort_order=1)
+    _DB.add(parent)
+    _DB.flush()
+    _DB.add(OrgNode(name="信息中心", code="11", parent_id=parent.id, status="active", sort_order=1))
+    _DB.commit()
+
+    wb = _download_workbook("TPL-04")
+    try:
+        labels = []
+        for col in wb["_lists"].iter_cols(min_row=1, max_col=wb["_lists"].max_column, max_row=wb["_lists"].max_row):
+            values = [cell.value for cell in col if cell.value]
+            if "总部 [10]" in values:
+                labels = values
+                break
+        assert "总部 [10]" in labels
+        assert "总部 / 信息中心 [11]" in labels
+    finally:
+        wb.close()
 
 
 def test_non_terminal_ip_duplicate_in_ledger_is_reported():

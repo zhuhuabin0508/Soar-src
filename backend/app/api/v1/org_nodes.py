@@ -9,6 +9,7 @@
 ``can_create_child``。
 """
 import logging
+import re
 from typing import Literal
 
 from fastapi import APIRouter, Depends, HTTPException, Request
@@ -78,6 +79,11 @@ def _clean_name(raw: str) -> str:
     return name
 
 
+def _norm_sibling_name(name: str) -> str:
+    """同级重名比较：去掉空白，统一全角半角括号。"""
+    return re.sub(r"\s+", "", name or "").replace("（", "(").replace("）", ")").lower()
+
+
 def _clean_code(raw: str | None) -> str | None:
     if raw is None:
         return None
@@ -95,13 +101,39 @@ def _sibling_name_exists(
     name: str,
     exclude_id: int | None = None,
 ) -> bool:
-    query = db.query(OrgNode.id).filter(
+    query = db.query(OrgNode.id, OrgNode.name).filter(
         OrgNode.parent_id.is_(None) if parent_id is None else OrgNode.parent_id == parent_id,
-        func.lower(OrgNode.name) == name.lower(),
     )
     if exclude_id is not None:
         query = query.filter(OrgNode.id != exclude_id)
-    return query.first() is not None
+    wanted = _norm_sibling_name(name)
+    return any(_norm_sibling_name(item_name) == wanted for _id, item_name in query.all())
+
+
+def _next_org_code(db: Session) -> str:
+    """生成未占用的数字编码。现有编码能转成数字时，从最大值往后排。"""
+    used = {
+        str(code).strip().lower()
+        for (code,) in db.query(OrgNode.code).filter(OrgNode.code.isnot(None)).all()
+        if str(code).strip()
+    }
+    max_n = 0
+    for code in used:
+        if code.isdigit():
+            max_n = max(max_n, int(code))
+    candidate = max_n + 1
+    while str(candidate) in used:
+        candidate += 1
+    return str(candidate)
+
+
+def _ensure_org_code(db: Session, raw: str | None, exclude_id: int | None = None) -> str:
+    code = _clean_code(raw)
+    if not code:
+        code = _next_org_code(db)
+    if _code_exists(db, code, exclude_id=exclude_id):
+        raise HTTPException(status_code=400, detail="组织节点编码已存在")
+    return code
 
 
 def _code_exists(db: Session, code: str, exclude_id: int | None = None) -> bool:
@@ -275,11 +307,9 @@ def create_org_node(
             raise HTTPException(status_code=403, detail="不能在维护范围外新增节点")
 
     name = _clean_name(body.name)
-    code = _clean_code(body.code)
     if _sibling_name_exists(db, body.parent_id, name):
         raise HTTPException(status_code=400, detail="同级已存在同名组织节点")
-    if code and _code_exists(db, code):
-        raise HTTPException(status_code=400, detail="组织节点编码已存在")
+    code = _ensure_org_code(db, body.code)
 
     node = OrgNode(
         parent_id=body.parent_id,
@@ -362,10 +392,12 @@ def update_org_node(
         node.name = name
 
     if "code" in fields_set:
-        code = _clean_code(body.code)
-        if code and _code_exists(db, code, exclude_id=node.id):
-            raise HTTPException(status_code=400, detail="组织节点编码已存在")
-        node.code = code
+        incoming = _clean_code(body.code)
+        if not incoming and (node.code or "").strip():
+            raise HTTPException(status_code=400, detail="组织节点编码不能为空")
+        node.code = _ensure_org_code(db, incoming, exclude_id=node.id)
+    elif not (node.code or "").strip():
+        node.code = _ensure_org_code(db, None, exclude_id=node.id)
 
     if "sort_order" in fields_set and body.sort_order is not None:
         node.sort_order = body.sort_order

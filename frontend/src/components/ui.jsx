@@ -1276,6 +1276,7 @@ export function CompactSelect({
                   aria-selected={active}
                   disabled={opt.disabled}
                   onClick={() => pick(opt)}
+                  title={opt.text || undefined}
                   className={`flex w-full items-center px-3 py-1.5 text-left text-xs transition disabled:opacity-50 ${
                     opt.group ? 'pl-5' : ''
                   } ${

@@ -15,8 +15,8 @@
 
 覆盖 8 个模板（TPL-01 ~ TPL-08）。上传的文件不要求与下载的模板一致：每个工作表在文件里
 自动找「列名匹配最多」的那张表，列名按标准名称和常用别名对应到内置字段，列的顺序可以不同，
-「格式要求 / 示例 / 提示说明」等说明行自动跳过。业务方 Excel 里的部门名称对应不到组织节点时，
-由管理员在部门对应关系里指定一次组织节点，之后重新校验即可，不需要改 Excel。
+「格式要求 / 示例 / 提示说明」等说明行自动跳过。业务方 Excel 里的部门优先按编码或完整路径对应到组织节点；只填名称时，名称必须能唯一对应。
+对应不到时，由管理员在部门对应关系里指定一次组织节点，之后重新校验即可，不需要改 Excel。
 
 确认写入按「逐行保存点」处理：单行失败只回滚该行，其余行照常提交，结果逐行回传（V7 §8.10）。
 
@@ -109,11 +109,11 @@ SYS_SHEET1_NOTES = {
     "等保备案编号": "必填，等保备案编号",
     "等保测评情况": "必填，等保测评情况",
     "访问地址/域名": "必填，添加多个访问地址/域名时换行输入",
-    "所属单位/部门": "必填，从下拉选择系统内现有部门",
+    "所属单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "业务负责人": "必填，填写姓名，不对应平台账号",
-    "运维单位/部门": "必填，从下拉选择系统内现有部门",
+    "运维单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "运维负责人": "必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
+    "网络资产安全责任单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "备注": "非必填",
 }
@@ -141,11 +141,11 @@ SYS_SHEET2_NOTES = {
     "部署环境": "必选，多选，只能选择该系统已填的部署环境，中间用“、”隔开",
     "子系统状态": "必填：生产在用、未上线、测试",
     "访问地址/域名": "必填，添加多个访问地址/域名时换行输入",
-    "所属单位/部门": "必填，从下拉选择系统内现有部门",
+    "所属单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "业务负责人": "必填，填写姓名，不对应平台账号",
-    "运维单位/部门": "必填，从下拉选择系统内现有部门",
+    "运维单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "运维负责人": "必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
+    "网络资产安全责任单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "备注": "非必填",
 }
@@ -181,9 +181,9 @@ SYS_SHEET3_NOTES = {
     "MAC地址": "非必填，该资产的MAC地址",
     "标签": "非必选，APP/Web应用",
     "域名": "非必填，该资产的域名信息，仅当标签为Web应用时填写",
-    "系统运维单位/部门": "非必填，从下拉选择系统内现有部门",
+    "系统运维单位/部门": "非必填，从下拉选择，选项含组织路径和部门编码",
     "系统运维单位运维负责人": "非必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
+    "网络资产安全责任单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "设备厂商": "非必填，该资产的设备厂商名称",
     "设备型号": "非必填，该资产的设备型号",
@@ -208,7 +208,7 @@ TERMINAL_NOTES = {
     "资产二级分类": "必填，可选信创、非信创",
     "资产名称": "必填，建议写终端品牌+终端类型+IP",
     "内网IP": "必填，政务云内网IP地址",
-    "所属单位/部门": "必填，从下拉选择系统内现有部门",
+    "所属单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "MAC地址": "非必填，该资产的MAC地址",
     "终端分组": "必填",
     "终端使用人": "非必填，填写姓名，不对应平台账号",
@@ -239,9 +239,9 @@ DEVICE_NOTES = {
     "机柜": "非必填",
     "U位": "非必填",
     "MAC地址": "非必填，该资产的MAC地址",
-    "应用运维单位/部门": "必填，从下拉选择系统内现有部门",
+    "应用运维单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "应用运维单位运维负责人": "必填，填写姓名，不对应平台账号",
-    "网络资产安全责任单位/部门": "必填，从下拉选择系统内现有部门",
+    "网络资产安全责任单位/部门": "必填，从下拉选择，选项含组织路径和部门编码",
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "设备厂商": "非必填，该资产的设备厂商名称",
     "设备型号": "非必填，该资产的设备型号",
@@ -324,7 +324,7 @@ SYSTEM_TEMPLATE = {
     # 后两张表可以没有；「子系统信息」需含系统名称与子系统名称，「关联IP资产信息」需含资产名称与内网IP
     "sheet_required": {"子系统信息": ["系统名称", "子系统名称"], "关联IP资产信息": ["系统名称", "资产名称", "内网IP"]},
     "required": SYS_SHEET1_REQUIRED,
-    "hint": "三张表的正式数据从第 5 行开始；系统名称不可重复，部门从下拉选择系统内现有部门，负责人只填姓名",
+    "hint": "三张表的正式数据从第 5 行开始；系统名称不可重复，部门从下拉选择，选项含组织路径和部门编码，负责人只填姓名",
 }
 
 TEMPLATES: dict[str, dict] = {
@@ -957,6 +957,31 @@ def _dept_leaf(value: str) -> str:
     return re.split(r"[-—–/／>＞→»·]", _norm_dept_name(value))[-1]
 
 
+def _norm_dept_path(value: str) -> str:
+    """组织路径归一：``深圳市/运维单位/华为`` → ``深圳市 / 运维单位 / 华为``。"""
+    parts = [part.strip() for part in re.split(r"\s*[/／]\s*", value or "") if part.strip()]
+    return " / ".join(_norm_dept_name(part) for part in parts)
+
+
+def _dept_code_suffix(value: str) -> str:
+    """取出下拉选项末尾的编码：``深圳市 / 运维部 [12]`` → ``12``。"""
+    matched = re.search(r"\[([^\[\]]+)\]\s*$", value or "")
+    return matched.group(1).strip() if matched else ""
+
+
+def _looks_like_dept_path(value: str) -> bool:
+    return bool(re.search(r"[/／]", value or ""))
+
+
+def _active_org_match(nodes: list[OrgNode]) -> tuple[OrgNode | None, str]:
+    active = [node for node in nodes if node.status == "active"]
+    if not active:
+        return None, "DISABLED" if nodes else "NOT_FOUND"
+    if len(active) > 1:
+        return None, "AMBIGUOUS"
+    return active[0], ""
+
+
 def _org_index(db: Session) -> dict:
     """组织节点与部门对应关系的查询索引。
 
@@ -968,19 +993,25 @@ def _org_index(db: Session) -> dict:
         by_name: dict[str, list[OrgNode]] = {}
         by_leaf: dict[str, list[OrgNode]] = {}
         by_code: dict[str, OrgNode] = {}
+        by_path: dict[str, list[OrgNode]] = {}
         for node in db.query(OrgNode).all():
             by_id[node.id] = node
             if node.code:
                 by_code[node.code.strip().lower()] = node
             by_name.setdefault(_norm_dept_name(node.name), []).append(node)
             by_leaf.setdefault(_dept_leaf(node.name), []).append(node)
+        path_index = {"by_id": by_id}
+        for node in by_id.values():
+            path = _org_path(node, path_index)
+            if path:
+                by_path.setdefault(_norm_dept_path(path), []).append(node)
         bindings = {
             b.dept_name.strip(): b.org_node_id
             for b in db.query(AssetImportDeptBinding).all()
         }
         index = {
             "by_id": by_id, "by_name": by_name, "by_leaf": by_leaf,
-            "by_code": by_code, "bindings": bindings,
+            "by_code": by_code, "by_path": by_path, "bindings": bindings,
         }
         db.info["_import_org_index"] = index
     return index
@@ -1002,7 +1033,8 @@ def _find_org(db: Session, name: str = "", code: str = "") -> tuple[OrgNode | No
     """查找部门对应的组织节点，返回 ``(节点, 原因)``。
 
     原因为空表示找到了（或没有给名称）；``NOT_FOUND`` / ``AMBIGUOUS`` / ``DISABLED`` 表示没找到。
-    顺序：手工指定的对应关系 → 编码 → 名称完全一致 → 去掉层级前缀后的名称。
+    顺序：编码 → 选项末尾编码 → 完整路径 → 名称完全一致 → 去掉层级前缀后的名称。
+    名称对应多个节点时直接判定为重名，不走手工对应关系。
     """
     index = _org_index(db)
     code_text = (code or "").strip()
@@ -1013,27 +1045,43 @@ def _find_org(db: Session, name: str = "", code: str = "") -> tuple[OrgNode | No
             return (node, "") if node.status == "active" else (None, "DISABLED")
         if not name_text:
             return None, "NOT_FOUND"
+    if not name_text:
+        return None, ""
+    suffix_code = _dept_code_suffix(name_text)
+    if suffix_code:
+        node = index["by_code"].get(suffix_code.lower())
+        if node is not None:
+            return (node, "") if node.status == "active" else (None, "DISABLED")
+        return None, "NOT_FOUND"
+    # 单元格里直接填了组织编码的情况
+    node = index["by_code"].get(name_text.lower())
+    if node is not None:
+        return (node, "") if node.status == "active" else (None, "DISABLED")
+    if _looks_like_dept_path(name_text):
+        path_nodes = index["by_path"].get(_norm_dept_path(name_text)) or []
+        node, reason = _active_org_match(path_nodes)
+        if node is not None or reason in {"AMBIGUOUS", "DISABLED"}:
+            return node, reason
+    nodes = index["by_name"].get(_norm_dept_name(name_text)) or []
+    if nodes:
+        node, reason = _active_org_match(nodes)
+        if node is not None or reason == "AMBIGUOUS":
+            return node, reason
+        if reason == "DISABLED":
+            return None, "DISABLED"
+    if not _looks_like_dept_path(name_text):
+        leaf_nodes = index["by_leaf"].get(_dept_leaf(name_text)) or []
+        if leaf_nodes:
+            node, reason = _active_org_match(leaf_nodes)
+            if node is not None or reason in {"AMBIGUOUS", "DISABLED"}:
+                return node, reason
     bound = index["bindings"].get(name_text)
     if bound is not None:
         node = index["by_id"].get(bound)
         if node is None:
             return None, "NOT_FOUND"
         return (node, "") if node.status == "active" else (None, "DISABLED")
-    if not name_text:
-        return None, ""
-    # 单元格里直接填了组织编码的情况
-    node = index["by_code"].get(name_text.lower())
-    if node is not None:
-        return (node, "") if node.status == "active" else (None, "DISABLED")
-    nodes = index["by_name"].get(_norm_dept_name(name_text)) or []
-    if not nodes:
-        nodes = index["by_leaf"].get(_dept_leaf(name_text)) or []
-    active = [n for n in nodes if n.status == "active"]
-    if not active:
-        return None, "DISABLED" if nodes else "NOT_FOUND"
-    if len(active) > 1:
-        return None, "AMBIGUOUS"
-    return active[0], ""
+    return None, "NOT_FOUND"
 
 
 def _match_org(db: Session, name: str = "", code: str = "") -> int | None:
@@ -2274,15 +2322,23 @@ def _dept_rows(db: Session | None) -> list[tuple]:
     ]
 
 
+def _dept_dropdown_label(path: str, code: str) -> str:
+    path_text = (path or "").strip()
+    code_text = (code or "").strip()
+    if path_text and code_text:
+        return f"{path_text} [{code_text}]"
+    return path_text or code_text
+
+
 def _dept_dropdown_names(rows: list[tuple]) -> list[str]:
-    names: list[str] = []
+    labels: list[str] = []
     seen: set[str] = set()
     for row in rows:
-        name = str(row[1] or "").strip()
-        if name and name not in seen:
-            seen.add(name)
-            names.append(name)
-    return names
+        label = _dept_dropdown_label(str(row[3] or ""), str(row[2] or ""))
+        if label and label not in seen:
+            seen.add(label)
+            labels.append(label)
+    return labels
 
 
 def _ensure_dept_dropdown_formula(wb, names: list[str]) -> str:
@@ -2532,7 +2588,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
     for group in spec.get("required_any", []):
         info_rows.append(["必填列（任填其一）", "、".join(group)])
     info_rows.append(["填写说明", "红色表头是必填列。前 4 行不要删，正式数据从第 5 行开始填。示例行只供参考，导入时会自动跳过。"])
-    info_rows.append(["部门与机房", "部门列请从下拉选择。选项是下载当时系统里启用中的组织架构，参考页「现有部门」同步列出名称和路径。机房名称请按参考页填写。负责人只填姓名。"])
+    info_rows.append(["部门与机房", "部门列请从下拉选择。选项是下载当时系统里启用中的组织架构，格式为「组织路径 [部门编码]」。参考页「现有部门」同步列出名称、编码和路径。机房名称请按参考页填写。负责人只填姓名。"])
     for row in info_rows:
         info.append(row)
     for row in info.iter_rows(min_row=1, max_row=info.max_row, max_col=2):
@@ -2733,8 +2789,9 @@ def _serialize_batch(batch: AssetImportBatch) -> dict:
 
 # ============ 路由：部门对应关系 / 重新校验 ============
 #
-# 业务方 Excel 里的「所属单位 / 部门」按名称填写。名称能直接对上组织节点的自动匹配；
-# 对不上的在这里给每个名称指定一次组织节点，之后所有导入自动沿用。
+# 业务方 Excel 里的「所属单位 / 部门」优先按编码或完整路径填写。
+# 只填名称且能唯一对上组织节点的自动匹配；对不上的在这里指定一次，之后所有导入自动沿用。
+# 同名对应多个节点时，需要改填编码或完整路径，不能靠一条名称对应关系覆盖。
 
 class DeptBindingIn(BaseModel):
     dept_name: str = Field(..., min_length=1, max_length=255)

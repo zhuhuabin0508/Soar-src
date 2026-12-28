@@ -9,7 +9,8 @@ sys.path.insert(
 
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
-from sqlalchemy import create_engine
+from sqlalchemy import JSON, create_engine
+from sqlalchemy.dialects.postgresql import ARRAY, JSONB
 from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
@@ -46,8 +47,20 @@ _app.include_router(org_nodes_router)
 
 
 def setup_function():
-    Base.metadata.drop_all(_engine, tables=_TABLES)
-    Base.metadata.create_all(_engine, tables=_TABLES)
+    swapped = [
+        (column, column.type)
+        for table in _TABLES
+        for column in table.columns
+        if isinstance(column.type, (ARRAY, JSONB))
+    ]
+    for column, _ in swapped:
+        column.type = JSON()
+    try:
+        Base.metadata.drop_all(_engine, tables=_TABLES)
+        Base.metadata.create_all(_engine, tables=_TABLES)
+    finally:
+        for column, original_type in swapped:
+            column.type = original_type
 
 
 def _db():
@@ -150,6 +163,7 @@ def test_node_grant_maintainer_scope():
 
     response = client.post("/org-nodes", json={"name": "A-1", "parent_id": node_a.id})
     assert response.status_code == 200
+    assert response.json()["code"]
     child_id = response.json()["id"]
 
     response = client.post("/org-nodes", json={"name": "B-1", "parent_id": node_b.id})
@@ -294,3 +308,34 @@ def test_node_maintainer_cannot_delete():
     tree = client.get("/org-nodes").json()
     assert _find_node(tree["items"], child.id)["deletable"] is False
     assert client.delete(f"/org-nodes/{child.id}").status_code == 403
+
+
+def test_create_org_node_generates_code_and_rejects_sibling_alias():
+    db = _db()
+    try:
+        root = _node(db, "ROOT")
+        role = _role(db, "org_admin", {"org": ["view", "edit"]})
+        user = _user(db, "orgadmin2", role, root.id)
+        parent = _node(db, "运维单位", root.id)
+        db.add(OrgNode(name="平安科技（深圳）有限公司", code="574", parent_id=parent.id, status="active"))
+        db.commit()
+        parent_id = parent.id
+        root_id = root.id
+    finally:
+        db.close()
+
+    client = _client(user)
+    created = client.post("/org-nodes", json={"name": "新部门", "parent_id": root_id})
+    assert created.status_code == 200
+    assert created.json()["code"]
+
+    duplicated = client.post("/org-nodes", json={
+        "name": "平安科技(深圳)有限公司",
+        "parent_id": parent_id,
+    })
+    assert duplicated.status_code == 400
+    assert "同级已存在同名组织节点" in duplicated.json()["detail"]
+
+    cleared = client.patch(f"/org-nodes/{created.json()['id']}", json={"code": ""})
+    assert cleared.status_code == 400
+    assert "编码不能为空" in cleared.json()["detail"]

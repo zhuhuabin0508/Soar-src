@@ -4,6 +4,7 @@ import { ArrowLeft, Save, Send } from 'lucide-react'
 import request from '../../api/client'
 import { assetV7Api } from '../../api/assetV7'
 import { toast } from '../../store/toastStore'
+import OrgTreeSelect from '../../components/OrgTreeSelect'
 import {
   Card, CompactSelect, ErrorState, PageContainer, PageHeader, Skeleton,
 } from '../../components/ui'
@@ -261,17 +262,15 @@ export default function AssetEntryV7({ embedded = false }) {
             <input className={`${INPUT_CLS} font-mono`} value={form.ip} onChange={(e) => setField('ip', e.target.value)} placeholder="IPv4" />
           </Field>
           <Field label="所属单位/部门" required>
-            <CompactSelect
-              block
+            <OrgTreeSelect
+              items={orgOptions}
               size="lg"
               variant="input"
-              searchable
               value={form.org_node_id}
               onChange={(e) => setField('org_node_id', e.target.value)}
-            >
-              <option value="">请选择</option>
-              {orgOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </CompactSelect>
+              placeholder="请选择"
+              emptyLabel="请选择"
+            />
           </Field>
           <Field label="MAC 地址">
             <input className={`${INPUT_CLS} font-mono`} maxLength={32} value={form.mac} onChange={(e) => setField('mac', e.target.value)} placeholder="可留空" />

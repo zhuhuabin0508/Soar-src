@@ -19,7 +19,7 @@ class OrgNode(Base):
     parent_id = Column(Integer, index=True, nullable=True)
     # 当前显示名；改名后所有引用处立即生效
     name = Column(String(128), nullable=False)
-    # 稳定编码，导入时优先按 code 匹配；可为空
+    # 稳定编码，导入时优先按 code 匹配；新建时必填，空则自动生成
     code = Column(String(64), unique=True, nullable=True, index=True)
     # active / disabled；停用后存量数据仍可见，新导入不可选
     status = Column(String(16), nullable=False, default="active", index=True)

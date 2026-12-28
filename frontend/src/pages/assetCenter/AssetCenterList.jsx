@@ -6,6 +6,7 @@ import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
+import OrgTreeSelect from '../../components/OrgTreeSelect'
 import ClaimConfigDrawer from './ClaimConfigDrawer'
 import {
   Badge, Card, CompactSelect, DataTable, ErrorState, PageContainer, PageHeader, Pagination, SearchInput,
@@ -285,15 +286,14 @@ export default function AssetCenterList() {
               <option value="MEDIUM">中</option>
               <option value="LOW">低</option>
             </CompactSelect>
-            <CompactSelect
+            <OrgTreeSelect
+              items={orgOptions}
+              block
               value={markForm.owner_org_id}
               onChange={(e) => setMarkForm((f) => ({ ...f, owner_org_id: e.target.value }))}
-            >
-              <option value="">归属单位：不修改</option>
-              {orgOptions.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
-              ))}
-            </CompactSelect>
+              placeholder="归属单位：不修改"
+              emptyLabel="归属单位：不修改"
+            />
             <input
               className="input md:col-span-2"
               placeholder="标记原因（必填，至少 2 个字）"
