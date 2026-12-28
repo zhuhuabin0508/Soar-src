@@ -434,6 +434,54 @@ def sync_device_software(
             )
             buffer.clear()
 
+        if failed_clients:
+            batch.phase = f"重试失败终端 {len(failed_clients)} 台"
+            db.commit()
+            endpoint_by_id = {str(ep.client_id or ""): ep for ep in endpoints}
+            still_failed: set[str] = set()
+            for client_id in sorted(failed_clients):
+                endpoint = endpoint_by_id.get(client_id)
+                if endpoint is None:
+                    still_failed.add(client_id)
+                    continue
+                try:
+                    rows = fetch_client_software(
+                        device_snapshot, oid, asset_id, client_id,
+                        timeout=timeout, verify=verify,
+                    )
+                except Exception as exc:  # noqa: BLE001
+                    still_failed.add(client_id)
+                    logger.warning(
+                        "天擎终端软件重试仍失败 device=%s client=%s err=%s",
+                        device.name, client_id, exc,
+                    )
+                    continue
+                stats["rows"] += len(rows)
+                client_ids: set[str] = set()
+                for row in rows:
+                    values = _row_to_values(device_snapshot, endpoint, row, batch.id, now)
+                    if values is None:
+                        stats["skipped"] += 1
+                        continue
+                    sid = values["source_id"]
+                    if sid in client_ids:
+                        continue
+                    client_ids.add(sid)
+                    buffer[sid] = values
+                unique_count += len(client_ids)
+            if buffer:
+                _flush_values(
+                    db, list(buffer.values()), stats,
+                    skip_unchanged=import_mode == "incremental",
+                )
+                buffer.clear()
+            failed_clients = still_failed
+            stats["terminals_failed"] = len(failed_clients)
+            stats["failed_terminals"] = [
+                item for item in (stats.get("failed_terminals") or [])
+                if str(item.get("client_id") or "") in failed_clients
+            ]
+
         if len(failed_clients) == total:
             raise RuntimeError("所有终端软件拉取失败，已保留旧数据")
         # 全部终端都返回空清单时更可能是接口/过滤条件异常，避免全量删除清空旧数据

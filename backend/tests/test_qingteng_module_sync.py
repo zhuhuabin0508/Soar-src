@@ -197,7 +197,7 @@ def _patch_sync(monkeypatch, fail_modules=frozenset()):
     monkeypatch.setattr(msync, "_qingteng_login", lambda *a, **kw: ("c", "j", "s"))
     monkeypatch.setattr(msync, "record_device_call", lambda *a, **kw: None)
 
-    def fake_iter(client, base_url, comid, jwt, signkey, path, limit, stats):
+    def fake_iter(client, base_url, comid, jwt, signkey, path, limit, stats, **kwargs):
         if any(f"/{m}/" in path for m in fail_modules):
             raise RuntimeError("boom")
         rows = []

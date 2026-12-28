@@ -13,8 +13,10 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import os
 import time
 import unicodedata
+from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Iterable, Optional
 
 import httpx
@@ -40,6 +42,19 @@ logger = logging.getLogger(__name__)
 PAGE_SIZE = 500
 MAX_PAGES = 4000
 UPSERT_CHUNK = 1000
+PAGE_FETCH_RETRIES = 2
+
+
+def _env_int(name: str, default: int, low: int, high: int) -> int:
+    try:
+        value = int(os.getenv(name, str(default)))
+    except (TypeError, ValueError):
+        value = default
+    return max(low, min(high, value))
+
+
+# 青藤分页并发：首页串行拿 total，后续页并发拉取；测试用 FakeClient 仍走串行
+PAGE_CONCURRENCY = _env_int("QT_PAGE_CONCURRENCY", 4, 1, 8)
 # 单源行数上限：触顶后停止拉取并保留旧数据（full 模式不删除）
 MAX_ROWS_PER_SOURCE = {
     "pkg": 500_000,
@@ -236,6 +251,68 @@ def _row_to_values(
     }
 
 
+def _row_page_key(row: dict) -> str:
+    return str(row.get("id") or "") or "|".join(
+        str(row.get(k) or "")
+        for k in ("agentId", "name", "version", "productVersion", "path", "port")
+    )
+
+
+def _fetch_qingteng_page(
+    client: httpx.Client,
+    base_url: str,
+    comid: str,
+    jwt: str,
+    signkey: str,
+    path: str,
+    page: int,
+) -> dict:
+    """拉取单页；网络或接口失败时按 PAGE_FETCH_RETRIES 重试。"""
+    last_exc: Exception | None = None
+    query = {"page": page, "size": PAGE_SIZE}
+    for attempt in range(PAGE_FETCH_RETRIES + 1):
+        try:
+            headers, _, final_url = _qingteng_signheaders(
+                comid, jwt, signkey, "GET", query, None, f"{base_url}{path}",
+            )
+            resp = client.get(final_url, headers=headers)
+            return _parse(resp, path)
+        except Exception as exc:  # noqa: BLE001
+            last_exc = exc
+            if attempt >= PAGE_FETCH_RETRIES:
+                raise
+            time.sleep(0.4 * (attempt + 1))
+    raise last_exc or RuntimeError("青藤分页拉取失败")
+
+
+def _emit_page_rows(
+    page_rows: list,
+    seen: set[str],
+    stats: dict[str, Any],
+    limit: int,
+    emitted: int,
+) -> tuple[list[dict], int, int, bool]:
+    """把一页原始行去重后产出；返回 (rows, added, emitted, truncated)。"""
+    added = 0
+    out: list[dict] = []
+    for row in page_rows:
+        key = _row_page_key(row)
+        if key in seen:
+            continue
+        seen.add(key)
+        added += 1
+        emitted += 1
+        stats["rows"] = stats.get("rows", 0) + 1
+        out.append(row)
+        if emitted >= limit:
+            stats["truncated"] = True
+            logger.warning(
+                "青藤资产同步触顶 path limit=%d，保留旧数据", limit,
+            )
+            return out, added, emitted, True
+    return out, added, emitted, False
+
+
 def iter_paged_rows(
     client: httpx.Client,
     base_url: str,
@@ -245,43 +322,76 @@ def iter_paged_rows(
     path: str,
     limit: int,
     stats: dict[str, Any],
+    *,
+    timeout: float | None = None,
+    verify: bool | None = None,
 ) -> Iterable[dict]:
-    """通用分页拉取（生成器）：去重、触顶标记、接口忽略分页时提前退出。"""
+    """通用分页拉取（生成器）：去重、触顶标记、接口忽略分页时提前退出。
+
+    真实 httpx.Client 在拿到 total 后并发拉后续页；测试 FakeClient 保持串行。
+    """
     seen: set[str] = set()
     emitted = 0
     page = 0
+    can_parallel = isinstance(client, httpx.Client) and PAGE_CONCURRENCY > 1
 
+    data = _fetch_qingteng_page(client, base_url, comid, jwt, signkey, path, 0)
+    page_rows = data.get("rows") or []
+    if not page_rows:
+        return
+    rows, added, emitted, truncated = _emit_page_rows(page_rows, seen, stats, limit, emitted)
+    for row in rows:
+        yield row
+    if truncated:
+        return
+    total = int(data.get("total") or 0)
+    if added == 0 or len(page_rows) < PAGE_SIZE:
+        return
+    if total and emitted >= total:
+        return
+
+    if can_parallel and total:
+        last_page = min(MAX_PAGES - 1, (total + PAGE_SIZE - 1) // PAGE_SIZE - 1)
+        page_timeout = float(timeout if timeout is not None else 30)
+        page_verify = bool(verify) if verify is not None else False
+
+        def _load(page_no: int) -> tuple[int, dict]:
+            with httpx.Client(timeout=page_timeout, verify=page_verify, trust_env=False) as page_client:
+                return page_no, _fetch_qingteng_page(
+                    page_client, base_url, comid, jwt, signkey, path, page_no,
+                )
+
+        with ThreadPoolExecutor(max_workers=PAGE_CONCURRENCY) as pool:
+            for start in range(1, last_page + 1, PAGE_CONCURRENCY):
+                window = range(start, min(last_page + 1, start + PAGE_CONCURRENCY))
+                for _page_no, data in pool.map(_load, window):
+                    page_rows = data.get("rows") or []
+                    if not page_rows:
+                        return
+                    rows, added, emitted, truncated = _emit_page_rows(
+                        page_rows, seen, stats, limit, emitted,
+                    )
+                    for row in rows:
+                        yield row
+                    if truncated:
+                        return
+                    if added == 0 or len(page_rows) < PAGE_SIZE:
+                        return
+                    if total and emitted >= total:
+                        return
+        return
+
+    page = 1
     while page < MAX_PAGES:
-        query = {"page": page, "size": PAGE_SIZE}
-        headers, _, final_url = _qingteng_signheaders(
-            comid, jwt, signkey, "GET", query, None, f"{base_url}{path}",
-        )
-        resp = client.get(final_url, headers=headers)
-        data = _parse(resp, path)
+        data = _fetch_qingteng_page(client, base_url, comid, jwt, signkey, path, page)
         page_rows = data.get("rows") or []
         if not page_rows:
             break
-
-        added = 0
-        for row in page_rows:
-            key = str(row.get("id") or "") or "|".join(
-                str(row.get(k) or "")
-                for k in ("agentId", "name", "version", "productVersion", "path", "port")
-            )
-            if key in seen:
-                continue
-            seen.add(key)
-            added += 1
-            emitted += 1
-            stats["rows"] = stats.get("rows", 0) + 1
+        rows, added, emitted, truncated = _emit_page_rows(page_rows, seen, stats, limit, emitted)
+        for row in rows:
             yield row
-            if emitted >= limit:
-                stats["truncated"] = True
-                logger.warning(
-                    "青藤资产同步触顶 path=%s limit=%d，保留旧数据", path, limit,
-                )
-                return
-
+        if truncated:
+            return
         total = int(data.get("total") or 0)
         if added == 0 or len(page_rows) < PAGE_SIZE:
             break
@@ -299,6 +409,9 @@ def _iter_source_rows(
     source_type: str,
     os_type: str,
     stats: dict[str, Any],
+    *,
+    timeout: float | None = None,
+    verify: bool | None = None,
 ) -> Iterable[dict]:
     """分页拉取单个来源 + OS 的组件清单。"""
     spec = COMPONENT_SYNC_SPECS[source_type]
@@ -306,6 +419,7 @@ def _iter_source_rows(
     limit = MAX_ROWS_PER_SOURCE.get(source_type, 300_000)
     yield from iter_paged_rows(
         client, base_url, comid, jwt, signkey, path, limit, stats,
+        timeout=timeout, verify=verify,
     )
 
 
@@ -401,58 +515,70 @@ def sync_device_components(
                 batch.percent = min(95, 5 + int(90 * idx / len(source_list)))
                 db.commit()
 
-                buffer: list[dict] = []
-                source_ids: set[str] = set()
-                try:
-                    now = beijing_now()
-                    for os_type in spec["os_types"]:
-                        for row in _iter_source_rows(
-                            client, base_url, comid, jwt, signkey,
-                            source_type, os_type, source_stats,
-                        ):
-                            values = _row_to_values(
-                                device, row, source_type, os_type, batch.id, now,
-                            )
-                            if values is None:
-                                source_stats["skipped"] += 1
-                                continue
-                            if values["source_id"] in source_ids:
-                                continue
-                            source_ids.add(values["source_id"])
-                            buffer.append(values)
-                            if len(buffer) >= UPSERT_CHUNK:
-                                _flush_values(
-                                    db, buffer, source_stats,
-                                    skip_unchanged=import_mode == "incremental",
+                source_ok = False
+                last_error = ""
+                for attempt in range(2):
+                    source_stats = {
+                        "rows": 0, "inserted": 0, "updated": 0,
+                        "skipped": 0, "deleted": 0, "truncated": False, "error": "",
+                    }
+                    buffer: list[dict] = []
+                    source_ids: set[str] = set()
+                    try:
+                        now = beijing_now()
+                        for os_type in spec["os_types"]:
+                            for row in _iter_source_rows(
+                                client, base_url, comid, jwt, signkey,
+                                source_type, os_type, source_stats,
+                                timeout=timeout, verify=verify,
+                            ):
+                                values = _row_to_values(
+                                    device, row, source_type, os_type, batch.id, now,
                                 )
-                                buffer = []
-                    _flush_values(
-                        db, buffer, source_stats,
-                        skip_unchanged=import_mode == "incremental",
-                    )
-                    # 该来源成功后才计入全局唯一 ID（失败来源已回滚，不参与一致性）
-                    unique_ids |= source_ids
-
-                    if source_stats["truncated"]:
-                        truncated_sources.append(source_type)
-                        stats["truncated_sources"].append(source_type)
-                    elif import_mode == "full":
-                        source_stats["deleted"] = (
-                            db.query(QingtengComponentAsset)
-                            .filter(
-                                QingtengComponentAsset.qingteng_device_id == device.id,
-                                QingtengComponentAsset.source_type == source_type,
-                                QingtengComponentAsset.batch_id != batch.id,
-                            )
-                            .delete(synchronize_session=False)
+                                if values is None:
+                                    source_stats["skipped"] += 1
+                                    continue
+                                if values["source_id"] in source_ids:
+                                    continue
+                                source_ids.add(values["source_id"])
+                                buffer.append(values)
+                                if len(buffer) >= UPSERT_CHUNK:
+                                    _flush_values(
+                                        db, buffer, source_stats,
+                                        skip_unchanged=import_mode == "incremental",
+                                    )
+                                    buffer = []
+                        _flush_values(
+                            db, buffer, source_stats,
+                            skip_unchanged=import_mode == "incremental",
                         )
-                except Exception as exc:  # noqa: BLE001
-                    db.rollback()
-                    logger.warning(
-                        "青藤组件同步失败 device=%s source=%s err=%s",
-                        device.name, source_type, exc,
-                    )
-                    source_stats["error"] = str(exc)[:500]
+                        # 该来源成功后才计入全局唯一 ID（失败来源已回滚，不参与一致性）
+                        unique_ids |= source_ids
+
+                        if source_stats["truncated"]:
+                            truncated_sources.append(source_type)
+                            stats["truncated_sources"].append(source_type)
+                        elif import_mode == "full":
+                            source_stats["deleted"] = (
+                                db.query(QingtengComponentAsset)
+                                .filter(
+                                    QingtengComponentAsset.qingteng_device_id == device.id,
+                                    QingtengComponentAsset.source_type == source_type,
+                                    QingtengComponentAsset.batch_id != batch.id,
+                                )
+                                .delete(synchronize_session=False)
+                            )
+                        source_ok = True
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        db.rollback()
+                        last_error = str(exc)[:500]
+                        logger.warning(
+                            "青藤组件同步失败 device=%s source=%s attempt=%s err=%s",
+                            device.name, source_type, attempt + 1, exc,
+                        )
+                if not source_ok:
+                    source_stats["error"] = last_error
                     # 该来源的 upsert 已随 rollback 撤销，计数归零
                     source_stats["inserted"] = 0
                     source_stats["updated"] = 0

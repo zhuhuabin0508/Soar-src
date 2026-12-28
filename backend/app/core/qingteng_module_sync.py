@@ -254,59 +254,71 @@ def sync_device_modules(
                 batch.percent = min(95, 5 + int(90 * idx / len(module_list)))
                 db.commit()
 
-                buffer: list[dict] = []
-                module_ids: set[str] = set()
-                try:
-                    now = beijing_now()
-                    for os_type in spec["os_types"]:
-                        path = spec["path"].format(os=os_type)
-                        limit = MAX_ROWS_PER_MODULE.get(module, 300_000)
-                        for row in iter_paged_rows(
-                            client, base_url, comid, jwt, signkey,
-                            path, limit, module_stats,
-                        ):
-                            values = _row_to_values(
-                                device, row, module, os_type, batch.id, now,
-                            )
-                            if values is None:
-                                module_stats["skipped"] += 1
-                                continue
-                            if values["source_id"] in module_ids:
-                                continue
-                            module_ids.add(values["source_id"])
-                            buffer.append(values)
-                            if len(buffer) >= UPSERT_CHUNK:
-                                _flush_values(
-                                    db, buffer, module_stats,
-                                    skip_unchanged=import_mode == "incremental",
+                module_ok = False
+                last_error = ""
+                for attempt in range(2):
+                    module_stats = {
+                        "rows": 0, "inserted": 0, "updated": 0,
+                        "skipped": 0, "deleted": 0, "truncated": False, "error": "",
+                    }
+                    buffer: list[dict] = []
+                    module_ids: set[str] = set()
+                    try:
+                        now = beijing_now()
+                        for os_type in spec["os_types"]:
+                            path = spec["path"].format(os=os_type)
+                            limit = MAX_ROWS_PER_MODULE.get(module, 300_000)
+                            for row in iter_paged_rows(
+                                client, base_url, comid, jwt, signkey,
+                                path, limit, module_stats,
+                                timeout=timeout, verify=verify,
+                            ):
+                                values = _row_to_values(
+                                    device, row, module, os_type, batch.id, now,
                                 )
-                                buffer = []
-                    _flush_values(
-                        db, buffer, module_stats,
-                        skip_unchanged=import_mode == "incremental",
-                    )
-                    unique_ids |= module_ids
-
-                    if module_stats["truncated"]:
-                        truncated_modules.append(module)
-                        stats["truncated_modules"].append(module)
-                    elif import_mode == "full":
-                        module_stats["deleted"] = (
-                            db.query(QingtengAssetItem)
-                            .filter(
-                                QingtengAssetItem.qingteng_device_id == device.id,
-                                QingtengAssetItem.module == module,
-                                QingtengAssetItem.batch_id != batch.id,
-                            )
-                            .delete(synchronize_session=False)
+                                if values is None:
+                                    module_stats["skipped"] += 1
+                                    continue
+                                if values["source_id"] in module_ids:
+                                    continue
+                                module_ids.add(values["source_id"])
+                                buffer.append(values)
+                                if len(buffer) >= UPSERT_CHUNK:
+                                    _flush_values(
+                                        db, buffer, module_stats,
+                                        skip_unchanged=import_mode == "incremental",
+                                    )
+                                    buffer = []
+                        _flush_values(
+                            db, buffer, module_stats,
+                            skip_unchanged=import_mode == "incremental",
                         )
-                except Exception as exc:  # noqa: BLE001
-                    db.rollback()
-                    logger.warning(
-                        "青藤资产同步失败 device=%s module=%s err=%s",
-                        device.name, module, exc,
-                    )
-                    module_stats["error"] = str(exc)[:500]
+                        unique_ids |= module_ids
+
+                        if module_stats["truncated"]:
+                            truncated_modules.append(module)
+                            stats["truncated_modules"].append(module)
+                        elif import_mode == "full":
+                            module_stats["deleted"] = (
+                                db.query(QingtengAssetItem)
+                                .filter(
+                                    QingtengAssetItem.qingteng_device_id == device.id,
+                                    QingtengAssetItem.module == module,
+                                    QingtengAssetItem.batch_id != batch.id,
+                                )
+                                .delete(synchronize_session=False)
+                            )
+                        module_ok = True
+                        break
+                    except Exception as exc:  # noqa: BLE001
+                        db.rollback()
+                        last_error = str(exc)[:500]
+                        logger.warning(
+                            "青藤资产同步失败 device=%s module=%s attempt=%s err=%s",
+                            device.name, module, attempt + 1, exc,
+                        )
+                if not module_ok:
+                    module_stats["error"] = last_error
                     module_stats["inserted"] = 0
                     module_stats["updated"] = 0
                     failed_modules.append(module)

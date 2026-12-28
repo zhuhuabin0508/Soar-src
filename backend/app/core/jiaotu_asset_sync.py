@@ -66,7 +66,7 @@ def _env_int(name: str, default: int, low: int, high: int) -> int:
 
 FETCH_CONCURRENCY = _env_int("JIAOTU_FETCH_CONCURRENCY", 8, 1, 32)
 FETCH_BATCH = FETCH_CONCURRENCY * 4
-API_RETRIES = _env_int("JIAOTU_API_RETRIES", 1, 0, 3)
+API_RETRIES = _env_int("JIAOTU_API_RETRIES", 2, 0, 3)
 # 分批详情同步：每批主机数（每批独立 Celery 任务，避免单任务 3 小时上限）
 DETAIL_CHUNK_SIZE = _env_int("JIAOTU_DETAIL_CHUNK_SIZE", 200, 20, 1000)
 # 进度落库间隔（秒）
@@ -912,6 +912,10 @@ def sync_device_assets(
             )
             buffer.clear()
 
+        failed_uuids = _retry_failed_host_details(
+            db, device, asset_batch, stats, failed_uuids, import_mode=import_mode,
+        )
+
         # 全量删除：本次未出现且主机详情处理成功的旧明细
         deleted_items = 0
         if import_mode == "full" and not limited:
@@ -1383,6 +1387,103 @@ def sync_device_detail_chunk(
     }
 
 
+def _retry_failed_host_details(
+    db: Session,
+    device: Device,
+    asset_batch: GovCloudImportBatch,
+    stats: dict[str, Any],
+    failed_uuids: set[str],
+    *,
+    import_mode: str,
+) -> set[str]:
+    """对首次失败的主机再拉一次详情；成功则补写入库并从失败集合移除。"""
+    if not failed_uuids:
+        return failed_uuids
+    if not isinstance(stats.get("modules"), dict):
+        stats["modules"] = {}
+    timeout = float(device.timeout or 30)
+    verify = bool(device.verify_tls)
+    hosts = (
+        db.query(JiaotuHostAsset)
+        .filter(
+            JiaotuHostAsset.jiaotu_device_id == device.id,
+            JiaotuHostAsset.machine_uuid.in_(list(failed_uuids)),
+        )
+        .all()
+    )
+    still_failed: set[str] = set()
+    buffer: dict[str, dict] = {}
+    now = beijing_now()
+    retried_ok = 0
+    for host in hosts:
+        uuid = str(host.machine_uuid or "")
+        ip = _host_ip(host)
+        if not ip:
+            still_failed.add(uuid)
+            continue
+        try:
+            detail = fetch_host_detail(device, ip, timeout=timeout, verify=verify)
+        except Exception as exc:  # noqa: BLE001
+            still_failed.add(uuid)
+            logger.warning(
+                "椒图主机详情重试仍失败 device=%s host=%s err=%s",
+                device.name, host.machine_name, exc,
+            )
+            continue
+        _update_host_hardware(db, device.id, uuid, detail)
+        local_ids: set[str] = set()
+        for module, spec in ASSET_MODULE_SPECS.items():
+            items = detail.get(spec["key"]) or []
+            module_count = 0
+            for item in items:
+                if not isinstance(item, dict):
+                    continue
+                values = _asset_values(device, host, module, item, asset_batch.id, now)
+                if values is None:
+                    stats["skipped"] = int(stats.get("skipped") or 0) + 1
+                    continue
+                sid = values["source_id"]
+                if sid in buffer or sid in local_ids:
+                    continue
+                local_ids.add(sid)
+                buffer[sid] = values
+                module_count += 1
+            if module_count:
+                stats["modules"][module] = stats["modules"].get(module, 0) + module_count
+            stats["rows"] = int(stats.get("rows") or 0) + module_count
+        retried_ok += 1
+        if len(buffer) >= UPSERT_CHUNK:
+            _flush_items(
+                db, list(buffer.values()), stats,
+                skip_unchanged=import_mode == "incremental",
+            )
+            buffer.clear()
+    if buffer:
+        _flush_items(
+            db, list(buffer.values()), stats,
+            skip_unchanged=import_mode == "incremental",
+        )
+    missing = failed_uuids - {str(h.machine_uuid or "") for h in hosts}
+    still_failed |= missing
+    stats["failed_uuids"] = sorted(still_failed)
+    stats["hosts_failed"] = len(still_failed)
+    stats["hosts_retried_ok"] = retried_ok
+    if still_failed:
+        stats["failed_hosts"] = [
+            item for item in (stats.get("failed_hosts") or [])
+            if str(item.get("machine_uuid") or "") in still_failed
+        ]
+    else:
+        stats["failed_hosts"] = []
+    asset_batch.stats = dict(stats)
+    db.commit()
+    logger.info(
+        "椒图失败主机重试完成 device=%s retried_ok=%s still_failed=%s",
+        device.name, retried_ok, len(still_failed),
+    )
+    return still_failed
+
+
 def finalize_device_asset_batch(
     db: Session,
     device: Device,
@@ -1402,6 +1503,9 @@ def finalize_device_asset_batch(
     for key, default in _detail_stats_defaults().items():
         stats.setdefault(key, default)
     failed_uuids = set(stats.get("failed_uuids") or [])
+    failed_uuids = _retry_failed_host_details(
+        db, device, asset_batch, stats, failed_uuids, import_mode=import_mode,
+    )
 
     deleted_items = 0
     if import_mode == "full" and not limited:

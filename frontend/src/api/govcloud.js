@@ -46,6 +46,11 @@ export const govCloudApi = {
     const qs = resource_type ? `?resource_type=${encodeURIComponent(resource_type)}` : ''
     return request(`/govcloud/batches${qs}`)
   },
+  // 一次触发全部 API 来源同步（青藤 / 椒图 / 天擎 / 测绘）
+  syncAll: (mode = 'full') => request('/govcloud/sync-all', {
+    method: 'POST',
+    body: JSON.stringify({ mode: mode === 'incremental' ? 'incremental' : 'full' }),
+  }),
   // 青藤主机同步：device_ids 为空同步全部已启用的青藤设备
   // mode: full 全量对齐（删除青藤平台已不存在的主机）/ incremental 增量
   syncQingteng: (deviceIds = [], mode = 'full') => request('/govcloud/qingteng/sync', {

@@ -3258,3 +3258,110 @@ def intranet_mapping_sync_status(
     ):
         raise HTTPException(status_code=404, detail="同步批次不存在")
     return batch.to_dict()
+
+
+class SyncAllRequest(BaseModel):
+    """一次触发全部 API 来源同步。"""
+
+    mode: str = Field("full", description="full 全量对齐 / incremental 增量 upsert 不删除")
+
+
+def _capture_sync_dispatch(name: str, runner) -> dict:
+    """执行单个来源派发；无设备或任务占用时记为跳过，不阻断其它来源。"""
+    try:
+        return {"name": name, "ok": True, "result": runner()}
+    except HTTPException as exc:
+        return {
+            "name": name,
+            "ok": False,
+            "status_code": exc.status_code,
+            "detail": exc.detail,
+        }
+
+
+@router.post("/sync-all", status_code=202)
+def sync_all_discovery_assets(
+    payload: SyncAllRequest,
+    request: Request = None,
+    db: Session = Depends(get_db),
+    user: User = Depends(require_permission("asset_discovery", "edit")),
+) -> dict:
+    """主动触发全部已启用 API 来源同步。
+
+    清单类与组件/明细可同时派发；天擎组件依赖库内终端清单，放在天擎终端之后派发。
+    某一来源未配置设备或已有任务在跑时跳过，其它来源继续。
+    """
+    mode = payload.mode if payload.mode in ("full", "incremental") else "full"
+    items = [
+        _capture_sync_dispatch(
+            "qingteng_host",
+            lambda: sync_qingteng_hosts(
+                QingtengSyncRequest(mode=mode, async_run=True), request, db, user,
+            ),
+        ),
+        _capture_sync_dispatch(
+            "qingteng_component",
+            lambda: sync_qingteng_components_endpoint(
+                QingtengComponentSyncRequest(mode=mode), request, db, user,
+            ),
+        ),
+        _capture_sync_dispatch(
+            "qingteng_asset",
+            lambda: sync_qingteng_modules_endpoint(
+                QingtengModuleSyncRequest(mode=mode), request, db, user,
+            ),
+        ),
+        _capture_sync_dispatch(
+            "jiaotu",
+            lambda: sync_jiaotu_assets_endpoint(
+                JiaotuSyncRequest(mode=mode), request, db, user,
+            ),
+        ),
+        _capture_sync_dispatch(
+            "tianqing_endpoint",
+            lambda: sync_tianqing_endpoints(
+                TianqingSyncRequest(mode=mode, async_run=True), request, db, user,
+            ),
+        ),
+        _capture_sync_dispatch(
+            "intranet_mapping",
+            lambda: sync_intranet_mapping_assets(
+                IntranetMappingSyncRequest(mode=mode), request, db, user,
+            ),
+        ),
+        _capture_sync_dispatch(
+            "tianqing_software",
+            lambda: sync_tianqing_software_endpoint(
+                TianqingSoftwareSyncRequest(mode=mode), request, db, user,
+            ),
+        ),
+    ]
+    started = [item["name"] for item in items if item["ok"]]
+    skipped = [item for item in items if not item["ok"]]
+    if not started:
+        raise HTTPException(
+            status_code=400,
+            detail="没有可派发的同步任务：" + "；".join(
+                f"{item['name']} {item.get('detail')}" for item in skipped
+            ),
+        )
+    try:
+        log_audit(
+            db,
+            user_id=user.id,
+            username=user.username,
+            action="sync",
+            resource_type="asset_discovery",
+            detail=f"sync-all {mode} started={started} skipped={[s['name'] for s in skipped]}",
+            ip_address=get_client_ip(request) if request else None,
+            result="success",
+        )
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("全部同步审计写入失败（忽略）: %s", exc)
+    return {
+        "mode": mode,
+        "started": started,
+        "skipped": skipped,
+        "items": items,
+        "message": f"已派发 {len(started)} 类来源同步" + (f"，跳过 {len(skipped)} 类" if skipped else ""),
+    }

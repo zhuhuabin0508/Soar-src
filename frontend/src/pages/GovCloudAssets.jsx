@@ -488,6 +488,7 @@ export default function GovCloudAssets() {
   const [cons, setCons] = useState(null)
   // 青藤主机 API 同步中（登录青藤平台 → 分页拉取 linux/win 主机 → 入库）
   const [syncing, setSyncing] = useState(false)
+  const [syncAllOpen, setSyncAllOpen] = useState(false)
   const [syncProgress, setSyncProgress] = useState(null)
   const [realtimeOpen, setRealtimeOpen] = useState(false)
   // 资产明细当前模块 tab（空 = 全部）
@@ -1049,6 +1050,24 @@ export default function GovCloudAssets() {
     }
   }
 
+  async function handleSyncAll() {
+    setSyncing(true)
+    try {
+      const result = await govCloudApi.syncAll('full')
+      const skipped = result?.skipped || []
+      toast.success(result?.message || '已派发全部来源同步')
+      if (skipped.length) {
+        toast.info(`跳过 ${skipped.length} 类：${skipped.map((s) => s.detail || s.name).join('；')}`)
+      }
+      setSyncAllOpen(false)
+      await load(1)
+    } catch (e) {
+      toast.error(e.message || '全部同步派发失败')
+    } finally {
+      setSyncing(false)
+    }
+  }
+
   async function openDetail(id) {
     try {
       const rec = await govCloudApi.get(currentTable.code, id)
@@ -1091,6 +1110,18 @@ export default function GovCloudAssets() {
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
+          {canEdit && (
+            <Button
+              variant="secondary"
+              size="sm"
+              disabled={syncing || loading}
+              onClick={() => setSyncAllOpen(true)}
+              title="一次派发青藤、椒图、天擎、测绘全部 API 来源同步"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              同步全部
+            </Button>
+          )}
           {canView && sourceEnabled && isQingteng && (
             <Button
               variant="secondary"
@@ -1674,6 +1705,29 @@ export default function GovCloudAssets() {
         deviceName={currentTable?.label || currentTable?.excel_name}
         onClose={() => setCveOpen(false)}
       />
+
+      <Modal
+        open={syncAllOpen}
+        title="同步全部 API 来源"
+        onClose={() => !syncing && setSyncAllOpen(false)}
+        size="md"
+        footer={
+          <>
+            <Button variant="secondary" size="sm" disabled={syncing} onClick={() => setSyncAllOpen(false)}>取消</Button>
+            <Button variant="primary" size="sm" disabled={syncing} onClick={handleSyncAll}>
+              {syncing ? <Loader2 className="h-4 w-4 animate-spin" /> : <RefreshCw className="h-4 w-4" />}
+              开始同步
+            </Button>
+          </>
+        }
+      >
+        <p className="text-sm text-foreground">
+          将同时派发青藤主机 / 组件 / 明细、椒图主机与明细、天擎终端 / 组件、内网测绘。
+        </p>
+        <p className="mt-2 text-xs text-muted-foreground">
+          已在运行的来源会跳过。明细和组件同步耗时较长，派发后可在对应来源查看进度。失败主机会自动重试一次，全部成功后才记为已对齐。
+        </p>
+      </Modal>
 
       <RealtimeQueryModal
         open={realtimeOpen}

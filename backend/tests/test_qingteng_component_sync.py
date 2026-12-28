@@ -312,7 +312,7 @@ def _patch_sync(monkeypatch, fail_sources=frozenset()):
     monkeypatch.setattr(qsync, "_qingteng_login", lambda *a, **kw: ("c", "j", "s"))
     monkeypatch.setattr(qsync, "record_device_call", lambda *a, **kw: None)
 
-    def fake_iter(client, base_url, comid, jwt, signkey, source_type, os_type, stats):
+    def fake_iter(client, base_url, comid, jwt, signkey, source_type, os_type, stats, **kwargs):
         if source_type in fail_sources:
             raise RuntimeError("boom")
         rows = []
