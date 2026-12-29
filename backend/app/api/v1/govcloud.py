@@ -945,6 +945,8 @@ def _qingteng_table_payloads(
     db: Session,
     base: str = "qingteng_host",
     devices: list[Device] | None = None,
+    *,
+    with_counts: bool = True,
 ) -> list[dict]:
     """青藤数据表卡片：每台已启用的青藤设备一张（多青藤零配置纳管）。"""
     meta = RESOURCE_TYPES[base]
@@ -970,8 +972,72 @@ def _batch_consistent(live: int, batch: GovCloudImportBatch | None) -> bool:
     return live == int(batch.unique_source_ids or 0) and int(batch.skipped or 0) == 0
 
 
-def _qingteng_group_tables(db: Session, gcode: str, devices: list[Device]) -> list[dict]:
-    """青藤分组下按设备统计的数据表卡片（主机/组件/资产明细共用）。"""
+def _approx_table_count(db: Session, model) -> int | None:
+    """用统计信息估算大表行数。椒图明细过千万，精确 COUNT 会把打开页面拖到几十秒。"""
+    table = getattr(model, "__tablename__", "")
+    if not table:
+        return None
+    value = db.execute(
+        text("SELECT reltuples::bigint FROM pg_class WHERE oid = CAST(:tbl AS regclass)"),
+        {"tbl": table},
+    ).scalar()
+    if value is None or int(value) < 0:
+        return None
+    return int(value)
+
+
+def _success_batch_count(db: Session, resource_type: str) -> int | None:
+    """最近一次成功同步写下的库内行数。同步进行中或从未成功时返回空。"""
+    row = (
+        db.query(GovCloudImportBatch.live_count)
+        .filter(
+            GovCloudImportBatch.resource_type == resource_type,
+            GovCloudImportBatch.status == "success",
+            GovCloudImportBatch.live_count > 0,
+        )
+        .order_by(GovCloudImportBatch.id.desc())
+        .first()
+    )
+    if row is None:
+        return None
+    return int(row[0] or 0)
+
+
+def _jiaotu_asset_fast_count(db: Session, resource_type: str, device_id: int | None) -> int | None:
+    """椒图明细展示用行数：优先成功批次，否则在单设备时用表估算。"""
+    cached = _success_batch_count(db, resource_type)
+    if cached is not None:
+        return cached
+    devices = get_jiaotu_devices(db)
+    if device_id is not None and len(devices) > 1:
+        return None
+    return _approx_table_count(db, JiaotuAssetItem)
+
+
+def _device_live_counts(db: Session, model, device_column, device_ids: list[int]) -> dict[int, int]:
+    """按设备一次汇总行数，避免每台设备各扫一遍大表。"""
+    if not device_ids:
+        return {}
+    if model is JiaotuAssetItem and len(device_ids) == 1:
+        fast = _jiaotu_asset_fast_count(db, f"jiaotu_asset:{device_ids[0]}", device_ids[0])
+        if fast is not None:
+            return {device_ids[0]: fast}
+    rows = (
+        db.query(device_column, func.count(model.id))
+        .filter(device_column.in_(device_ids))
+        .group_by(device_column)
+        .all()
+    )
+    return {int(device_id): int(count or 0) for device_id, count in rows if device_id is not None}
+
+
+def _qingteng_group_tables(
+    db: Session, gcode: str, devices: list[Device], *, with_counts: bool = True,
+) -> list[dict]:
+    """青藤分组下按设备统计的数据表卡片（主机/组件/资产明细共用）。
+
+    meta 只返回表结构，行数留给 summary，避免打开页面时先扫大表。
+    """
     model = RESOURCE_MODELS[gcode]
     if gcode == "qingteng_host":
         columns = _qt_columns()
@@ -979,21 +1045,24 @@ def _qingteng_group_tables(db: Session, gcode: str, devices: list[Device]) -> li
         columns = _qt_component_columns()
     else:
         columns = _qt_asset_columns()
+    live_counts = (
+        _device_live_counts(db, model, model.qingteng_device_id, [dev.id for dev in devices])
+        if with_counts else {}
+    )
     tables = []
     for dev in devices:
         code = f"{gcode}:{dev.id}"
-        live = int(
-            db.query(func.count(model.id))
-            .filter(model.qingteng_device_id == dev.id)
-            .scalar() or 0
-        )
-        last_batch = (
-            db.query(GovCloudImportBatch)
-            .filter(GovCloudImportBatch.resource_type == code)
-            .order_by(GovCloudImportBatch.id.desc())
-            .first()
-        )
-        consistent = _batch_consistent(live, last_batch)
+        live = live_counts.get(dev.id, 0) if with_counts else None
+        last_batch = None
+        consistent = None
+        if with_counts:
+            last_batch = (
+                db.query(GovCloudImportBatch)
+                .filter(GovCloudImportBatch.resource_type == code)
+                .order_by(GovCloudImportBatch.id.desc())
+                .first()
+            )
+            consistent = _batch_consistent(live or 0, last_batch)
         table = {
             "code": code,
             "label": dev.name,
@@ -1061,25 +1130,31 @@ def _api_device_group_tables(
     base: str,
     device_attr: str,
     module_tabs: list[dict] | None = None,
+    *,
+    with_counts: bool = True,
 ) -> list[dict]:
     """API 同步来源按设备生成数据表卡片（天擎 / 椒图共用）。"""
     model = RESOURCE_MODELS[base]
     device_column = getattr(model, device_attr)
     columns = _columns(base)
+    live_counts = (
+        _device_live_counts(db, model, device_column, [dev.id for dev in devices])
+        if with_counts else {}
+    )
     tables = []
     for dev in devices:
         code = f"{base}:{dev.id}"
-        live = int(
-            db.query(func.count(model.id))
-            .filter(device_column == dev.id)
-            .scalar() or 0
-        )
-        last_batch = (
-            db.query(GovCloudImportBatch)
-            .filter(GovCloudImportBatch.resource_type == code)
-            .order_by(GovCloudImportBatch.id.desc())
-            .first()
-        )
+        live = live_counts.get(dev.id, 0) if with_counts else None
+        last_batch = None
+        consistent = None
+        if with_counts:
+            last_batch = (
+                db.query(GovCloudImportBatch)
+                .filter(GovCloudImportBatch.resource_type == code)
+                .order_by(GovCloudImportBatch.id.desc())
+                .first()
+            )
+            consistent = _batch_consistent(live or 0, last_batch)
         table = {
             "code": code,
             "label": dev.name,
@@ -1087,7 +1162,7 @@ def _api_device_group_tables(
             "source_group": base,
             "excel_columns": columns,
             "total": live,
-            "consistent": _batch_consistent(live, last_batch),
+            "consistent": consistent,
             "last_batch": last_batch.to_dict() if last_batch else None,
             "device_id": dev.id,
             "api_sync": True,
@@ -1104,29 +1179,29 @@ def govcloud_meta(
     user: User = Depends(require_permission("asset_discovery", "view")),  # noqa: ARG001
 ) -> dict:
     qingteng_devices = get_qingteng_devices(db)
-    qingteng_host_tables = _qingteng_table_payloads(db, "qingteng_host", qingteng_devices)
-    qingteng_component_tables = _qingteng_table_payloads(db, "qingteng_component", qingteng_devices)
-    qingteng_asset_tables = _qingteng_table_payloads(db, "qingteng_asset", qingteng_devices)
+    qingteng_host_tables = _qingteng_table_payloads(db, "qingteng_host", qingteng_devices, with_counts=False)
+    qingteng_component_tables = _qingteng_table_payloads(db, "qingteng_component", qingteng_devices, with_counts=False)
+    qingteng_asset_tables = _qingteng_table_payloads(db, "qingteng_asset", qingteng_devices, with_counts=False)
     tianqing_devices = get_tianqing_devices(db)
     tianqing_tables = _api_device_group_tables(
-        db, tianqing_devices, "tianqing_endpoint", "tianqing_device_id",
+        db, tianqing_devices, "tianqing_endpoint", "tianqing_device_id", with_counts=False,
     )
     tianqing_software_tables = _api_device_group_tables(
-        db, tianqing_devices, "tianqing_software", "tianqing_device_id",
+        db, tianqing_devices, "tianqing_software", "tianqing_device_id", with_counts=False,
     )
     jiaotu_devices = get_jiaotu_devices(db)
     jiaotu_host_tables = _api_device_group_tables(
-        db, jiaotu_devices, "jiaotu_host", "jiaotu_device_id",
+        db, jiaotu_devices, "jiaotu_host", "jiaotu_device_id", with_counts=False,
     )
     jiaotu_asset_tables = _api_device_group_tables(
-        db, jiaotu_devices, "jiaotu_asset", "jiaotu_device_id", _jiaotu_module_tabs(),
+        db, jiaotu_devices, "jiaotu_asset", "jiaotu_device_id", _jiaotu_module_tabs(), with_counts=False,
     )
     foeye3_devices = get_foeye3_devices(db)
     foeye3_host_tables = _api_device_group_tables(
-        db, foeye3_devices, "intranet_mapping_host", "foeye3_device_id",
+        db, foeye3_devices, "intranet_mapping_host", "foeye3_device_id", with_counts=False,
     )
     foeye3_service_tables = _api_device_group_tables(
-        db, foeye3_devices, "intranet_mapping_service", "foeye3_device_id",
+        db, foeye3_devices, "intranet_mapping_service", "foeye3_device_id", with_counts=False,
     )
     # 同一设备两张表，卡片名补后缀便于区分
     for t in foeye3_host_tables:
@@ -1298,7 +1373,11 @@ def list_govcloud_assets(
     if kw:
         query = query.filter(or_(*_keyword_clauses(model, meta, kw)))
 
-    total = query.count()
+    total = None
+    if base == "jiaotu_asset" and not kw and not module:
+        total = _jiaotu_asset_fast_count(db, resource_type, device_id)
+    if total is None:
+        total = query.count()
     rows = (
         query.order_by(model.id.desc())
         .offset((page - 1) * page_size)
@@ -1505,10 +1584,17 @@ def check_consistency(
     base, _, device_id = _resolve_type(resource_type)
     model = _model(resource_type)
     dev_filter = _device_filter(model, base, device_id)
-    live_query = db.query(func.count(model.id))
-    if dev_filter is not None:
-        live_query = live_query.filter(dev_filter)
-    live = int(live_query.scalar() or 0)
+    live = None
+    counted_exactly = True
+    if base == "jiaotu_asset":
+        live = _jiaotu_asset_fast_count(db, resource_type, device_id)
+        counted_exactly = live is None
+    if live is None:
+        live_query = db.query(func.count(model.id))
+        if dev_filter is not None:
+            live_query = live_query.filter(dev_filter)
+        live = int(live_query.scalar() or 0)
+        counted_exactly = True
     last_full = (
         db.query(GovCloudImportBatch)
         .filter(
@@ -1546,7 +1632,8 @@ def check_consistency(
         }
     batch_ok = (last_full.status or "success").lower() == "success"
     consistent = batch_ok and live == last_full.unique_source_ids and last_full.skipped == 0
-    if last_full.consistent != int(consistent) or last_full.live_count != live:
+    # 估算行数不能回写批次，否则会把上次精确统计覆盖掉
+    if counted_exactly and (last_full.consistent != int(consistent) or last_full.live_count != live):
         last_full.consistent = int(consistent)
         last_full.live_count = live
         db.commit()

@@ -585,16 +585,29 @@ export default function GovCloudAssets() {
     return set
   }, [displayColumns, items])
 
+  const loadSummary = useCallback(() => {
+    if (!canView) return Promise.resolve()
+    return govCloudApi.summary()
+      .then((s) => {
+        if (s.groups?.length) setGroups(s.groups)
+      })
+      .catch(() => {})
+  }, [canView])
+
   useEffect(() => {
     if (!canView) return
-    Promise.all([govCloudApi.meta(), govCloudApi.summary()])
-      .then(([m, s]) => {
+    let cancelled = false
+    govCloudApi.meta()
+      .then((m) => {
+        if (cancelled) return
         setFieldLabels(m.field_labels || {})
-        setGroups(s.groups?.length ? s.groups : (m.groups || []))
+        setGroups((prev) => (prev.length ? prev : (m.groups || [])))
       })
       .catch((e) => toast.error(e.message || '加载元数据失败'))
-      .finally(() => setMetaLoading(false))
-  }, [canView])
+      .finally(() => { if (!cancelled) setMetaLoading(false) })
+    loadSummary()
+    return () => { cancelled = true }
+  }, [canView, loadSummary])
 
   // URL keyword 预填（如工单安全上下文「在资产发现中查看」跳转）：仅首次挂载读取，
   // 预填后 keyword 状态变化会驱动列表按该关键词过滤
@@ -618,7 +631,7 @@ export default function GovCloudAssets() {
     setLoading(true)
     try {
       const type = currentTable.code
-      const [list, c, sum] = await Promise.all([
+      const [list, c] = await Promise.all([
         govCloudApi.list({
           resource_type: type,
           keyword,
@@ -627,13 +640,11 @@ export default function GovCloudAssets() {
           page_size: pageSize,
         }),
         govCloudApi.consistency(type),
-        govCloudApi.summary(),
       ])
       setItems(list.items || [])
       setTotal(list.total || 0)
       setListColumns(list.columns || currentTable.excel_columns || [])
       setCons(c)
-      if (sum.groups) setGroups(sum.groups)
     } catch (e) {
       toast.error(e.message || '加载失败')
     } finally {
@@ -1106,7 +1117,7 @@ export default function GovCloudAssets() {
           </span>
         </div>
         <div className="flex shrink-0 items-center gap-2">
-          <Button variant="secondary" size="sm" onClick={load} disabled={loading || syncing || !sourceEnabled}>
+          <Button variant="secondary" size="sm" onClick={() => { load(); loadSummary() }} disabled={loading || syncing || !sourceEnabled}>
             <RefreshCw className={`h-3.5 w-3.5 ${loading ? 'animate-spin' : ''}`} />
             刷新
           </Button>
@@ -1251,6 +1262,7 @@ export default function GovCloudAssets() {
               : groups.map((g) => {
                   const Icon = SOURCE_ICONS[g.code] || Globe
               const on = g.code === currentGroup?.code
+              const pending = (g.tables || []).some((t) => t.total == null)
               const count = (g.tables || []).reduce((n, t) => n + (t.total || 0), 0)
               return (
                 <button
@@ -1269,7 +1281,7 @@ export default function GovCloudAssets() {
                       {sourceTitle(g)}
                     </span>
                     <span className="mt-0.5 block text-xs tabular-nums text-muted-foreground">
-                      {g.enabled ? `${count.toLocaleString()} 条` : '即将接入'}
+                      {g.enabled ? (pending ? '统计中' : `${count.toLocaleString()} 条`) : '即将接入'}
                     </span>
                   </span>
                   {!g.enabled && (
@@ -1358,8 +1370,8 @@ export default function GovCloudAssets() {
                         <span className={`text-lg font-semibold tabular-nums ${t.total > 0 ? 'text-foreground' : 'text-muted-foreground'}`}>
                           {t.total == null ? '--' : t.total.toLocaleString()}
                         </span>
-                        <Badge variant={t.consistent ? 'success' : 'warning'}>
-                          {t.consistent ? '已对齐' : '未对齐'}
+                        <Badge variant={t.consistent == null ? 'neutral' : t.consistent ? 'success' : 'warning'}>
+                          {t.consistent == null ? '统计中' : t.consistent ? '已对齐' : '未对齐'}
                         </Badge>
                       </div>
                       {isQingteng && (
