@@ -123,6 +123,7 @@ export const assetV7Api = {
   rooms: (params) => request(`/asset/v7/rooms${buildQuery(params)}`),
   createRoom: (body) => request('/asset/v7/rooms', { method: 'POST', body }),
   updateRoom: (id, body) => request(`/asset/v7/rooms/${id}`, { method: 'PUT', body }),
+  deleteRoom: (id) => request(`/asset/v7/rooms/${id}`, { method: 'DELETE' }),
   apis: (params) => request(`/asset/v7/apis${buildQuery(params)}`),
   createApi: (body) => request('/asset/v7/apis', { method: 'POST', body }),
   segments: (params) => request(`/asset/v7/segments${buildQuery(params)}`),
@@ -140,8 +141,8 @@ export const assetV7Api = {
   imports: (params) => request(`/asset/v7/imports${buildQuery(params)}`),
   importDetail: (batchNo, params) =>
     request(`/asset/v7/imports/${encodeURIComponent(batchNo)}${buildQuery(params)}`),
-  confirmImport: (batchNo) =>
-    request(`/asset/v7/imports/${encodeURIComponent(batchNo)}/confirm`, { method: 'POST' }),
+  confirmImport: (batchNo, body) =>
+    request(`/asset/v7/imports/${encodeURIComponent(batchNo)}/confirm`, { method: 'POST', body }),
   downloadImportErrors: (batchNo) =>
     downloadBlob(`/asset/v7/imports/${encodeURIComponent(batchNo)}/errors`, `import_errors_${batchNo}.csv`),
   // 用原文件重新校验（部门对应关系补齐后使用）

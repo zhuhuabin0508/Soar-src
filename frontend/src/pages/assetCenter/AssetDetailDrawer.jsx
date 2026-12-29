@@ -116,6 +116,7 @@ export default function AssetDetailDrawer({ assetCode, onClose, onChanged }) {
               <Field label="联系电话" value={asset.security_owner_phone} />
               <Field label="设备厂商" value={asset.device_vendor} />
               <Field label="设备型号" value={asset.device_model} />
+              <Field label="机房名称" value={asset.room_name} />
               <Field label="操作系统" value={asset.os_name} />
               <Field label="数据库" value={asset.database_name} />
               <Field label="资产等级" value={asset.asset_level} />

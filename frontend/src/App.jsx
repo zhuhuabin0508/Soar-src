@@ -64,6 +64,7 @@ import AssetEntryHub from './pages/assetCenter/AssetEntryHub'
 import InboundOrders from './pages/assetCenter/InboundOrders'
 import OutboundOrders from './pages/assetCenter/OutboundOrders'
 import AssetTags from './pages/assetCenter/AssetTags'
+import ServerRooms from './pages/assetCenter/ServerRooms'
 import BusinessSystems from './pages/assetCenter/BusinessSystems'
 import AssetTrend from './pages/assetCenter/AssetTrend'
 import IpLibrary from './pages/IpLibrary'
@@ -211,6 +212,7 @@ const router = createBrowserRouter([
           { path: '/assets/center/inbound', element: <RequirePermission perm={['asset_list', 'view']} label="入库确认"><InboundOrders /></RequirePermission> },
           { path: '/assets/center/outbound', element: <RequirePermission perm={['asset_list', 'view']} label="退库管理"><OutboundOrders /></RequirePermission> },
           { path: '/assets/center/tags', element: <RequirePermission perm={['asset_list', 'view']} label="分类标签"><AssetTags /></RequirePermission> },
+          { path: '/assets/center/rooms', element: <RequirePermission perm={['asset_list', 'view']} label="机房信息管理"><ServerRooms /></RequirePermission> },
           { path: '/assets/center/systems', element: <RequirePermission perm={['asset_list', 'view']} label="信息系统管理"><BusinessSystems /></RequirePermission> },
           { path: '/assets/center/trend', element: <RequirePermission perm={['asset_overview', 'view']} label="资产趋势看板"><AssetTrend /></RequirePermission> },
           { path: '/assets/center/import', element: <Navigate to="/assets/center/entry-v7?tab=import" replace /> },

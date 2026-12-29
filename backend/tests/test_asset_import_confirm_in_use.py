@@ -293,3 +293,104 @@ def test_import_without_system_keeps_layer_business_false(db):
     asset = _ledger("10.0.0.9")[0]
     assert asset.system_id is None
     assert asset.layer_business is False
+
+
+# ---------- 停用机房的模板导出与导入确认 ----------
+
+def _room(code, name, status="ACTIVE"):
+    _DB.add(ServerRoom(room_code=code, room_name=name, status=status))
+    _DB.commit()
+    return _DB.query(ServerRoom).filter(ServerRoom.room_code == code).one()
+
+
+def _batch_from_build(batch_no, sheets, code="TPL-04"):
+    """按上传校验的结果建批次和行表，再走真实的确认导入入口。"""
+    batch = AssetImportBatch(batch_no=batch_no, template_code=code, template_version=imp.TEMPLATE_VERSION,
+                             file_name="rooms.xlsx", file_size=1, file_hash=batch_no, operator_id=_USER.id,
+                             started_at=imp.beijing_now(), status="VALIDATED")
+    _DB.add(batch)
+    _DB.flush()
+    for row in imp._build_rows(_DB, code, TEMPLATES[code], sheets):
+        _DB.add(AssetImportRow(batch_id=batch.id, sheet_name=row["sheet_name"], row_no=row["row_no"],
+                               raw_data=row["raw"], normalized_data=row["normalized"],
+                               validation_status=row["status"], error_code=row["error_code"],
+                               error_message=row["error_message"], row_key=row["row_key"]))
+    _DB.commit()
+    return batch
+
+
+def test_template_ref_sheet_lists_active_and_disabled_rooms(db):
+    """模板「现有机房」参考页：在用只写名称，停用写成「名称（停用）」。"""
+    _room("R-ACT", "在用机房")
+    _room("R-DIS", "停用机房", status="DISABLED")
+    wb = imp._build_template_workbook("TPL-04", TEMPLATES["TPL-04"], _DB)
+    ws = wb["现有机房"]
+    names = [row[1].value for row in ws.iter_rows(min_row=2, max_col=3) if any(c.value for c in row)]
+    assert "在用机房" in names and "停用机房（停用）" in names
+
+
+def test_disabled_room_rows_are_pending_not_error(db):
+    """所属机房对上但停用：行标成待确认，不按错误处理；对不上仍是错误。"""
+    room = _room("R-DIS", "旧机房", status="DISABLED")
+    rows = imp._build_rows(_DB, "TPL-04", TEMPLATES["TPL-04"], {"IP资产信息": [
+        {"row_no": 5, "values": {**DEVICE_ROW, "所属机房": "旧机房"}},
+        {"row_no": 6, "values": {**DEVICE_ROW, "内网IP": "10.0.0.12", "资产名称": "二号防火墙",
+                                  "所属机房": "旧机房（停用）"}},
+    ]})
+    assert [r["status"] for r in rows] == ["PENDING_ROOM", "PENDING_ROOM"]
+    # 「名称」和「名称（停用）」识别成同一个机房
+    assert all(r["normalized"]["room_id"] == room.id for r in rows)
+    assert all("待确认" in (r["error_message"] or "") and "已停用" in r["error_message"] for r in rows)
+
+    missing = imp._build_rows(_DB, "TPL-04", TEMPLATES["TPL-04"], {
+        "IP资产信息": [{"row_no": 5, "values": {**DEVICE_ROW, "所属机房": "没有的机房"}}],
+    })
+    assert missing[0]["status"] == "ERROR" and missing[0]["error_code"] == "E-ROOM-404"
+
+
+def test_confirm_approved_disabled_room_writes_room_id(db):
+    """确认继续后，停用机房按该机房写入 room_id。"""
+    room = _room("R-DIS", "旧机房", status="DISABLED")
+    batch = _batch_from_build("IMP-ROOM-0001", {"IP资产信息": [
+        {"row_no": 5, "values": {**DEVICE_ROW, "所属机房": "旧机房"}},
+    ]})
+    result = imp.confirm_import("IMP-ROOM-0001", _DB, _USER,
+                                imp.ConfirmImportIn(confirmed_room_ids=[room.id]))
+    assert result["status"] == "COMPLETED" and result["skipped_pending_rooms"] == 0
+    asset = _ledger("10.0.0.9")[0]
+    assert asset.room_id == room.id and asset.lifecycle_status == "IN_USE"
+    row = _DB.query(AssetImportRow).filter(AssetImportRow.batch_id == batch.id).one()
+    assert row.validation_status == "VALID" and row.target_table == "department_assets"
+
+
+def test_confirm_rejected_disabled_room_skips_only_its_rows(db):
+    """拒绝只跳过该机房的行；同一机房多行只裁决一次；其他行不受影响。"""
+    room_a = _room("R-A", "甲机房", status="DISABLED")
+    room_b = _room("R-B", "乙机房", status="DISABLED")
+    sheets = {"IP资产信息": [
+        # 无机房的有效行
+        {"row_no": 5, "values": dict(DEVICE_ROW)},
+        # 甲机房两行、乙机房一行
+        {"row_no": 6, "values": {**DEVICE_ROW, "内网IP": "10.0.0.12", "资产名称": "二号防火墙", "所属机房": "甲机房"}},
+        {"row_no": 7, "values": {**DEVICE_ROW, "内网IP": "10.0.0.13", "资产名称": "三号防火墙", "所属机房": "乙机房"}},
+        {"row_no": 8, "values": {**DEVICE_ROW, "内网IP": "10.0.0.14", "资产名称": "四号防火墙", "所属机房": "甲机房"}},
+    ]}
+    batch = _batch_from_build("IMP-ROOM-0002", sheets)
+
+    # 待确认机房按机房去重：甲 2 行、乙 1 行
+    info = imp._pending_room_info(_DB, batch)
+    assert info["pending_room_rows"] == 3
+    by_room = {item["room_id"]: item for item in info["disabled_rooms"]}
+    assert set(by_room) == {room_a.id, room_b.id}
+    assert by_room[room_a.id]["row_count"] == 2 and by_room[room_a.id]["room_name"] == "甲机房"
+    assert by_room[room_b.id]["row_count"] == 1
+
+    # 只确认甲机房：机房无关行 + 甲机房两行导入，乙机房行跳过
+    result = imp.confirm_import("IMP-ROOM-0002", _DB, _USER,
+                                imp.ConfirmImportIn(confirmed_room_ids=[room_a.id]))
+    assert result["imported_rows"] == 3 and result["skipped_pending_rooms"] == 1
+    assert sorted(a.ip for a in _DB.query(DepartmentAsset).all()) == ["10.0.0.12", "10.0.0.14", "10.0.0.9"]
+    skipped = _DB.query(AssetImportRow).filter(AssetImportRow.validation_status == "SKIPPED").one()
+    assert skipped.row_no == 7 and "乙机房" in skipped.error_message and "已停用" in skipped.error_message
+    kept = _ledger("10.0.0.12")[0]
+    assert kept.room_id == room_a.id

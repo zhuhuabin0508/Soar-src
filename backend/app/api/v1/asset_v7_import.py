@@ -187,7 +187,7 @@ SYS_SHEET3_NOTES = {
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "设备厂商": "非必填，该资产的设备厂商名称",
     "设备型号": "非必填，该资产的设备型号",
-    "所属机房": "非必填，须是平台机房设置里已有的名称",
+    "所属机房": "非必填，填机房信息管理里已有的机房名称；停用机房带（停用）后缀，导入时需确认",
     "备注": "非必填",
     "所属云": "必填，按实际填写，不校验可选值",
 }
@@ -245,7 +245,7 @@ DEVICE_NOTES = {
     "安全责任人": "必填，填写姓名，不对应平台账号",
     "设备厂商": "非必填，该资产的设备厂商名称",
     "设备型号": "非必填，该资产的设备型号",
-    "所属机房": "非必填，须是平台机房设置里已有的名称",
+    "所属机房": "非必填，填机房信息管理里已有的机房名称；停用机房带（停用）后缀，导入时需确认",
     "备注": "非必填",
 }
 DEVICE_EXAMPLE = [
@@ -287,7 +287,7 @@ TPL04_COLUMNS = DEVICE_COLUMNS
 
 TPL05_COLUMNS = ["网段名称", "CIDR", "所属单位", "部门", "关联业务系统", "VLAN", "网关", "状态", "备注"]
 
-TPL06_COLUMNS = ["机房编码", "机房名称", "地理位置", "机房类型", "状态", "备注", "添加人", "添加时间"]
+TPL06_COLUMNS = ["机房编码", "机房名称", "地理位置", "状态", "备注", "添加人", "添加时间"]
 
 TPL07_COLUMNS = [
     "API名称", "描述", "业务系统", "URL", "请求方式", "传输协议", "开放范围", "调用对象",
@@ -374,7 +374,7 @@ TEMPLATES: dict[str, dict] = {
         "max_rows": 1000,
         "sheets": {"Sheet1": TPL06_COLUMNS},
         "example": [
-            "ROOM-001", "深业上城机房", "深圳市福田区深业上城", "核心机房", "启用",
+            "ROOM-001", "深业上城机房", "深圳市福田区深业上城", "在用",
             "示例行", "张三", "2024-01-01 10:00:00",
         ],
         "required": ["机房编码", "机房名称"],
@@ -477,7 +477,10 @@ TERMINAL_SUBTYPE_TAGS = {
 }
 RISK_MAP = {"高": "RISK_HIGH", "中": "RISK_MEDIUM", "低": "RISK_LOW"}
 DEVICE_TYPE_ENUM = ["路由器", "交换机", "防火墙", "负载均衡", "其他"]
-ROOM_TYPE_MAP = {"核心机房": "CORE", "灾备机房": "DR", "接入机房": "ACCESS", "其他": "OTHER"}
+ROOM_STATUS_MAP = {
+    "在用": "ACTIVE", "停用": "DISABLED", "启用": "ACTIVE",
+    "ACTIVE": "ACTIVE", "DISABLED": "DISABLED",
+}
 STATUS_MAP = {"启用": "ACTIVE", "停用": "DISABLED", "ACTIVE": "ACTIVE", "DISABLED": "DISABLED"}
 API_METHOD_ENUM = ["GET", "POST", "PUT", "DELETE", "PATCH", "OTHER"]
 API_SCOPE_MAP = {"互联网": "INTERNET", "政务外网": "EGOV", "内网": "INTRANET", "其他": "OTHER", "INTERNET": "INTERNET", "EGOV": "EGOV", "INTRANET": "INTRANET", "OTHER": "OTHER"}
@@ -1320,28 +1323,54 @@ def _split_multi(value: str) -> list[str]:
     return [item.strip() for item in re.split(r"[\r\n;；,，、]+", value or "") if item.strip()]
 
 
-def _find_room(db: Session, text: str) -> ServerRoom | None:
-    """机房按名称或编码对应（优先启用中的）。"""
+def _room_name_candidates(text: str) -> list[str]:
+    """模板参考页里停用机房写成「机房名称（停用）」，和机房名称本身指同一个机房。"""
     key = text.strip()
-    rooms = (
-        db.query(ServerRoom)
-        .filter(or_(ServerRoom.room_name == key, func.lower(ServerRoom.room_code) == key.lower()))
-        .all()
-    )
-    return next((room for room in rooms if room.status == "ACTIVE"), rooms[0] if rooms else None)
+    stripped = re.sub(r"[（(]\s*停用\s*[)）]\s*$", "", key).strip()
+    return [stripped, key] if stripped and stripped != key else [key]
+
+
+def _find_room_by_status(db: Session, text: str, *, disabled: bool) -> ServerRoom | None:
+    for key in _room_name_candidates(text):
+        rooms = (
+            db.query(ServerRoom)
+            .filter(or_(ServerRoom.room_name == key, func.lower(ServerRoom.room_code) == key.lower()))
+            .all()
+        )
+        hit = next((r for r in rooms if (r.status == "DISABLED") == disabled), None)
+        if hit is not None:
+            return hit
+    return None
+
+
+def _find_room(db: Session, text: str) -> ServerRoom | None:
+    """所属机房按名称或编码对应；只认在用机房（停用的走确认流程，不直接绑定）。"""
+    return _find_room_by_status(db, text, disabled=False)
+
+
+def _find_room_disabled(db: Session, text: str) -> ServerRoom | None:
+    return _find_room_by_status(db, text, disabled=True)
+
+
+def _bind_room(db: Session, out: dict, room_name: str) -> None:
+    """所属机房绑定：在用直接通过；停用记 room_disabled 待确认；完全对不上该行失败。"""
+    room = _find_room(db, room_name)
+    if room is not None:
+        out["room_id"] = room.id
+        return
+    disabled = _find_room_disabled(db, room_name)
+    if disabled is not None:
+        out["room_id"] = disabled.id
+        out["room_disabled"] = disabled.room_name
+        return
+    raise RowError("E-ROOM-404", f"所属机房「{room_name}」不存在，请先在机房信息管理中维护")
 
 
 def _asset_room(db: Session, out: dict, values: dict) -> None:
-    """所属机房对应到机房设置；对应不到时只记下名称，不拦截整行。"""
+    """通用导入的所属机房列：统一绑定规则（在用通过 / 停用待确认 / 对不上失败）。"""
     room_name = (values.get("所属机房") or "").strip()
-    if not room_name:
-        return
-    room = _find_room(db, room_name)
-    if room is None:
-        _warn(out, f"机房「{room_name}」在机房设置中不存在，仅保存名称")
-        out.setdefault("extra_fields", {})["room_name"] = room_name[:64]
-        return
-    out["room_id"] = room.id
+    if room_name:
+        _bind_room(db, out, room_name)
 
 
 def _asset_mac(out: dict, values: dict) -> None:
@@ -1416,13 +1445,10 @@ def _validate_ip_asset_fields(
     ):
         _text_field(out, values, col, key, limit)
     _asset_mac(out, values)
-    # 所属机房若填，必须是平台机房设置里已有的名称
+    # 所属机房若填：在用直接通过；停用记待确认；完全对不上该行失败
     room_name = (values.get("所属机房") or "").strip()
     if room_name:
-        room = _find_room(db, room_name)
-        if room is None:
-            raise RowError("E-ROOM-404", f"所属机房「{room_name}」在机房设置中不存在")
-        out["room_id"] = room.id
+        _bind_room(db, out, room_name)
 
 
 def _validate_security_owner(db: Session, values: dict, out: dict) -> None:
@@ -1736,8 +1762,8 @@ def _validate_tpl06(db: Session, values: dict) -> dict:
     if location:
         _check_len(location, "地理位置", 200)
         out["location"] = location
-    out["room_type"] = _map_enum(values.get("机房类型"), "机房类型", ROOM_TYPE_MAP)
-    out["status"] = _map_enum(values.get("状态"), "状态", STATUS_MAP) or "ACTIVE"
+    # 状态只收「在用 / 停用」，旧值「启用」按在用处理
+    out["status"] = _map_enum(values.get("状态"), "状态", ROOM_STATUS_MAP) or "ACTIVE"
     remark = (values.get("备注") or "").strip()
     if remark:
         _check_len(remark, "备注", 500)
@@ -2022,8 +2048,17 @@ def _build_rows(db: Session, template_code: str, template: dict, parsed: dict[st
                 continue
 
             warnings_text = "；".join(warnings)[:500] if warnings else None
-            add_result(sheet_name, row_no, values, normalized, "VALID",
-                       "W-VAL-000" if warnings else None, warnings_text, row_key=key)
+            # 所属机房对上但已停用：不按错误处理，标成待确认，确认导入时按机房逐个选择是否继续
+            room_disabled = normalized.get("room_disabled")
+            if room_disabled:
+                message = f"待确认：机房「{room_disabled}」已停用，确认导入时需选择是否继续"
+                if warnings_text:
+                    message = f"{message}；{warnings_text}"
+                add_result(sheet_name, row_no, values, normalized, "PENDING_ROOM",
+                           "W-ROOM-DISABLED", message[:500], row_key=key)
+            else:
+                add_result(sheet_name, row_no, values, normalized, "VALID",
+                           "W-VAL-000" if warnings else None, warnings_text, row_key=key)
             seen[dedup_key] = {"row_no": row_no, "normalized": normalized}
             if is_asset_row:
                 asset_rows[f"{sheet_name}|{key}"] = {"row_no": row_no, "normalized": normalized}
@@ -2036,7 +2071,7 @@ def _apply_duplicate_strategy(row_results: list[dict], strategy: str) -> dict[st
         if item["status"] == "DUPLICATE" and strategy == "SKIP":
             item["status"] = "SKIPPED"
             item["error_message"] = f"{item['error_message']}（已跳过）"
-    counts = {"valid": 0, "errors": 0, "duplicates": 0, "skipped": 0}
+    counts = {"valid": 0, "errors": 0, "duplicates": 0, "skipped": 0, "pending_room": 0}
     for item in row_results:
         if item["status"] == "VALID":
             counts["valid"] += 1
@@ -2044,6 +2079,8 @@ def _apply_duplicate_strategy(row_results: list[dict], strategy: str) -> dict[st
             counts["errors"] += 1
         elif item["status"] == "DUPLICATE":
             counts["duplicates"] += 1
+        elif item["status"] == "PENDING_ROOM":
+            counts["pending_room"] += 1
         else:
             counts["skipped"] += 1
     return counts
@@ -2371,15 +2408,18 @@ def _ensure_dept_dropdown_formula(wb, names: list[str]) -> str:
 
 
 def _room_rows(db: Session | None) -> list[tuple]:
+    """模板参考页「现有机房」：在用和停用全部列出，停用的名称带（停用）后缀。"""
     if db is None:
         return []
-    rooms = (
-        db.query(ServerRoom)
-        .filter(ServerRoom.status == "ACTIVE")
-        .order_by(ServerRoom.id)
-        .all()
-    )
-    return [(index, room.room_name, room.room_code) for index, room in enumerate(rooms, start=1)]
+    rooms = db.query(ServerRoom).order_by(ServerRoom.id).all()
+    return [
+        (
+            index,
+            f"{room.room_name}（停用）" if room.status == "DISABLED" else room.room_name,
+            room.room_code,
+        )
+        for index, room in enumerate(rooms, start=1)
+    ]
 
 
 def _ensure_lists_sheet(wb):
@@ -2609,7 +2649,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
     for group in spec.get("required_any", []):
         info_rows.append(["必填列（任填其一）", "、".join(group)])
     info_rows.append(["填写说明", "红色表头是必填列。前 4 行不要删，正式数据从第 5 行开始填。示例行只供参考，导入时会自动跳过。"])
-    info_rows.append(["部门与机房", "部门列请从下拉选择。选项是下载当时系统里启用中的组织架构，格式为「组织路径 [部门编码]」。参考页「现有部门」同步列出名称、编码和路径。机房名称请按参考页填写。负责人只填姓名。"])
+    info_rows.append(["部门与机房", "部门列请从下拉选择。选项是下载当时系统里启用中的组织架构，格式为「组织路径 [部门编码]」。参考页「现有部门」同步列出名称、编码和路径。机房名称请按参考页填写；带「（停用）」后缀的是停用机房，导入时需逐个确认是否继续。负责人只填姓名。"])
     for row in info_rows:
         info.append(row)
     for row in info.iter_rows(min_row=1, max_row=info.max_row, max_col=2):
@@ -2735,7 +2775,7 @@ async def upload_import(
     })
     db.commit()
     db.refresh(batch)
-    return _serialize_batch(batch)
+    return {**_serialize_batch(batch), **_pending_room_info(db, batch)}
 
 
 def _validate_batch(db: Session, batch: AssetImportBatch, parsed: dict[str, list[dict]], detection: dict) -> None:
@@ -2781,6 +2821,31 @@ def _validate_batch(db: Session, batch: AssetImportBatch, parsed: dict[str, list
 
 
 # ============ 路由：批次查询与确认 ============
+
+def _pending_room_info(db: Session, batch: AssetImportBatch) -> dict:
+    """待确认停用机房汇总：按机房去重后的清单与行数（确认导入前逐个弹窗用）。"""
+    rows = (
+        db.query(AssetImportRow)
+        .filter(
+            AssetImportRow.batch_id == batch.id,
+            AssetImportRow.validation_status == "PENDING_ROOM",
+        )
+        .all()
+    )
+    rooms: dict[int, dict] = {}
+    for row in rows:
+        data = row.normalized_data or {}
+        room_id = data.get("room_id")
+        if not room_id:
+            continue
+        entry = rooms.setdefault(
+            int(room_id), {"room_id": int(room_id), "room_name": "", "row_count": 0}
+        )
+        entry["row_count"] += 1
+        if not entry["room_name"]:
+            entry["room_name"] = str(data.get("room_disabled") or "")
+    return {"pending_room_rows": len(rows), "disabled_rooms": list(rooms.values())}
+
 
 def _serialize_batch(batch: AssetImportBatch) -> dict:
     return {
@@ -2906,7 +2971,7 @@ def revalidate_import(
     })
     db.commit()
     db.refresh(batch)
-    return _serialize_batch(batch)
+    return {**_serialize_batch(batch), **_pending_room_info(db, batch)}
 
 
 @router.get("/imports", dependencies=[Depends(require_permission("asset_list", "view"))])
@@ -2953,7 +3018,7 @@ def batch_detail(
         .all()
     )
     return {
-        "batch": _serialize_batch(batch),
+        "batch": {**_serialize_batch(batch), **_pending_room_info(db, batch)},
         "rows": [
             {
                 "id": r.id,
@@ -3020,6 +3085,11 @@ def download_errors(
     )
 
 
+class ConfirmImportIn(BaseModel):
+    # 确认继续导入的停用机房 id；未确认的停用机房只跳过该机房对应的行
+    confirmed_room_ids: list[int] = Field(default_factory=list)
+
+
 @router.post(
     "/imports/{batch_no}/confirm",
     dependencies=[Depends(require_permission("asset_list", "edit"))],
@@ -3028,8 +3098,13 @@ def confirm_import(
     batch_no: str,
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
+    body: ConfirmImportIn | None = None,
 ) -> dict:
-    """确认写入（V7 API-A29）：逐行保存点，部分成功，结果逐行回传。"""
+    """确认写入（V7 API-A29）：逐行保存点，部分成功，结果逐行回传。
+
+    所属机房对上但停用的行（PENDING_ROOM）在这里按机房裁决：确认继续的照常写入
+    该停用机房的 room_id，未确认的只跳过这些行，其他行不受影响。
+    """
     batch = db.query(AssetImportBatch).filter(AssetImportBatch.batch_no == batch_no).first()
     if batch is None:
         raise _err(404, "导入批次不存在")
@@ -3047,6 +3122,27 @@ def confirm_import(
         )
         .all()
     )
+    # 停用机房行：确认继续的一并导入，未确认的按机房跳过（同一机房多行只裁决一次）
+    confirmed_rooms = {int(rid) for rid in (body.confirmed_room_ids if body is not None else [])}
+    pending_rows = (
+        db.query(AssetImportRow)
+        .filter(
+            AssetImportRow.batch_id == batch.id,
+            AssetImportRow.validation_status == "PENDING_ROOM",
+        )
+        .all()
+    )
+    skipped_pending = 0
+    for row in pending_rows:
+        data = row.normalized_data or {}
+        if int(data.get("room_id") or 0) in confirmed_rooms:
+            rows.append(row)
+        else:
+            room_name = str(data.get("room_disabled") or "该机房")
+            row.validation_status = "SKIPPED"
+            row.error_code = "W-ROOM-SKIP"
+            row.error_message = f"机房「{room_name}」已停用，未确认继续导入，已跳过"
+            skipped_pending += 1
     if not rows:
         raise _err(400, "没有可导入的有效行")
     # TPL-02 需按 Sheet1 → Sheet2 → Sheet3 顺序处理（V7 §7.3）
@@ -3067,6 +3163,11 @@ def confirm_import(
                 target_table, target_id = writer_fn(db, normalized, batch, current)
             row.target_table = target_table
             row.target_id = target_id
+            # 确认继续的停用机房行写入成功后归为有效
+            if row.validation_status == "PENDING_ROOM":
+                row.validation_status = "VALID"
+                row.error_code = None
+                row.error_message = None
             if target_table == "department_assets":
                 written_asset_ids.append(target_id)
                 ip = str(normalized.get("ip") or "").strip()
@@ -3091,14 +3192,18 @@ def confirm_import(
         pool_status, pool_status_error = {}, ""
     batch.imported_rows = imported
     batch.error_rows = batch.error_rows + failed
+    batch.skipped_rows = batch.skipped_rows + skipped_pending
     batch.status = "COMPLETED" if failed == 0 else "COMPLETED_WITH_ERRORS"
     batch.finished_at = beijing_now()
     _audit(db, current, "import_confirm", batch_no,
-           {"imported": imported, "failed": failed, "pool_status": pool_status})
+           {"imported": imported, "failed": failed, "skipped_pending_rooms": skipped_pending,
+            "pool_status": pool_status})
     db.commit()
     db.refresh(batch)
     return {
         **_serialize_batch(batch),
+        **_pending_room_info(db, batch),
+        "skipped_pending_rooms": skipped_pending,
         "pool_status": pool_status, "pool_status_error": pool_status_error,
     }
 
@@ -3511,7 +3616,6 @@ def _confirm_tpl06(db: Session, normalized: dict, batch: AssetImportBatch, curre
             room_code=normalized["room_code"],
             room_name=normalized["room_name"],
             location=normalized.get("location"),
-            room_type=normalized.get("room_type"),
             status=normalized.get("status") or "ACTIVE",
             remark=normalized.get("remark"),
             source="IMPORT",
@@ -3531,7 +3635,6 @@ def _confirm_tpl06(db: Session, normalized: dict, batch: AssetImportBatch, curre
             raise RowError("E-ROOM-NAME-DUP", f"机房名称已被其他机房使用：{normalized['room_name']}")
         room.room_name = normalized["room_name"]
         room.location = normalized.get("location")
-        room.room_type = normalized.get("room_type")
         room.status = normalized.get("status") or "ACTIVE"
         room.remark = normalized.get("remark")
         room.version = int(room.version or 1) + 1

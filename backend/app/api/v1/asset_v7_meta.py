@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import ipaddress
+import uuid
 from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException, Query
@@ -640,12 +641,59 @@ def metrics_trend(
 # ============ 机房 ============
 
 class RoomIn(BaseModel):
-    room_code: str = Field(..., min_length=1, max_length=32)
     room_name: str = Field(..., min_length=1, max_length=64)
     location: str | None = Field(None, max_length=200)
-    room_type: str | None = Field(None, max_length=16)
+    status: str | None = Field(None, pattern="^(ACTIVE|DISABLED)$")
     remark: str | None = Field(None, max_length=500)
     version: int | None = None
+
+
+def _room_status_label(status: str | None) -> str:
+    """ACTIVE 在用、DISABLED 停用；历史值（启用 / 运营中等）一律按在用显示。"""
+    return "停用" if status == "DISABLED" else "在用"
+
+
+def _user_names(db: Session, user_ids: list[int]) -> dict[int, str]:
+    ids = sorted({int(uid) for uid in user_ids if uid})
+    if not ids:
+        return {}
+    rows = db.query(User.id, User.username).filter(User.id.in_(ids)).all()
+    return {int(uid): username for uid, username in rows}
+
+
+def _next_room_code(db: Session) -> str:
+    """页面不填机房编码时自动生成，保证唯一。"""
+    while True:
+        code = f"ROOM-{uuid.uuid4().hex[:6].upper()}"
+        if db.query(ServerRoom.id).filter(ServerRoom.room_code == code).first() is None:
+            return code
+
+
+def _room_bound_count(db: Session, room: ServerRoom) -> int:
+    """该机房绑定的资产数：``room_id`` 指到该机房，或扩展字段里存过该机房名称的都算。
+
+    入库、流转中、退库的资产都算绑定，不区分生命周期状态；只判断有没有绑定。
+    """
+    by_room_id = int(
+        db.query(func.count(DepartmentAsset.id))
+        .filter(DepartmentAsset.room_id == room.id)
+        .scalar()
+        or 0
+    )
+    if by_room_id:
+        return by_room_id
+    name = (room.room_name or "").strip()
+    if not name:
+        return 0
+    # extra_fields 里的 room_name 是历史导入对不上机房时留下的名称，也算绑定
+    for _row_id, extra in (
+        db.query(DepartmentAsset.id, DepartmentAsset.extra_fields)
+        .filter(DepartmentAsset.extra_fields.isnot(None))
+        .yield_per(500)
+    ):
+        if isinstance(extra, dict) and str(extra.get("room_name") or "").strip() == name:
+            return 1
+    return 0
 
 
 @router.get("/rooms", dependencies=[Depends(require_permission("asset_list", "view"))])
@@ -655,12 +703,12 @@ def list_rooms(
     page_size: int = Query(20, ge=1, le=100),
     db: Session = Depends(get_db),
 ) -> dict:
-    """机房列表（D1 未导入时为空态）。"""
-    query = db.query(ServerRoom).filter(ServerRoom.status == "ACTIVE")
+    """机房列表：在用和停用都返回，供机房信息管理页维护。"""
+    query = db.query(ServerRoom)
     if keyword:
         like = f"%{keyword.strip()}%"
         query = query.filter(
-            or_(ServerRoom.room_name.ilike(like), ServerRoom.room_code.ilike(like))
+            or_(ServerRoom.room_name.ilike(like), ServerRoom.location.ilike(like))
         )
     total = query.order_by(None).count()
     rows = (
@@ -669,6 +717,7 @@ def list_rooms(
         .limit(page_size)
         .all()
     )
+    creators = _user_names(db, [int(r.created_by) for r in rows if r.created_by])
     return {
         "items": [
             {
@@ -676,8 +725,13 @@ def list_rooms(
                 "room_code": r.room_code,
                 "room_name": r.room_name,
                 "location": r.location,
-                "room_type": r.room_type,
+                "status": r.status,
+                "status_label": _room_status_label(r.status),
+                "remark": r.remark,
                 "source": r.source,
+                "created_by": r.created_by,
+                "created_by_name": creators.get(int(r.created_by)) if r.created_by else None,
+                "created_at": to_beijing_iso(r.created_at),
                 "version": r.version,
             }
             for r in rows
@@ -694,20 +748,17 @@ def create_room(
     db: Session = Depends(get_db),
     current: User = Depends(get_current_user),
 ) -> dict:
-    dup = (
-        db.query(ServerRoom)
-        .filter(
-            or_(ServerRoom.room_code == body.room_code, ServerRoom.room_name == body.room_name)
-        )
-        .first()
-    )
+    name = (body.room_name or "").strip()
+    if not name:
+        raise _err(422, "机房名称不能为空")
+    dup = db.query(ServerRoom).filter(ServerRoom.room_name == name).first()
     if dup is not None:
-        raise _err(409, "机房编码或名称已存在")
+        raise _err(409, "机房名称已存在")
     room = ServerRoom(
-        room_code=body.room_code,
-        room_name=body.room_name,
+        room_code=_next_room_code(db),
+        room_name=name,
         location=_clean(body.location),
-        room_type=_clean(body.room_type),
+        status=body.status or "ACTIVE",
         remark=_clean(body.remark),
         source="MANUAL",
         version=1,
@@ -715,7 +766,7 @@ def create_room(
         updated_by=current.id,
     )
     db.add(room)
-    _audit(db, current, "create", "server_room", body.room_code, {})
+    _audit(db, current, "create", "server_room", room.room_code, {"room_name": name})
     db.commit()
     return {"id": room.id}
 
@@ -732,16 +783,44 @@ def update_room(
         raise _err(404, "机房不存在")
     if body.version is not None and int(body.version) != int(room.version or 1):
         raise _err(409, "数据已被其他操作修改，请刷新")
-    room.room_code = body.room_code
-    room.room_name = body.room_name
+    name = (body.room_name or "").strip()
+    if not name:
+        raise _err(422, "机房名称不能为空")
+    dup = (
+        db.query(ServerRoom)
+        .filter(ServerRoom.room_name == name, ServerRoom.id != room_id)
+        .first()
+    )
+    if dup is not None:
+        raise _err(409, "机房名称已存在")
+    room.room_name = name
     room.location = _clean(body.location)
-    room.room_type = _clean(body.room_type)
+    if body.status is not None:
+        room.status = body.status
     room.remark = _clean(body.remark)
     room.version = int(room.version or 1) + 1
     room.updated_by = current.id
-    _audit(db, current, "update", "server_room", body.room_code, {})
+    _audit(db, current, "update", "server_room", room.room_code, {"room_name": name, "status": room.status})
     db.commit()
     return {"id": room.id, "version": room.version}
+
+
+@router.delete("/rooms/{room_id}", dependencies=[Depends(require_permission("asset_list", "edit"))])
+def delete_room(
+    room_id: int,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    """删除机房：还有资产绑定（room_id 或扩展字段里的机房名称）时不能删。"""
+    room = db.query(ServerRoom).filter(ServerRoom.id == room_id).first()
+    if room is None:
+        raise _err(404, "机房不存在")
+    if _room_bound_count(db, room) > 0:
+        raise _err(409, "该机房仍有资产绑定，不能删除")
+    _audit(db, current, "delete", "server_room", room.room_code, {"room_name": room.room_name})
+    db.delete(room)
+    db.commit()
+    return {"id": room_id}
 
 
 # ============ API 资产 ============

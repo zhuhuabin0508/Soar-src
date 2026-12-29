@@ -8,7 +8,7 @@ import {
   ChevronsRight, UserRound, PieChart, Boxes, Info, Bug, MessageSquareWarning, Inbox, PackageCheck,
   CalendarClock, CalendarRange, CalendarX, History, Monitor, FileJson, BellRing, Activity, Globe,
   ShieldBan, Filter, Library, Radio, ListTree, GitGraph, ClipboardCheck, TimerReset, KeyRound, PauseCircle,
-  ListChecks, SlidersHorizontal, Network, Building2,
+  ListChecks, SlidersHorizontal, Network, Building2, DoorClosed,
   FileText, Gauge, FolderInput,
 } from 'lucide-react'
 import { useAuthStore } from '../store/authStore'
@@ -90,6 +90,7 @@ export const NAV_GROUPS = [
           { to: '/assets/center/ip-allocation', icon: Network, label: 'IP段配发', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/systems', icon: Building2, label: '信息系统管理', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/tags', icon: SlidersHorizontal, label: '分类标签', end: true, perm: ['asset_list', 'view'] },
+          { to: '/assets/center/rooms', icon: DoorClosed, label: '机房信息管理', end: true, perm: ['asset_list', 'view'] },
           { to: '/assets/center/trend', icon: Gauge, label: '资产趋势看板', end: true, perm: ['asset_overview', 'view'] },
           { to: '/assets/center/discovery', icon: Network, label: '资产发现中心', end: true, perm: ['asset_discovery', 'view'] },
           { to: '/assets/center/protection', icon: ShieldCheck, label: '安全防护', end: true, perm: ['asset_list', 'view'] },
@@ -266,6 +267,7 @@ const BREADCRUMB_MAP = {
   '/assets/center/outbound': ['资源管理', '资产中心', '退库管理'],
   '/assets/center/systems': ['资源管理', '资产中心', '信息系统管理'],
   '/assets/center/tags': ['资源管理', '资产中心', '分类标签'],
+  '/assets/center/rooms': ['资源管理', '资产中心', '机房信息管理'],
   '/assets/center/trend': ['资源管理', '资产中心', '资产趋势看板'],
   '/assets/center/import': ['资源管理', '资产中心', '资产录入'],
   '/assets/center/list': ['资源管理', '资产中心', '待认领资产'],

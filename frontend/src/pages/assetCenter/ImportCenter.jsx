@@ -28,12 +28,14 @@ const ROW_STATUS_LABELS = {
   ERROR: '错误',
   DUPLICATE: '重复',
   SKIPPED: '跳过',
+  PENDING_ROOM: '机房待确认',
 }
 const ROW_STATUS_VARIANT = {
   VALID: 'success',
   ERROR: 'danger',
   DUPLICATE: 'warning',
   SKIPPED: 'neutral',
+  PENDING_ROOM: 'warning',
 }
 // 部门名称对应不到组织节点的错误码
 const ORG_ERROR_CODES = ['E-ORG-404', 'E-ORG-AMB', 'E-ORG-403']
@@ -146,7 +148,7 @@ export default function ImportCenter({ embedded = false }) {
         template_code: templateCode,
         duplicate_strategy: strategy,
       })
-      toast.success(`校验完成：共 ${res.total_rows} 行，有效 ${res.valid_rows}，错误 ${res.error_rows}`)
+      toast.success(`校验完成：共 ${res.total_rows} 行，有效 ${res.valid_rows}，错误 ${res.error_rows}${res.pending_room_rows ? `，机房待确认 ${res.pending_room_rows}` : ''}`)
       await openBatch(res.batch_no)
       loadHistory()
     } catch (e) {
@@ -158,16 +160,33 @@ export default function ImportCenter({ embedded = false }) {
 
   const handleConfirm = useCallback(async () => {
     if (!batch?.batch_no) return
-    const ok = await confirm({
-      title: '确认导入',
-      message: `将写入 ${batch.valid_rows} 条有效数据到业务表，确认继续？`,
-      confirmText: '确认导入',
-    })
+    // 停用机房按机房去重后逐个确认：不继续的只跳过该机房对应的行，其他行照常导入
+    const confirmedRoomIds = []
+    for (const room of batch.disabled_rooms || []) {
+      const go = await confirm({
+        title: '停用机房确认',
+        message: `机房「${room.room_name}」已停用，是否继续导入？`,
+        confirmText: '继续导入',
+        cancelText: '跳过该机房',
+        variant: 'warning',
+      })
+      if (go) confirmedRoomIds.push(room.room_id)
+    }
+    const pending = batch.pending_room_rows || 0
+    const total = batch.valid_rows + pending
+    const summary = pending > 0
+      ? `将写入最多 ${total} 条数据到业务表（其中 ${pending} 条属于停用机房，未确认继续的机房行会跳过），确认导入？`
+      : `将写入 ${total} 条有效数据到业务表，确认继续？`
+    const ok = await confirm({ title: '确认导入', message: summary, confirmText: '确认导入' })
     if (!ok) return
     setConfirming(true)
     try {
-      const res = await assetV7Api.confirmImport(batch.batch_no)
-      toast.success(`导入完成：成功 ${res.imported_rows} 行，失败 ${res.error_rows} 行`)
+      const res = await assetV7Api.confirmImport(
+        batch.batch_no,
+        confirmedRoomIds.length ? { confirmed_room_ids: confirmedRoomIds } : undefined,
+      )
+      const skippedNote = res.skipped_pending_rooms ? `，跳过 ${res.skipped_pending_rooms} 行` : ''
+      toast.success(`导入完成：成功 ${res.imported_rows} 行，失败 ${res.error_rows} 行${skippedNote}`)
       await loadBatchRows(batch.batch_no, rowStatus, rowPage)
       loadHistory()
     } catch (e) {
@@ -279,8 +298,8 @@ export default function ImportCenter({ embedded = false }) {
       width: '300px',
       render: (r) => {
         if (!r.error_message) return '—'
-        // 有效行带有 W- 开头的说明：个别内容被忽略或按原样保存，不影响导入
-        const isHint = r.validation_status === 'VALID'
+        // 有效行 / 机房待确认行带有 W- 开头的说明：个别内容被忽略或按原样保存，不影响导入
+        const isHint = r.validation_status === 'VALID' || r.validation_status === 'PENDING_ROOM'
         return (
           <span className={isHint ? 'text-xs text-amber-600' : ''} title={r.error_message}>
             {isHint ? '提示：' : ''}{r.error_message}
@@ -396,9 +415,9 @@ export default function ImportCenter({ embedded = false }) {
                   <RefreshCw className={`mr-1 h-4 w-4 ${revalidating ? 'animate-spin' : ''}`} /> {revalidating ? '校验中…' : '重新校验'}
                 </button>
               )}
-              {canImport && batch.status === 'VALIDATED' && batch.valid_rows > 0 && (
+              {canImport && batch.status === 'VALIDATED' && (batch.valid_rows > 0 || (batch.pending_room_rows || 0) > 0) && (
                 <button type="button" className="btn-primary btn-sm" onClick={handleConfirm} disabled={confirming}>
-                  <FileSpreadsheet className="mr-1 h-4 w-4" /> {confirming ? '导入中…' : `确认导入（${batch.valid_rows}）`}
+                  <FileSpreadsheet className="mr-1 h-4 w-4" /> {confirming ? '导入中…' : `确认导入（${batch.valid_rows + (batch.pending_room_rows || 0)}）`}
                 </button>
               )}
             </div>
@@ -409,6 +428,14 @@ export default function ImportCenter({ embedded = false }) {
             <div><span className="text-muted-foreground">错误：</span>{batch.error_rows}</div>
             <div><span className="text-muted-foreground">已导入：</span>{batch.imported_rows}</div>
             <div><span className="text-muted-foreground">跳过：</span>{batch.skipped_rows}</div>
+            {batch.pending_room_rows > 0 && (
+              <div className="text-amber-600">
+                <span>机房待确认：</span>{batch.pending_room_rows}
+                <span className="ml-1 text-xs text-muted-foreground">
+                  （{(batch.disabled_rooms || []).map((room) => `「${room.room_name}」×${room.row_count}`).join('、')}，确认导入时逐个选择）
+                </span>
+              </div>
+            )}
           </div>
           {batch.error_summary && Object.keys(batch.error_summary).length > 0 && (
             <div className="mt-2 text-xs text-muted-foreground">
@@ -526,6 +553,7 @@ export default function ImportCenter({ embedded = false }) {
             }}>
               <option value="">全部行</option>
               <option value="VALID">有效</option>
+              <option value="PENDING_ROOM">机房待确认</option>
               <option value="ERROR">错误</option>
               <option value="DUPLICATE">重复</option>
               <option value="SKIPPED">跳过</option>

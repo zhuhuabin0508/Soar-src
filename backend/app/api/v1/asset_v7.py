@@ -507,6 +507,7 @@ def _serialize_asset(
     host_ips: set[str],
     terminal_ips: set[str],
     pending_outbound: dict[int, int],
+    room_names: dict[int, str] | None = None,
 ) -> dict:
     """台账列表行序列化（默认 16 列 + 可选列）。"""
     status_code, status_label = _display_status(asset, int(asset.id) in pending_outbound)
@@ -558,6 +559,8 @@ def _serialize_asset(
         "device_vendor": asset.device_vendor,
         "device_model": asset.device_model,
         "room_id": asset.room_id,
+        # 机房名称按 room_id 取；没有绑定机房时为空
+        "room_name": (room_names or {}).get(int(asset.room_id)) if asset.room_id else None,
         "cabinet": asset.cabinet,
         "u_position": asset.u_position,
         "asset_level": asset.asset_level,
@@ -574,6 +577,16 @@ def _serialize_asset(
 def _ledger_query(db: Session, current: User):
     ctx = get_scope_context(db, current)
     return apply_scope(db.query(DepartmentAsset), DepartmentAsset, ctx)
+
+
+def _room_name_map(db: Session, room_ids: list[int | None]) -> dict[int, str]:
+    ids = sorted({int(rid) for rid in room_ids if rid})
+    if not ids:
+        return {}
+    return {
+        int(room.id): room.room_name
+        for room in db.query(ServerRoom).filter(ServerRoom.id.in_(ids)).all()
+    }
 
 
 def _apply_ledger_filters(
@@ -863,6 +876,7 @@ def list_ledger(
     risks = _risk_map(db, ids)
     host_ips, terminal_ips = _protection_sets(db)
     pending = _pending_outbound_map(db, ids)
+    room_names = _room_name_map(db, [r.room_id for r in rows])
     return {
         "items": [
             _serialize_asset(
@@ -872,6 +886,7 @@ def list_ledger(
                 host_ips=host_ips,
                 terminal_ips=terminal_ips,
                 pending_outbound=pending,
+                room_names=room_names,
             )
             for r in rows
         ],
@@ -1126,6 +1141,7 @@ def ledger_detail(
         host_ips=host_ips,
         terminal_ips=terminal_ips,
         pending_outbound=pending,
+        room_names=_room_name_map(db, [asset.room_id]),
     )
     # 概览补充完整字段
     data.update({
