@@ -27,12 +27,20 @@ from sqlalchemy import Text, case, cast, distinct, func, literal, or_, select, t
 from sqlalchemy.orm import Session
 
 from app.core.asset_cleaners import clean_ip, clean_mac, os_legacy
+from app.core.asset_protection import (
+    HOST_CATEGORIES,
+    TERMINAL_CATEGORIES,
+    cleaned_ip_set,
+    ip_matched,
+)
 from app.core.data_access import resolve_write_org_node
+from app.core.data_scope import org_name_map
 from app.core.timezone import to_beijing_iso
 from app.database import SessionLocal, get_db
 from app.dependencies import get_current_user, require_permission
 from app.models.asset import Asset, AssetTypeTemplate
 from app.models.department_asset import DepartmentAsset
+from app.models.org_node import OrgNode
 from app.models.foeye3_host import Foeye3HostAsset
 from app.models.foeye3_service import Foeye3ServiceAsset
 from app.models.govcloud_asset import (
@@ -1468,6 +1476,79 @@ def findings_overview(db: Session = Depends(get_db)) -> dict:
 # M5 安全防护
 # ============================================================================
 
+_PROTECTION_STATUS = {
+    "IN_USE": "入库",
+    "PENDING_INBOUND": "流转中",
+    "OUT_OF_USE": "退库",
+}
+_CATEGORY_LABELS = {
+    "VM": "虚拟服务器",
+    "PHYSICAL": "实体服务器",
+    "TERMINAL": "终端资产",
+    "STORAGE": "存储设备",
+    "PERIPHERAL": "办公外设",
+    "IOT": "物联网设备",
+}
+
+
+def _protection_rows(
+    db: Session,
+    *,
+    categories: tuple[str, ...],
+    cleaned_type: str,
+    keyword: str,
+    department: str,
+    installed: str,
+) -> list[dict]:
+    """安全防护清单：入库资产按类别取自总览，再用 IP 对照清洗表。"""
+    query = db.query(DepartmentAsset).filter(
+        DepartmentAsset.lifecycle_status == "IN_USE",
+        DepartmentAsset.category_l1.in_(categories),
+    )
+    kw = keyword.strip()
+    if kw:
+        like = f"%{kw}%"
+        query = query.filter(or_(
+            DepartmentAsset.asset_name.ilike(like),
+            DepartmentAsset.ip.ilike(like),
+            DepartmentAsset.mac.ilike(like),
+        ))
+    dept = department.strip()
+    if dept:
+        org_ids = [
+            int(row.id)
+            for row in db.query(OrgNode.id).filter(OrgNode.name.ilike(f"%{dept}%")).all()
+        ]
+        query = query.filter(DepartmentAsset.org_node_id.in_(org_ids or [-1]))
+    assets = query.order_by(DepartmentAsset.updated_at.desc(), DepartmentAsset.id.desc()).all()
+    cleaned = cleaned_ip_set(db, cleaned_type)
+    org_names = org_name_map(db, [asset.org_node_id for asset in assets])
+    items = []
+    for asset in assets:
+        on = ip_matched(asset.ip, cleaned)
+        if installed == "installed" and not on:
+            continue
+        if installed == "uninstalled" and on:
+            continue
+        category = asset.category_l1 or ""
+        items.append({
+            "asset_id": asset.id,
+            "name": asset.asset_name or "",
+            "ip": asset.ip or "",
+            "mac": asset.mac or "",
+            "department": org_names.get(int(asset.org_node_id), "") if asset.org_node_id else "",
+            "biz_group": asset.system_name or "",
+            "asset_category": _CATEGORY_LABELS.get(category, category),
+            "host_protection": "已安装" if on else "未安装",
+            "protection": "已安装" if on else "未安装",
+            "user": asset.app_ops_owner or "",
+            "os": "",
+            "status_label": _PROTECTION_STATUS.get(asset.lifecycle_status or "", "入库"),
+            "updated_at": to_beijing_iso(asset.updated_at) if asset.updated_at else "",
+        })
+    return items
+
+
 @router.get("/protection/hosts", dependencies=[Depends(require_permission("asset_list", "view"))])
 def protection_hosts(
     keyword: str = Query("", max_length=128),
@@ -1477,21 +1558,20 @@ def protection_hosts(
     page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
-    u = _unified_subquery()
-    stmt = select(u).where(u.c.asset_type.in_(("server", "cloud_host", "bare_metal")))
-    stmt = _apply_filters(stmt, u, keyword=keyword, department=department, host_protection=installed)
-    total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-    rows = db.execute(
-        stmt.order_by(u.c.updated_at.desc(), u.c.source)
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).mappings().all()
-    claimed = _claimed_ips(db, [row["ip"] for row in rows])
+    items = _protection_rows(
+        db,
+        categories=HOST_CATEGORIES,
+        cleaned_type="server",
+        keyword=keyword,
+        department=department,
+        installed=installed,
+    )
+    start = (page - 1) * page_size
     return {
-        "total": total,
+        "total": len(items),
         "page": page,
         "page_size": page_size,
-        "items": [_serialize_row(dict(row), claimed) for row in rows],
+        "items": items[start:start + page_size],
     }
 
 
@@ -1504,44 +1584,21 @@ def protection_terminals(
     page_size: int = Query(20, ge=1, le=200),
     db: Session = Depends(get_db),
 ) -> dict:
-    stmt = select(TianqingEndpointAsset)
-    if keyword:
-        like = f"%{keyword.strip()}%"
-        stmt = stmt.where(or_(
-            TianqingEndpointAsset.computer_name.ilike(like),
-            TianqingEndpointAsset.ip.ilike(like),
-            TianqingEndpointAsset.login_account.ilike(like),
-        ))
-    if department:
-        stmt = stmt.where(TianqingEndpointAsset.group_name.ilike(f"%{department.strip()}%"))
-    if installed == "uninstalled":
-        stmt = stmt.where(literal(False))
-    total = db.execute(select(func.count()).select_from(stmt.subquery())).scalar_one()
-    rows = db.execute(
-        stmt.order_by(TianqingEndpointAsset.updated_at.desc())
-        .offset((page - 1) * page_size)
-        .limit(page_size)
-    ).scalars().all()
-    items = []
-    for record in rows:
-        status = "online" if record.online_status is True else ("offline" if record.online_status is False else "unknown")
-        items.append({
-            "asset_id": f"tianqing:{record.source_id}",
-            "source": "tianqing",
-            "source_label": SOURCE_LABELS["tianqing"],
-            "device_name": record.tianqing_device_name or "",
-            "name": record.computer_name or "",
-            "ip": record.ip or "",
-            "department": record.group_name or "",
-            "user": record.login_account or "",
-            "mac": record.mac or "",
-            "os": record.os_name or "",
-            "protection": "天擎终端防护",
-            "status": status,
-            "status_label": STATUS_LABELS.get(status, "未知"),
-            "updated_at": to_beijing_iso(record.updated_at) if record.updated_at else "",
-        })
-    return {"total": total, "page": page, "page_size": page_size, "items": items}
+    items = _protection_rows(
+        db,
+        categories=TERMINAL_CATEGORIES,
+        cleaned_type="terminal",
+        keyword=keyword,
+        department=department,
+        installed=installed,
+    )
+    start = (page - 1) * page_size
+    return {
+        "total": len(items),
+        "page": page,
+        "page_size": page_size,
+        "items": items[start:start + page_size],
+    }
 
 
 @router.get("/protection/export", dependencies=[Depends(require_permission("asset_list", "export"))])
@@ -1560,38 +1617,32 @@ def export_protection(
             writer = csv.writer(buffer)
             buffer.write("\ufeff")
             if tab == "terminals":
-                writer.writerow(["单位/部门", "终端名称", "IP", "使用人", "MAC", "系统类型", "防护产品", "设备来源", "状态", "更新时间"])
-                stmt = select(TianqingEndpointAsset)
-                if keyword:
-                    like = f"%{keyword.strip()}%"
-                    stmt = stmt.where(or_(
-                        TianqingEndpointAsset.computer_name.ilike(like),
-                        TianqingEndpointAsset.ip.ilike(like),
-                        TianqingEndpointAsset.login_account.ilike(like),
-                    ))
-                if department:
-                    stmt = stmt.where(TianqingEndpointAsset.group_name.ilike(f"%{department.strip()}%"))
-                if installed == "uninstalled":
-                    stmt = stmt.where(literal(False))
-                for r in db.execute(stmt.order_by(TianqingEndpointAsset.updated_at.desc())).scalars():
-                    status = "online" if r.online_status is True else ("offline" if r.online_status is False else "unknown")
+                writer.writerow(["部门", "资产名称", "IP", "MAC", "资产类别", "防护状态", "状态", "更新时间"])
+                for item in _protection_rows(
+                    db,
+                    categories=TERMINAL_CATEGORIES,
+                    cleaned_type="terminal",
+                    keyword=keyword,
+                    department=department,
+                    installed=installed,
+                ):
                     writer.writerow([
-                        r.group_name or "", r.computer_name or "", r.ip or "", r.login_account or "",
-                        r.mac or "", r.os_name or "", "天擎终端防护", r.tianqing_device_name or "",
-                        STATUS_LABELS.get(status, "未知"),
-                        to_beijing_iso(r.updated_at) if r.updated_at else "",
+                        item["department"], item["name"], item["ip"], item["mac"],
+                        item["asset_category"], item["protection"], item["status_label"], item["updated_at"],
                     ])
             else:
-                writer.writerow(["所属单位/部门", "业务系统", "IP", "资产类别", "防护产品", "设备来源", "备注", "资产名称", "状态", "更新时间"])
-                u = _unified_subquery()
-                stmt = select(u).where(u.c.asset_type.in_(("server", "cloud_host", "bare_metal")))
-                stmt = _apply_filters(stmt, u, keyword=keyword, department=department, host_protection=installed)
-                for row in db.execute(stmt.order_by(u.c.updated_at.desc(), u.c.source)).mappings():
-                    data = _serialize_row(dict(row))
+                writer.writerow(["部门", "资产名称", "IP", "资产类别", "业务系统", "防护状态", "状态", "更新时间"])
+                for item in _protection_rows(
+                    db,
+                    categories=HOST_CATEGORIES,
+                    cleaned_type="server",
+                    keyword=keyword,
+                    department=department,
+                    installed=installed,
+                ):
                     writer.writerow([
-                        data["department"], data["biz_group"], data["ip"], data["asset_category"],
-                        data["host_protection"], data["device_name"] or "综合运管", "",
-                        data["name"], data["status_label"], data["updated_at"],
+                        item["department"], item["name"], item["ip"], item["asset_category"],
+                        item["biz_group"], item["host_protection"], item["status_label"], item["updated_at"],
                     ])
             yield buffer.getvalue()
         finally:

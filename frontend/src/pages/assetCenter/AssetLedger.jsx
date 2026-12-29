@@ -181,8 +181,8 @@ export default function AssetLedger() {
       { key: 'category_l2', header: '二级分类', width: '100px', render: (r) => <CellText value={r.category_l2} /> },
       { key: 'inbound_mode', header: '入库方式', width: '90px', render: (r) => <CellText value={r.inbound_mode_name} /> },
       { key: 'deploy_env', header: '部署环境', width: '90px', render: (r) => <CellText value={r.deploy_env_name} /> },
-      { key: 'host_protection', header: '主机防护', width: '90px', render: (r) => PROTECTION_LABEL[r.host_protection] || '未知' },
-      { key: 'terminal_protection', header: '终端防护', width: '90px', render: (r) => PROTECTION_LABEL[r.terminal_protection] || '未知' },
+      { key: 'host_protection', header: '主机防护', width: '90px', render: (r) => PROTECTION_LABEL[r.host_protection] || '未安装' },
+      { key: 'terminal_protection', header: '终端防护', width: '90px', render: (r) => PROTECTION_LABEL[r.terminal_protection] || '未安装' },
       {
         key: 'risk',
         header: '风险标签',

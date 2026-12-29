@@ -56,6 +56,7 @@ from app.core.asset_pool_status import (
 
 from app.core.audit import log_audit
 from app.core.data_access import apply_scope, get_scope_context, resolve_write_org_node
+from app.core.asset_protection import cleaned_ip_set, matched_asset_ids, protection_pair
 from app.core.data_scope import assert_in_scope, org_name_map, resolve_org_scope
 from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
@@ -479,19 +480,9 @@ def _link_source_map(db: Session, asset_ids: Iterable[int]) -> dict[int, set[str
     return result
 
 
-def _protection_from_sources(sources: set[str] | None) -> tuple[str, str, str, str]:
-    """按来源集合派生主机/终端防护状态。
-
-    V7 §5.3.1：有主机发现记录（QT/JT）视为已安装主机防护；有 TQ 记录视为
-    已安装终端防护；无对应记录记「未知」，不推断「未安装」。
-    """
-    if not sources:
-        return "unknown", "未知", "unknown", "未知"
-    host = "installed" if sources & {"QT", "JT"} else "unknown"
-    host_label = "已安装" if host == "installed" else "未知"
-    terminal = "installed" if "TQ" in sources else "unknown"
-    terminal_label = "已安装" if terminal == "installed" else "未知"
-    return host, host_label, terminal, terminal_label
+def _protection_sets(db: Session) -> tuple[set[str], set[str]]:
+    """清洗表里的主机 IP、终端 IP，供总览按 IP 判断防护状态。"""
+    return cleaned_ip_set(db, "server"), cleaned_ip_set(db, "terminal")
 
 
 def _risk_map(db: Session, asset_ids: Iterable[int]) -> dict[int, tuple[str, str]]:
@@ -513,13 +504,14 @@ def _serialize_asset(
     *,
     org_names: dict[int, str],
     risks: dict[int, tuple[str, str]],
-    sources: dict[int, set[str]],
+    host_ips: set[str],
+    terminal_ips: set[str],
     pending_outbound: dict[int, int],
 ) -> dict:
     """台账列表行序列化（默认 16 列 + 可选列）。"""
     status_code, status_label = _display_status(asset, int(asset.id) in pending_outbound)
-    host_code, host_label, terminal_code, terminal_label = _protection_from_sources(
-        sources.get(int(asset.id))
+    host_code, host_label, terminal_code, terminal_label = protection_pair(
+        asset.ip, host_ips, terminal_ips
     )
     risk_code, risk_name = risks.get(int(asset.id), ("", ""))
     return {
@@ -668,13 +660,13 @@ def _apply_ledger_filters(
         target = host_protection.upper()
         if target == "INSTALLED":
             query = query.filter(DepartmentAsset.id.in_(_installed_asset_ids(db, "HOST")))
-        elif target == "UNKNOWN":
+        elif target in ("UNINSTALLED", "UNKNOWN"):
             query = query.filter(~DepartmentAsset.id.in_(_installed_asset_ids(db, "HOST")))
     if terminal_protection:
         target = terminal_protection.upper()
         if target == "INSTALLED":
             query = query.filter(DepartmentAsset.id.in_(_installed_asset_ids(db, "TERMINAL")))
-        elif target == "UNKNOWN":
+        elif target in ("UNINSTALLED", "UNKNOWN"):
             query = query.filter(~DepartmentAsset.id.in_(_installed_asset_ids(db, "TERMINAL")))
     if mlps_level:
         if mlps_level.upper() in ("NONE", "未定级"):
@@ -738,17 +730,9 @@ def _apply_ledger_filters(
     return query
 
 
-def _installed_asset_ids(db: Session, kind: str):
-    """有对应发现链接的资产 id 子查询（主机=QT/JT，终端=TQ）。"""
-    codes = ("QT", "JT") if kind == "HOST" else ("TQ",)
-    return (
-        select(AssetDiscoveryLink.asset_id)
-        .where(
-            AssetDiscoveryLink.is_active.is_(True),
-            AssetDiscoveryLink.source_code.in_(codes),
-        )
-        .distinct()
-    )
+def _installed_asset_ids(db: Session, kind: str) -> list[int]:
+    """总览 IP 能在清洗表对上的资产。主机对 server，终端对 terminal。"""
+    return matched_asset_ids(db, "server" if kind == "HOST" else "terminal")
 
 
 def _filter_ip_range(db: Session, query, raw: str):
@@ -875,7 +859,7 @@ def list_ledger(
     ids = [r.id for r in rows]
     org_names = org_name_map(db, [r.org_node_id for r in rows])
     risks = _risk_map(db, ids)
-    sources = _link_source_map(db, ids)
+    host_ips, terminal_ips = _protection_sets(db)
     pending = _pending_outbound_map(db, ids)
     return {
         "items": [
@@ -883,7 +867,8 @@ def list_ledger(
                 r,
                 org_names=org_names,
                 risks=risks,
-                sources=sources,
+                host_ips=host_ips,
+                terminal_ips=terminal_ips,
                 pending_outbound=pending,
             )
             for r in rows
@@ -1130,9 +1115,16 @@ def ledger_detail(
 
     org_names = org_name_map(db, [asset.org_node_id])
     risks = _risk_map(db, [asset.id])
-    sources = _link_source_map(db, [asset.id])
+    host_ips, terminal_ips = _protection_sets(db)
     pending = _pending_outbound_map(db, [asset.id])
-    data = _serialize_asset(asset, org_names=org_names, risks=risks, sources=sources, pending_outbound=pending)
+    data = _serialize_asset(
+        asset,
+        org_names=org_names,
+        risks=risks,
+        host_ips=host_ips,
+        terminal_ips=terminal_ips,
+        pending_outbound=pending,
+    )
     # 概览补充完整字段
     data.update({
         "app_ops_dept": asset.app_ops_dept,

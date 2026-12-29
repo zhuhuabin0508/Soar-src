@@ -51,28 +51,29 @@ export default function AssetProtection() {
       return [
         { key: 'name', header: '资产名称', width: '170px', render: (r) => r.name || '—' },
         { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
-        { key: 'department', header: '所属单位/部门', width: '180px', render: (r) => r.department || '—' },
+        { key: 'department', header: '部门', width: '180px', render: (r) => r.department || '—' },
+        { key: 'asset_category', header: '资产类别', width: '110px', render: (r) => r.asset_category || '—' },
         { key: 'biz_group', header: '业务系统', width: '150px', render: (r) => r.biz_group || '—' },
-        { key: 'asset_category', header: '资产类别', width: '100px', render: (r) => r.asset_category || '—' },
-        { key: 'host_protection', header: '防护产品', width: '140px', render: (r) => (
-          <span className={`rounded-full px-2 py-0.5 text-xs ${r.host_protection?.startsWith('已安装') ? 'bg-success/15 text-success' : 'bg-warning/15 text-warning'}`}>
+        { key: 'host_protection', header: '防护状态', width: '100px', render: (r) => (
+          <span className={`rounded-full px-2 py-0.5 text-xs ${r.host_protection === '已安装' ? 'bg-success/15 text-success' : 'bg-warning/15 text-warning'}`}>
             {r.host_protection || '—'}
           </span>
         ) },
-        { key: 'device_name', header: '设备来源', width: '150px', render: (r) => r.device_name || '综合运管' },
         { key: 'status_label', header: '状态', width: '80px', render: (r) => r.status_label || '—' },
         { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => r.updated_at || '—' },
       ]
     }
     return [
-      { key: 'name', header: '终端名称', width: '170px', render: (r) => r.name || '—' },
+      { key: 'name', header: '资产名称', width: '170px', render: (r) => r.name || '—' },
       { key: 'ip', header: 'IP', width: '140px', className: 'font-mono tabular-nums', render: (r) => r.ip || '—' },
-      { key: 'department', header: '单位/部门', width: '160px', render: (r) => r.department || '—' },
-      { key: 'user', header: '使用人', width: '110px', render: (r) => r.user || '—' },
+      { key: 'department', header: '部门', width: '160px', render: (r) => r.department || '—' },
+      { key: 'asset_category', header: '资产类别', width: '110px', render: (r) => r.asset_category || '—' },
       { key: 'mac', header: 'MAC', width: '140px', className: 'font-mono', render: (r) => r.mac || '—' },
-      { key: 'os', header: '系统类型', width: '170px', render: (r) => r.os || '—' },
-      { key: 'protection', header: '防护产品', width: '130px', render: (r) => r.protection || '—' },
-      { key: 'device_name', header: '设备来源', width: '150px', render: (r) => r.device_name || '—' },
+      { key: 'protection', header: '防护状态', width: '100px', render: (r) => (
+        <span className={`rounded-full px-2 py-0.5 text-xs ${r.protection === '已安装' ? 'bg-success/15 text-success' : 'bg-warning/15 text-warning'}`}>
+          {r.protection || '—'}
+        </span>
+      ) },
       { key: 'status_label', header: '状态', width: '80px', render: (r) => r.status_label || '—' },
       { key: 'updated_at', header: '更新时间', width: '160px', render: (r) => r.updated_at || '—' },
     ]
@@ -93,7 +94,7 @@ export default function AssetProtection() {
     <PageContainer>
       <PageHeader
         title="安全防护"
-        extra={<span className="text-xs text-muted-foreground">主机/终端防护覆盖 · 数据来自青藤/椒图/天擎</span>}
+        extra={<span className="text-xs text-muted-foreground">与资产信息总览一致，按 IP 对照主机/终端清洗表</span>}
         tabs={<SegmentedTabs items={TABS} value={tab} onChange={(next) => { setTab(next); setPage(1) }} />}
         actions={
           <>
@@ -116,13 +117,13 @@ export default function AssetProtection() {
             value={keyword}
             onChange={(value) => { setKeyword(value); setPage(1) }}
             onClear={() => { setKeyword(''); setPage(1) }}
-            placeholder="搜索名称 / IP / 使用人"
+            placeholder="搜索名称 / IP / MAC"
           />
           <input
             className={`${inputCls} h-9 w-[180px]`}
             value={department}
             onChange={(e) => { setDepartment(e.target.value); setPage(1) }}
-            placeholder="部门/分组"
+            placeholder="部门"
           />
           <CompactSelect value={installed} onChange={(e) => { setInstalled(e.target.value); setPage(1) }}>
             <option value="">全部防护状态</option>
@@ -143,7 +144,7 @@ export default function AssetProtection() {
               loading={loading}
               rowKey="asset_id"
               emptyText="暂无防护数据"
-              emptyDescription="请先在资产发现页同步主机/终端数据"
+              emptyDescription="资产信息总览里还没有对应类别的入库资产"
             />
           </div>
           <Pagination
