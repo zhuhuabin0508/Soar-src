@@ -9,12 +9,6 @@ import {
   Card, CompactSelect, ErrorState, PageContainer, PageHeader, Skeleton,
 } from '../../components/ui'
 
-const CATEGORY_OPTIONS = [
-  ['VM', '虚拟服务器'], ['PHYSICAL', '实体服务器'], ['SECURITY', '安全设备'],
-  ['NETWORK', '网络设备'], ['TERMINAL', '终端资产'], ['STORAGE', '存储设备'],
-  ['PERIPHERAL', '办公外设'], ['IOT', '物联网设备'], ['UNKNOWN', '未知'],
-]
-
 const EMPTY_FORM = {
   asset_name: '', ip: '', ipv6: '', org_node_id: '', category_l1: '', category_l2: '',
   ip_external: '', ip_internal: '', mac: '', deploy_env: 'PROD',
@@ -65,9 +59,8 @@ export default function AssetEntryV7({ embedded = false }) {
   })
   const [orgOptions, setOrgOptions] = useState([])
   const [systems, setSystems] = useState([])
-  const [tags, setTags] = useState([])
+  const [categories, setCategories] = useState([])
   const [relations, setRelations] = useState([])
-  const [selectedTags, setSelectedTags] = useState([])
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
   const [submitting, setSubmitting] = useState(false)
@@ -76,14 +69,14 @@ export default function AssetEntryV7({ embedded = false }) {
     setLoading(true)
     setError('')
     try {
-      const [orgs, sysList, tagList] = await Promise.all([
+      const [orgs, sysList, categoryList] = await Promise.all([
         request('/asset/v7/org-options'),
         assetV7Api.systems({ page: 1, page_size: 100 }),
-        assetV7Api.tags(),
+        assetV7Api.categories(),
       ])
       setOrgOptions(orgs.items || [])
       setSystems(sysList.items || [])
-      setTags(tagList.items || [])
+      setCategories(categoryList.items || [])
       if (mode === 'edit' && assetCode) {
         const detail = await assetV7Api.ledgerDetail(assetCode)
         const asset = detail.asset || {}
@@ -125,14 +118,12 @@ export default function AssetEntryV7({ embedded = false }) {
           ops_owner: item.ops_owner || '',
           is_primary: item.is_primary,
         })))
-        setSelectedTags((detail.tags || []).map((item) => item.tag_code))
       } else {
         // 同路由只改查询参数时组件不会卸载；从编辑/认领切回新建，或换一条认领，都要重填表单
         setForm({
           ...EMPTY_FORM, ip: prefillIp, asset_name: prefillName, mac: prefillMac, category_l1: prefillCategory,
         })
         setRelations([])
-        setSelectedTags([])
       }
     } catch (e) {
       setError(e.message || '加载失败')
@@ -143,8 +134,12 @@ export default function AssetEntryV7({ embedded = false }) {
 
   useEffect(() => { loadMeta() }, [loadMeta])
 
-  const riskTags = useMemo(() => tags.filter((t) => t.dimension_code === 'RISK'), [tags])
-  const subtypeTags = useMemo(() => tags.filter((t) => t.dimension_code === 'ASSET_SUBTYPE'), [tags])
+  const subtypeOptions = useMemo(() => {
+    const current = categories.find((item) => item.code === form.category_l1)
+    const names = (current?.children || []).map((item) => item.name)
+    if (form.category_l2 && !names.includes(form.category_l2)) names.push(form.category_l2)
+    return names
+  }, [categories, form.category_l1, form.category_l2])
 
   const setField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }))
 
@@ -161,10 +156,6 @@ export default function AssetEntryV7({ embedded = false }) {
     }))
   }
   const removeRelation = (index) => setRelations((prev) => prev.filter((_, i) => i !== index))
-
-  const toggleTag = (code) => {
-    setSelectedTags((prev) => (prev.includes(code) ? prev.filter((c) => c !== code) : [...prev, code]))
-  }
 
   const submit = useCallback(async () => {
     if (!form.asset_name.trim()) return toast.error('请填写资产名称')
@@ -187,7 +178,6 @@ export default function AssetEntryV7({ embedded = false }) {
             ops_owner: row.ops_owner || null,
             is_primary: Boolean(row.is_primary),
           })),
-        tags: selectedTags,
         claim_key: claimKey || null,
       }
       if (mode === 'edit' && assetCode) {
@@ -204,7 +194,7 @@ export default function AssetEntryV7({ embedded = false }) {
     } finally {
       setSubmitting(false)
     }
-  }, [form, relations, selectedTags, claimKey, mode, assetCode, navigate])
+  }, [form, relations, claimKey, mode, assetCode, navigate])
 
   if (error) {
     const body = <ErrorState description={error} onRetry={loadMeta} />
@@ -249,10 +239,10 @@ export default function AssetEntryV7({ embedded = false }) {
               size="lg"
               variant="input"
               value={form.category_l1}
-              onChange={(e) => setField('category_l1', e.target.value)}
+              onChange={(e) => setForm((prev) => ({ ...prev, category_l1: e.target.value, category_l2: '' }))}
             >
               <option value="">请选择</option>
-              {CATEGORY_OPTIONS.map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+              {categories.map((item) => <option key={item.code} value={item.code}>{item.name}</option>)}
             </CompactSelect>
           </Field>
           <Field label="资产名称" required>
@@ -290,7 +280,17 @@ export default function AssetEntryV7({ embedded = false }) {
             />
           </Field>
           <Field label="二级分类">
-            <input className={INPUT_CLS} maxLength={64} value={form.category_l2} onChange={(e) => setField('category_l2', e.target.value)} />
+            <CompactSelect
+              block
+              size="lg"
+              variant="input"
+              disabled={!form.category_l1}
+              value={form.category_l2}
+              onChange={(e) => setField('category_l2', e.target.value)}
+            >
+              <option value="">{form.category_l1 ? '请选择' : '请先选择资产类别'}</option>
+              {subtypeOptions.map((item) => <option key={item} value={item}>{item}</option>)}
+            </CompactSelect>
           </Field>
           <Field label="部署环境">
             <CompactSelect
@@ -357,39 +357,6 @@ export default function AssetEntryV7({ embedded = false }) {
             </div>
           ))}
         </div>
-      </Section>
-
-      <Section title="标签">
-        {riskTags.length === 0 && subtypeTags.length === 0 ? (
-          <div className="text-xs text-muted-foreground">暂无可用标签</div>
-        ) : (
-          <div className="flex flex-wrap gap-2">
-            {riskTags.map((tag) => (
-              <button
-                key={tag.id}
-                type="button"
-                onClick={() => toggleTag(tag.tag_code)}
-                className={`rounded-full border px-3 py-1.5 text-xs transition ${
-                  selectedTags.includes(tag.tag_code) ? 'border-brand bg-brand/10 text-brand' : 'border-border text-muted-foreground hover:border-brand/40'
-                }`}
-              >
-                风险：{tag.tag_name}
-              </button>
-            ))}
-            {subtypeTags.map((tag) => (
-              <button
-                key={tag.id}
-                type="button"
-                onClick={() => toggleTag(tag.tag_code)}
-                className={`rounded-full border px-3 py-1.5 text-xs transition ${
-                  selectedTags.includes(tag.tag_code) ? 'border-brand bg-brand/10 text-brand' : 'border-border text-muted-foreground hover:border-brand/40'
-                }`}
-              >
-                {tag.tag_name}
-              </button>
-            ))}
-          </div>
-        )}
       </Section>
 
       <Section title="运维与责任">

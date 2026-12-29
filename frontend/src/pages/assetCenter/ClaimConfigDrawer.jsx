@@ -6,24 +6,6 @@ import { CompactSelect } from '../../components/ui'
 import OrgTreeSelect from '../../components/OrgTreeSelect'
 import { toast } from '../../store/toastStore'
 
-const CATEGORY_OPTIONS = [
-  ['VM', '虚拟服务器'], ['PHYSICAL', '实体服务器'], ['SECURITY', '安全设备'],
-  ['NETWORK', '网络设备'], ['TERMINAL', '终端资产'], ['STORAGE', '存储设备'],
-  ['PERIPHERAL', '办公外设'], ['IOT', '物联网设备'], ['UNKNOWN', '未知'],
-]
-
-const SUBTYPE_OPTIONS = {
-  VM: ['应用服务器', '数据库服务器', '中间件服务器', '其他'],
-  PHYSICAL: ['存储备份服务器', '数据库服务器', '中间件服务器', '其他'],
-  SECURITY: ['防火墙', '数据库审计', 'IDS/IPS', '上网行为管理（AC）', 'VPN', '防病毒', 'WAF', '安全网关', '数据脱敏', '网闸', '网页防篡改', '流量采集分析', '终端准入', '零信任', '探针', '资产发现', '漏洞扫描', '其他'],
-  NETWORK: ['交换机', '路由设备', '网关', '其他'],
-  STORAGE: ['视频存储', '业务存储', '云存储', '其他'],
-  PERIPHERAL: ['多功能一体机', '打印机', '复印机', '扫描仪', '传真机', '其他'],
-  IOT: ['视频监控', '智能家居', '语音视频', '门禁系统', '工业控制', '防盗报警', '其他'],
-  TERMINAL: ['信创', '非信创', '其他'],
-  UNKNOWN: ['未知'],
-}
-
 const EMPTY_FORM = {
   asset_name: '',
   org_node_id: '',
@@ -52,9 +34,23 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
   const navigate = useNavigate()
   const [form, setForm] = useState(EMPTY_FORM)
   const [submitting, setSubmitting] = useState(false)
+  const [categories, setCategories] = useState([])
   const [preview, setPreview] = useState(null)
   const [previewLoading, setPreviewLoading] = useState(false)
   const [previewError, setPreviewError] = useState('')
+
+  useEffect(() => {
+    if (!open) return
+    let cancelled = false
+    assetV7Api.categories()
+      .then((res) => {
+        if (!cancelled) setCategories(res.items || [])
+      })
+      .catch(() => {
+        if (!cancelled) setCategories([])
+      })
+    return () => { cancelled = true }
+  }, [open])
 
   useEffect(() => {
     if (!open || !row) return
@@ -81,11 +77,10 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
     return () => { cancelled = true }
   }, [open, row])
 
-  const subtypes = useMemo(
-    () => SUBTYPE_OPTIONS[form.category_l1] || [],
-    [form.category_l1],
-  )
-
+  const subtypes = useMemo(() => {
+    const current = categories.find((item) => item.code === form.category_l1)
+    return (current?.children || []).map((item) => item.name)
+  }, [categories, form.category_l1])
   const setField = (key, value) => setForm((prev) => ({ ...prev, [key]: value }))
 
   const submit = async () => {
@@ -231,8 +226,8 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
               onChange={(e) => setForm((prev) => ({ ...prev, category_l1: e.target.value, category_l2: '' }))}
             >
               <option value="">请选择</option>
-              {CATEGORY_OPTIONS.map(([value, label]) => (
-                <option key={value} value={value}>{label}</option>
+              {categories.map((item) => (
+                <option key={item.code} value={item.code}>{item.name}</option>
               ))}
             </CompactSelect>
           </label>

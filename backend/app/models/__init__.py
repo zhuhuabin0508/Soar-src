@@ -56,6 +56,7 @@ from app.models.asset_v7 import (
     AssetLifecycleOrder,
     AssetSourceSyncState,
     AssetSystemRel,
+    AssetCategory,
     AssetTagDict,
     AssetTagRel,
     BusinessSubsystem,

@@ -322,6 +322,29 @@ class AssetTagRel(Base):
     )
 
 
+class AssetCategory(Base):
+    """资产分类：一级是资产类型，二级是该类型下的细分类型。
+
+    认领、录入和导入都读这张表。一级编码固定，细分类型可在分类标签页维护。
+    """
+
+    __tablename__ = "asset_categories"
+
+    id = Column(Integer, primary_key=True, autoincrement=True)
+    parent_id = Column(Integer, nullable=True, index=True)
+    code = Column(String(32), nullable=True)
+    name = Column(String(64), nullable=False)
+    sort_no = Column(Integer, nullable=False, default=0)
+    status = Column(String(16), nullable=False, default="ACTIVE")
+    created_at = Column(DateTime, default=beijing_now)
+    updated_at = Column(DateTime, default=beijing_now, onupdate=beijing_now)
+
+    __table_args__ = (
+        Index("ux_asset_categories_l1_code", "code", unique=True, postgresql_where="parent_id IS NULL AND code IS NOT NULL"),
+        Index("ux_asset_categories_child_name", "parent_id", "name", unique=True, postgresql_where="parent_id IS NOT NULL"),
+    )
+
+
 class ServerRoom(Base):
     """机房台账（TB-10，D1 数据待导入）。"""
 

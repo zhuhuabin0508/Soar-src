@@ -1362,13 +1362,29 @@ def _asset_mac(out: dict, values: dict) -> None:
     out["mac"] = mac
 
 
-def _validate_category(values: dict, allowed_l1) -> tuple[str, str]:
-    """资产一级、二级分类必须对得上：一级在给定范围内，二级是该一级下的可选值。
+def _category_map(db: Session | None) -> dict[str, list[str]]:
+    """导入使用分类标签页维护的细分类型。库不可用时退回内置清单。"""
+    if db is None:
+        return ASSET_CATEGORY_L2
+    from app.core.asset_categories import category_name_map
 
-    终端的二级分类只接受信创、非信创（参考页里的「其他」不放行）。
-    """
+    try:
+        mapping = category_name_map(db)
+    except Exception:
+        db.rollback()
+        return ASSET_CATEGORY_L2
+    return mapping or ASSET_CATEGORY_L2
+
+
+def _validate_category(values: dict, allowed_l1, db: Session | None = None) -> tuple[str, str]:
+    """资产一级、二级分类必须对得上：一级在给定范围内，二级是该一级下启用中的细分类型。"""
+    mapping = _category_map(db)
     l1 = _pick_option(values.get("资产一级分类"), "资产一级分类", list(allowed_l1))
-    l2_options = TERMINAL_L2 if l1 == "终端资产" else ASSET_CATEGORY_L2[l1]
+    # 终端导入仍只接受信创、非信创；认领页的「其他」不从导入放行
+    if l1 == "终端资产":
+        l2_options = list(TERMINAL_L2)
+    else:
+        l2_options = mapping.get(l1) or ASSET_CATEGORY_L2.get(l1) or []
     l2 = _pick_option(values.get("资产二级分类"), "资产二级分类", l2_options)
     return l1, l2
 
@@ -1381,7 +1397,7 @@ def _validate_ip_asset_fields(
     _check_len(name, "资产名称", 255)
     out["asset_name"] = name
     out["ip"] = _parse_ipv4((values.get("内网IP") or "").strip(), "内网IP")
-    l1, l2 = _validate_category(values, allowed_l1)
+    l1, l2 = _validate_category(values, allowed_l1, db)
     out["category_l1"] = ASSET_CATEGORY_MAP[l1]
     out["category_l2"] = l2
     if require_external_ip:
@@ -1497,13 +1513,13 @@ def _validate_device_row(db: Session, values: dict) -> dict:
 
 
 def _validate_terminal_row(db: Session, values: dict) -> dict:
-    """终端资产模板一行。一级分类必须是终端资产，二级分类只能是信创、非信创；MAC 可以不填。"""
+    """终端资产模板一行。一级分类必须是终端资产，二级分类取分类标签里该类型下启用的细分类型。"""
     out: dict = {}
     name = _req(values, "资产名称")
     _check_len(name, "资产名称", 255)
     out["asset_name"] = name
     out["ip"] = _parse_ipv4((values.get("内网IP") or "").strip(), "内网IP")
-    _, l2 = _validate_category(values, ("终端资产",))
+    _, l2 = _validate_category(values, ("终端资产",), db)
     out["category_l1"] = "TERMINAL"
     out["category_l2"] = l2
     out["org_node_id"] = _dept_id(db, values, "所属单位/部门")
@@ -2411,7 +2427,8 @@ def _column_letter_map(headers: list[str]) -> dict[str, str]:
 
 
 def _apply_template_dropdowns(
-    wb, ws, code: str, sheet_name: str, headers: list[str], data_start: int, dept_names: list[str] | None = None
+    wb, ws, code: str, sheet_name: str, headers: list[str], data_start: int, dept_names: list[str] | None = None,
+    category_map: dict[str, list[str]] | None = None,
 ):
     letters = _column_letter_map(headers)
     end = data_start + _DROPDOWN_ROWS - 1
@@ -2446,14 +2463,17 @@ def _apply_template_dropdowns(
         dropdown("子系统状态", SUBSYSTEM_STATUS_OPTIONS)
     elif code in ("TPL-01", "TPL-02") and sheet_name == "关联IP资产信息":
         dropdown("部署环境", _DEPLOY_ENV_OPTIONS)
-        dropdown("资产一级分类", list(ASSET_CATEGORY_L2))
+        mapping = category_map or ASSET_CATEGORY_L2
+        dropdown("资产一级分类", list(mapping))
         dropdown("标签", list(ASSET_TAG_OPTIONS))
-        _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", ASSET_CATEGORY_L2, data_start, end)
+        _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", mapping, data_start, end)
     elif code == "TPL-03":
+        mapping = category_map or ASSET_CATEGORY_L2
         dropdown("资产一级分类", ["终端资产"])
         dropdown("资产二级分类", list(TERMINAL_L2))
     elif code == "TPL-04":
-        device_map = {name: ASSET_CATEGORY_L2[name] for name in DEVICE_CATEGORIES}
+        mapping = category_map or ASSET_CATEGORY_L2
+        device_map = {name: mapping[name] for name in DEVICE_CATEGORIES if name in mapping}
         dropdown("资产一级分类", list(device_map))
         _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", device_map, data_start, end)
     dept_formula = _ensure_dept_dropdown_formula(wb, dept_names or [])
@@ -2504,6 +2524,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
     wb.remove(wb.active)
     dept_rows = _dept_rows(db)
     dept_names = _dept_dropdown_names(dept_rows)
+    category_map = _category_map(db)
 
     for sheet_name, columns in spec["sheets"].items():
         ws = wb.create_sheet(sheet_name)
@@ -2543,7 +2564,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
                 ws.row_dimensions[row_no].height = 20
             _set_col_widths(ws, headers, note_values, example)
             _apply_print(ws, "A5")
-            _apply_template_dropdowns(wb, ws, code, sheet_name, headers, 5, dept_names)
+            _apply_template_dropdowns(wb, ws, code, sheet_name, headers, 5, dept_names, category_map)
         else:
             headers = list(columns)
             ws.append(headers)
@@ -2568,7 +2589,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
         ws.sheet_properties.tabColor = "1F4E79"
 
     if code in ("TPL-01", "TPL-02", "TPL-04"):
-        mapping = ASSET_CATEGORY_L2 if code != "TPL-04" else {name: ASSET_CATEGORY_L2[name] for name in DEVICE_CATEGORIES}
+        mapping = category_map if code != "TPL-04" else {name: category_map[name] for name in DEVICE_CATEGORIES if name in category_map}
         _write_category_sheet(wb, mapping, styles)
     if code in ("TPL-01", "TPL-02", "TPL-03", "TPL-04"):
         dept_ws = _write_ref_sheet(wb, "现有部门", ["序号", "部门名称", "部门编码", "组织路径"], dept_rows, styles)

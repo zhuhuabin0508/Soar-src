@@ -929,6 +929,19 @@ def _ensure_asset_v7_migrations(engine) -> None:
     except Exception as exc:  # noqa: BLE001
         logger.warning("标签字典种子失败（忽略）: %s", exc)
 
+    # 分类改由 asset_categories 维护。旧的风险/子类标签不再作为分类使用。
+    try:
+        with engine.begin() as conn:
+            conn.execute(text(
+                """
+                UPDATE asset_tag_dict
+                SET status = 'DISABLED', updated_at = now()
+                WHERE dimension_code IN ('RISK', 'ASSET_SUBTYPE') AND status = 'ACTIVE'
+                """
+            ))
+    except Exception as exc:  # noqa: BLE001
+        logger.warning("旧标签停用失败（忽略）: %s", exc)
+
     # ---- M-06 来源同步状态种子（按 2026-12-15 实测初始化）----
     try:
         with engine.begin() as conn:

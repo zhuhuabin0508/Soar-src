@@ -25,6 +25,7 @@ from app.core.asset_pool_status import (
 )
 from app.database import Base
 from app.models.asset_v7 import (
+    AssetCategory,
     AssetDiscoveryMark,
     AssetFieldChange,
     AssetImportBatch,
@@ -47,7 +48,7 @@ _TABLES = [
     AssetDiscoveryMark.__table__, AssetSourceSyncState.__table__, GovCloudImportBatch.__table__,
     OrgNode.__table__, AssetImportBatch.__table__, AssetImportRow.__table__, AuditLog.__table__,
     AssetImportDeptBinding.__table__, AssetLifecycleOrder.__table__, NetworkSegment.__table__,
-    AssetFieldChange.__table__,
+    AssetFieldChange.__table__, AssetCategory.__table__,
 ]
 _DB = None
 

@@ -183,7 +183,7 @@ DEFAULT_COLUMNS = (
 
 # 统计卡分组（V7 §5.2 M-L02~M-L10）
 CATEGORY_CARDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
-    ("server", "服务器", ("VM", "PHYSICAL")),
+    ("vm", "虚拟服务器", ("VM",)),
     ("physical", "实体服务器", ("PHYSICAL",)),
     ("security", "安全设备", ("SECURITY",)),
     ("network", "网络设备", ("NETWORK",)),
@@ -629,7 +629,9 @@ def _apply_ledger_filters(
         if codes:
             query = query.filter(DepartmentAsset.category_l1.in_(codes))
     if category_group:
-        group = next((g for g in CATEGORY_CARDS if g[0] == category_group), None)
+        # 旧筛选键 server 原先把虚拟服务器和实体服务器合在一起，现按虚拟服务器处理
+        group_key = "vm" if category_group == "server" else category_group
+        group = next((g for g in CATEGORY_CARDS if g[0] == group_key), None)
         if group:
             if group[2]:
                 query = query.filter(DepartmentAsset.category_l1.in_(group[2]))
@@ -1483,6 +1485,11 @@ def _validate_asset_payload(
     code = _category_code(body.category_l1)
     if code not in CATEGORY_LABELS:
         raise _err(422, "资产类别不合法")
+    try:
+        from app.core.asset_categories import assert_category_pair
+        assert_category_pair(db, code, _clean(body.category_l2))
+    except ValueError as exc:
+        raise _err(422, str(exc)) from exc
 
     # 所属单位：必须存在、启用且在数据范围内
     org_id = resolve_write_org_node(db, current, body.org_node_id, resource_label="资产")
@@ -2943,6 +2950,11 @@ def _open_claim_order(
         category_l1 = code
     if body is not None and body.category_l2:
         category_l2 = _clean(body.category_l2)
+        try:
+            from app.core.asset_categories import assert_category_pair
+            assert_category_pair(db, category_l1, category_l2)
+        except ValueError as exc:
+            raise _err(422, str(exc)) from exc
     if body is not None and body.category_l1:
         owner_name = (body.owner or "").strip()[:128]
         if not owner_name:

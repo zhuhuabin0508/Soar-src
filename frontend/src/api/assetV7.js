@@ -104,6 +104,11 @@ export const assetV7Api = {
   cancelOutbound: (orderNo, body = {}) =>
     request(`/asset/v7/outbound/orders/${orderNo}/cancel`, { method: 'POST', body }),
 
+  // 分类标签：认领、录入、导入共用的资产类型和细分类型
+  categories: (params) => request(`/asset/v7/categories${buildQuery(params)}`),
+  createCategory: (body) => request('/asset/v7/categories', { method: 'POST', body }),
+  updateCategory: (id, body) => request(`/asset/v7/categories/${id}`, { method: 'PUT', body }),
+
   // 分类标签
   tags: (params) => request(`/asset/v7/tags${buildQuery(params)}`),
   createTag: (body) => request('/asset/v7/tags', { method: 'POST', body }),

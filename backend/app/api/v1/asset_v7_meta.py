@@ -28,8 +28,10 @@ from app.core.timezone import beijing_now, to_beijing_iso
 from app.database import get_db
 from app.dependencies import get_current_user, require_permission
 from app.models.asset import Asset
+from app.core.asset_categories import category_tree, ensure_categories
 from app.models.asset_v7 import (
     ApiAsset,
+    AssetCategory,
     AssetDiscoveryLink,
     AssetFieldChange,
     AssetLifecycleOrder,
@@ -1219,3 +1221,87 @@ def linkage_ledger(
             "org_node_id": asset.org_node_id,
         },
     }
+
+
+class CategoryChildIn(BaseModel):
+    parent_id: int
+    name: str = Field(..., min_length=1, max_length=64)
+
+
+class CategoryUpdateIn(BaseModel):
+    name: str | None = Field(None, min_length=1, max_length=64)
+    status: str | None = Field(None, pattern="^(ACTIVE|DISABLED)$")
+
+
+def _category_name(value: str) -> str:
+    name = " ".join((value or "").split())
+    if not name:
+        raise HTTPException(status_code=422, detail="分类名称不能为空")
+    return name
+
+
+@router.get("/categories", dependencies=[Depends(require_permission("asset_list", "view"))])
+def list_categories(
+    include_disabled: bool = Query(False),
+    db: Session = Depends(get_db),
+) -> dict:
+    """认领、录入、导入共用的资产类型和细分类型。"""
+    ensure_categories(db)
+    db.commit()
+    return {"items": category_tree(db, active_only=not include_disabled)}
+
+
+@router.post("/categories", dependencies=[Depends(require_permission("asset_list", "edit"))])
+def create_category_child(
+    body: CategoryChildIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    ensure_categories(db)
+    parent = db.query(AssetCategory).filter(
+        AssetCategory.id == body.parent_id, AssetCategory.parent_id.is_(None),
+    ).first()
+    if parent is None:
+        raise HTTPException(status_code=404, detail="资产类型不存在")
+    name = _category_name(body.name)
+    exists = db.query(AssetCategory).filter(
+        AssetCategory.parent_id == parent.id, AssetCategory.name == name,
+    ).first()
+    if exists is not None:
+        raise HTTPException(status_code=409, detail="该资产类型下已有同名细分类型")
+    max_sort = db.query(func.max(AssetCategory.sort_no)).filter(AssetCategory.parent_id == parent.id).scalar() or 0
+    row = AssetCategory(parent_id=parent.id, code=None, name=name, sort_no=max_sort + 1, status="ACTIVE")
+    db.add(row)
+    db.flush()
+    _audit(db, current, "create", "asset_category", name, {"parent": parent.name})
+    db.commit()
+    return {"id": row.id, "name": row.name, "status": row.status}
+
+
+@router.put("/categories/{category_id}", dependencies=[Depends(require_permission("asset_list", "edit"))])
+def update_category(
+    category_id: int,
+    body: CategoryUpdateIn,
+    db: Session = Depends(get_db),
+    current: User = Depends(get_current_user),
+) -> dict:
+    row = db.query(AssetCategory).filter(AssetCategory.id == category_id).first()
+    if row is None:
+        raise HTTPException(status_code=404, detail="分类不存在")
+    if body.name is not None:
+        name = _category_name(body.name)
+        query = db.query(AssetCategory).filter(AssetCategory.id != row.id, AssetCategory.name == name)
+        if row.parent_id is None:
+            query = query.filter(AssetCategory.parent_id.is_(None))
+        else:
+            query = query.filter(AssetCategory.parent_id == row.parent_id)
+        if query.first() is not None:
+            raise HTTPException(status_code=409, detail="同级已有同名分类")
+        row.name = name
+    if body.status is not None:
+        if row.parent_id is None and body.status == "DISABLED":
+            raise HTTPException(status_code=422, detail="资产类型不能停用，可停用其下的细分类型")
+        row.status = body.status
+    _audit(db, current, "update", "asset_category", row.name, {})
+    db.commit()
+    return {"id": row.id, "name": row.name, "status": row.status}

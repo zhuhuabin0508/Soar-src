@@ -1,47 +1,43 @@
 import { useCallback, useEffect, useMemo, useState } from 'react'
-import { RefreshCw } from 'lucide-react'
+import {
+  Box, Cpu, HardDrive, HelpCircle, Monitor, Network, Printer, RefreshCw, Server, Shield, Wifi,
+} from 'lucide-react'
 import { assetV7Api } from '../../api/assetV7'
-import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
 import {
-  Badge, Card, DataTable, ErrorState, PageContainer, PageHeader, Pagination, SegmentedTabs, Skeleton,
+  Badge, Card, ErrorState, PageContainer, PageHeader, Skeleton,
 } from '../../components/ui'
 
-const TABS = [
-  { key: 'dict', label: '标签字典' },
-  { key: 'batch', label: '批量打标' },
-  { key: 'changes', label: '变更记录' },
-]
-
-const DIMENSION_LABELS = { RISK: '风险', ASSET_SUBTYPE: '资产子类' }
-const RISK_OPTIONS = [
-  { value: '', label: '不修改风险标签' },
-  { value: 'HIGH', label: '高' },
-  { value: 'MEDIUM', label: '中' },
-  { value: 'LOW', label: '低' },
-  { value: 'NONE', label: '清除风险标签' },
-]
+const CATEGORY_ICONS = {
+  VM: Server,
+  PHYSICAL: HardDrive,
+  SECURITY: Shield,
+  NETWORK: Network,
+  TERMINAL: Monitor,
+  STORAGE: Box,
+  PERIPHERAL: Printer,
+  IOT: Wifi,
+  UNKNOWN: HelpCircle,
+}
 
 export default function AssetTags() {
   const canEdit = hasPermission('asset_list', 'edit')
-  const [tab, setTab] = useState('dict')
-  const [tags, setTags] = useState([])
-  const [changes, setChanges] = useState([])
-  const [changeTotal, setChangeTotal] = useState(0)
-  const [changePage, setChangePage] = useState(1)
+  const [items, setItems] = useState([])
+  const [activeId, setActiveId] = useState(null)
+  const [name, setName] = useState('')
   const [loading, setLoading] = useState(true)
   const [error, setError] = useState('')
-  const [batchForm, setBatchForm] = useState({ codes: '', risk: '', subtype: '', reason: '' })
-  const [submitting, setSubmitting] = useState(false)
-  const [result, setResult] = useState(null)
+  const [saving, setSaving] = useState(false)
 
-  const loadTags = useCallback(async () => {
+  const load = useCallback(async () => {
     setLoading(true)
     setError('')
     try {
-      const res = await assetV7Api.tags()
-      setTags(res.items || [])
+      const res = await assetV7Api.categories({ include_disabled: true })
+      const next = res.items || []
+      setItems(next)
+      setActiveId((current) => current || next[0]?.id || null)
     } catch (e) {
       setError(e.message || '加载失败')
     } finally {
@@ -49,203 +45,213 @@ export default function AssetTags() {
     }
   }, [])
 
-  const loadChanges = useCallback(async () => {
-    setLoading(true)
-    setError('')
-    try {
-      const res = await assetV7Api.tagChanges({ page: changePage, page_size: 20 })
-      setChanges(res.items || [])
-      setChangeTotal(res.total || 0)
-    } catch (e) {
-      setError(e.message || '加载失败')
-    } finally {
-      setLoading(false)
-    }
-  }, [changePage])
+  useEffect(() => { load() }, [load])
 
-  useEffect(() => {
-    if (tab === 'changes') loadChanges()
-    else if (tab === 'dict') loadTags()
-  }, [tab, loadChanges, loadTags])
-
-  const riskTags = useMemo(() => tags.filter((t) => t.dimension_code === 'RISK'), [tags])
-  const subtypeTags = useMemo(
-    () => tags.filter((t) => t.dimension_code === 'ASSET_SUBTYPE' && t.status === 'ACTIVE'),
-    [tags],
+  const active = useMemo(
+    () => items.find((item) => item.id === activeId) || items[0] || null,
+    [items, activeId],
   )
 
-  const submitBatch = useCallback(async () => {
-    const codes = batchForm.codes.split(/[\s,;]+/).map((c) => c.trim()).filter(Boolean)
-    if (!codes.length) {
-      toast.error('请粘贴要打标的资产编号')
+  const summary = useMemo(() => {
+    const children = items.flatMap((item) => item.children || [])
+    return {
+      types: items.length,
+      active: children.filter((item) => item.status === 'ACTIVE').length,
+      disabled: children.filter((item) => item.status !== 'ACTIVE').length,
+    }
+  }, [items])
+
+  const activeCount = (active?.children || []).filter((item) => item.status === 'ACTIVE').length
+
+  const addChild = async () => {
+    if (!active) return
+    const text = name.trim()
+    if (!text) {
+      toast.error('请填写细分类型名称')
       return
     }
-    if (!batchForm.risk && !batchForm.subtype) {
-      toast.error('请至少选择一项要修改的标签')
-      return
-    }
-    if (batchForm.reason.trim().length < 2) {
-      toast.error('请填写变更原因（至少 2 个字）')
-      return
-    }
-    const ok = await confirm({
-      title: '批量打标',
-      message: `将对 ${codes.length} 条资产执行打标，变更原因：${batchForm.reason.trim()}。确认提交？`,
-      confirmText: '提交',
-    })
-    if (!ok) return
-    setSubmitting(true)
+    setSaving(true)
     try {
-      const res = await assetV7Api.batchTag({
-        asset_codes: codes,
-        risk: batchForm.risk || null,
-        subtype: batchForm.subtype || null,
-        reason: batchForm.reason.trim(),
-      })
-      setResult(res)
-      toast.success(`成功 ${res.success} 条，跳过 ${res.skipped} 条，失败 ${res.failed?.length || 0} 条`)
-      setBatchForm((f) => ({ ...f, codes: '', reason: '' }))
+      await assetV7Api.createCategory({ parent_id: active.id, name: text })
+      setName('')
+      toast.success('已添加，认领、录入和导入会使用这个细分类型')
+      await load()
     } catch (e) {
-      toast.error(e.message || '提交失败')
+      toast.error(e.message || '添加失败')
     } finally {
-      setSubmitting(false)
+      setSaving(false)
     }
-  }, [batchForm])
+  }
 
-  const dictColumns = useMemo(() => ([
-    { key: 'tag_code', header: '标签编码', width: '140px', className: 'font-mono text-xs', render: (r) => r.tag_code },
-    { key: 'tag_name', header: '标签名称', width: '120px', render: (r) => r.tag_name },
-    { key: 'dimension', header: '维度', width: '100px', render: (r) => DIMENSION_LABELS[r.dimension_code] || r.dimension_code },
-    { key: 'applicable', header: '适用资产类别', width: '130px', render: (r) => r.applicable_category || '全部' },
-    { key: 'sort_no', header: '排序', width: '80px', className: 'tabular-nums', render: (r) => r.sort_no },
-    { key: 'is_system', header: '系统内置', width: '90px', render: (r) => (r.is_system ? '是' : '否') },
-    {
-      key: 'status',
-      header: '状态',
-      width: '90px',
-      render: (r) => <Badge variant={r.status === 'ACTIVE' ? 'success' : 'neutral'}>{r.status === 'ACTIVE' ? '启用' : '停用'}</Badge>,
-    },
-  ]), [])
-
-  const changeColumns = useMemo(() => ([
-    { key: 'created_at', header: '时间', width: '150px', render: (r) => r.created_at },
-    { key: 'asset_code', header: '资产编号', width: '130px', className: 'font-mono text-xs', render: (r) => r.asset_code || '—' },
-    { key: 'asset_name', header: '资产名称', width: '180px', render: (r) => r.asset_name || '—' },
-    { key: 'dimension', header: '标签维度', width: '110px', render: (r) => DIMENSION_LABELS[r.dimension] || r.dimension },
-    { key: 'before_value', header: '原值', width: '100px', render: (r) => r.before_value || '—' },
-    { key: 'after_value', header: '新值', width: '100px', render: (r) => r.after_value || '—' },
-    { key: 'reason', header: '变更原因', width: '200px', render: (r) => r.reason || '—' },
-    { key: 'operator_name', header: '操作人', width: '100px', render: (r) => r.operator_name || '—' },
-    { key: 'source', header: '来源', width: '80px', render: (r) => r.source },
-  ]), [])
+  const toggleChild = async (child) => {
+    const next = child.status === 'ACTIVE' ? 'DISABLED' : 'ACTIVE'
+    try {
+      await assetV7Api.updateCategory(child.id, { status: next })
+      toast.success(next === 'ACTIVE' ? '已启用' : '已停用，认领和导入不再出现这一项')
+      await load()
+    } catch (e) {
+      toast.error(e.message || '更新失败')
+    }
+  }
 
   if (error) {
-    return <PageContainer><ErrorState description={error} onRetry={() => (tab === 'changes' ? loadChanges() : loadTags())} /></PageContainer>
+    return <PageContainer><ErrorState description={error} onRetry={load} /></PageContainer>
   }
 
   return (
     <PageContainer>
       <PageHeader
         title="分类标签"
-        extra={<span className="text-xs text-muted-foreground">五维标签：风险与子类可写，类型/认领状态/来源/归属单位自动派生</span>}
+        extra={<span className="text-xs text-muted-foreground">认领、资产录入和导入共用这里的资产类型与细分类型</span>}
         actions={
-          <button type="button" className="btn-secondary btn-sm" onClick={() => (tab === 'changes' ? loadChanges() : loadTags())} disabled={loading}>
+          <button type="button" className="btn-secondary btn-sm" onClick={load} disabled={loading}>
             <RefreshCw className={`mr-1 h-4 w-4 ${loading ? 'animate-spin' : ''}`} /> 刷新
           </button>
         }
-        tabs={<SegmentedTabs items={TABS} value={tab} onChange={setTab} />}
       />
 
-      {tab === 'dict' && (
-        <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
-          <DataTable columns={dictColumns} data={tags} loading={loading} rowKey="id" emptyText="暂无标签" />
-        </div>
-      )}
-
-      {tab === 'batch' && (
-        <Card className="mt-4 space-y-3">
-          <div>
-            <div className="mb-1 text-sm font-medium">资产范围</div>
-            <textarea
-              className="input"
-              rows={4}
-              placeholder="粘贴资产编号（每行一个或用逗号分隔，最多 1000 个）"
-              value={batchForm.codes}
-              onChange={(e) => setBatchForm((f) => ({ ...f, codes: e.target.value }))}
-            />
-          </div>
-          <div className="grid grid-cols-1 gap-3 md:grid-cols-3">
-            <select
-              className="input"
-              value={batchForm.risk}
-              onChange={(e) => setBatchForm((f) => ({ ...f, risk: e.target.value }))}
-            >
-              {RISK_OPTIONS.map((item) => <option key={item.value} value={item.value}>{item.label}</option>)}
-            </select>
-            <select
-              className="input"
-              value={batchForm.subtype}
-              onChange={(e) => setBatchForm((f) => ({ ...f, subtype: e.target.value }))}
-            >
-              <option value="">不修改资产子类</option>
-              {subtypeTags.map((item) => (
-                <option key={item.id} value={item.tag_code}>
-                  {item.tag_name}（{item.applicable_category === 'IOT' ? '物联网' : '终端'}）
-                </option>
-              ))}
-            </select>
-            <input
-              className="input"
-              placeholder="变更原因（必填，2–200 字）"
-              value={batchForm.reason}
-              onChange={(e) => setBatchForm((f) => ({ ...f, reason: e.target.value }))}
-            />
-          </div>
-          <div className="flex items-center gap-3">
-            <button type="button" className="btn-primary btn-sm" onClick={submitBatch} disabled={submitting || !canEdit}>
-              预览并提交
-            </button>
-            <span className="text-xs text-muted-foreground">
-              终端子类仅适用于终端资产，物联网子类仅适用于物联网设备；不匹配行会计入失败
-            </span>
-          </div>
-          {result && (
-            <div className="rounded-lg border border-border p-3 text-sm">
-              <div>成功 {result.success} 条，跳过 {result.skipped} 条，失败 {result.failed?.length || 0} 条</div>
-              {(result.failed || []).length > 0 && (
-                <ul className="mt-2 space-y-1 text-xs text-danger">
-                  {result.failed.slice(0, 10).map((item) => (
-                    <li key={item.asset_code}>{item.asset_code}：{item.reason}</li>
-                  ))}
-                </ul>
-              )}
-            </div>
-          )}
-        </Card>
-      )}
-
-      {tab === 'changes' && (
+      {loading && items.length === 0 ? (
+        <Skeleton lines={6} className="mt-4" />
+      ) : (
         <>
-          <div className="mt-4 overflow-hidden rounded-xl border border-border bg-card">
-            <DataTable
-              columns={changeColumns}
-              data={changes}
-              loading={loading}
-              rowKey="id"
-              emptyText="暂无标签变更记录"
-            />
+          <div className="grid grid-cols-3 gap-3">
+            <div className="rounded-xl border border-border bg-card px-4 py-3">
+              <div className="truncate text-xs text-muted-foreground">资产类型</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums">{summary.types}</div>
+            </div>
+            <div className="rounded-xl border border-border bg-card px-4 py-3">
+              <div className="truncate text-xs text-muted-foreground">启用细分</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums text-primary">{summary.active}</div>
+            </div>
+            <div className="rounded-xl border border-border bg-card px-4 py-3">
+              <div className="truncate text-xs text-muted-foreground">已停用</div>
+              <div className="mt-1 text-xl font-semibold tabular-nums">{summary.disabled}</div>
+            </div>
           </div>
-          <Pagination
-            page={changePage}
-            pageSize={20}
-            total={changeTotal}
-            onPageChange={setChangePage}
-            onPageSizeChange={() => setChangePage(1)}
-          />
+
+          <div className="mt-4 grid grid-cols-1 gap-4 lg:grid-cols-[240px_minmax(0,1fr)]">
+            <div className="flex gap-2 overflow-x-auto pb-1 [scrollbar-width:none] lg:hidden [&::-webkit-scrollbar]:hidden">
+              {items.map((item) => {
+                const selected = active?.id === item.id
+                const enabled = (item.children || []).filter((child) => child.status === 'ACTIVE').length
+                return (
+                  <button
+                    key={item.id}
+                    type="button"
+                    onClick={() => setActiveId(item.id)}
+                    className={`shrink-0 rounded-full border px-3 py-1.5 text-sm ${
+                      selected ? 'border-primary bg-primary/10 font-medium text-primary' : 'border-border bg-card text-foreground'
+                    }`}
+                  >
+                    {item.name}
+                    <span className="ml-1.5 tabular-nums text-xs text-muted-foreground">{enabled}</span>
+                  </button>
+                )
+              })}
+            </div>
+
+            <Card className="hidden h-fit lg:block" bodyClassName="p-2">
+              <div className="px-2 pb-2 pt-1 text-xs font-medium text-muted-foreground">资产类型</div>
+              <div className="space-y-1">
+                {items.map((item) => {
+                  const Icon = CATEGORY_ICONS[item.code] || Cpu
+                  const selected = active?.id === item.id
+                  const enabled = (item.children || []).filter((child) => child.status === 'ACTIVE').length
+                  return (
+                    <button
+                      key={item.id}
+                      type="button"
+                      onClick={() => setActiveId(item.id)}
+                      className={`flex w-full items-center gap-3 rounded-xl px-2.5 py-2 text-left transition ${
+                        selected ? 'bg-primary/10 text-primary' : 'text-foreground hover:bg-muted'
+                      }`}
+                    >
+                      <span className={`flex h-8 w-8 shrink-0 items-center justify-center rounded-lg ${
+                        selected ? 'bg-primary text-primary-foreground' : 'bg-muted text-muted-foreground'
+                      }`}>
+                        <Icon className="h-4 w-4" />
+                      </span>
+                      <span className="min-w-0 flex-1 truncate text-sm font-medium">{item.name}</span>
+                      <span className="rounded-full bg-muted px-2 py-0.5 text-xs tabular-nums text-muted-foreground">
+                        {enabled}
+                      </span>
+                    </button>
+                  )
+                })}
+              </div>
+            </Card>
+
+            <Card bodyClassName="p-0">
+              <div className="flex items-start justify-between gap-3 border-b border-border px-4 py-4">
+                <div className="min-w-0">
+                  <div className="text-base font-semibold">{active?.name || '细分类型'}</div>
+                  <div className="mt-1 text-xs leading-5 text-muted-foreground">
+                    启用 {activeCount} 项，停用后认领和导入不再出现
+                  </div>
+                </div>
+                <Badge variant="info" className="shrink-0 whitespace-nowrap">{active?.children?.length || 0} 项</Badge>
+              </div>
+
+              {canEdit && (
+                <div className="flex items-center gap-2 border-b border-border bg-muted/40 px-4 py-3">
+                  <input
+                    className="input-base h-9 min-w-0 flex-1"
+                    maxLength={64}
+                    placeholder="新增细分类型"
+                    value={name}
+                    onChange={(e) => setName(e.target.value)}
+                    onKeyDown={(e) => { if (e.key === 'Enter') addChild() }}
+                  />
+                  <button type="button" className="btn-primary btn-sm h-9 shrink-0 px-4" onClick={addChild} disabled={saving}>
+                    添加
+                  </button>
+                </div>
+              )}
+
+              <div className="grid grid-cols-1 gap-2.5 p-4 sm:grid-cols-2 2xl:grid-cols-3">
+                {(active?.children || []).map((child) => {
+                  const enabled = child.status === 'ACTIVE'
+                  return (
+                    <div
+                      key={child.id}
+                      className={`flex items-center justify-between gap-3 rounded-xl border px-3 py-3 ${
+                        enabled ? 'border-border bg-card' : 'border-dashed border-border bg-muted/50'
+                      }`}
+                    >
+                      <div className="min-w-0">
+                        <div className={`truncate text-sm font-medium ${enabled ? 'text-foreground' : 'text-muted-foreground'}`}>
+                          {child.name}
+                        </div>
+                        <div className="mt-1">
+                          <Badge variant={enabled ? 'success' : 'neutral'}>{enabled ? '启用' : '停用'}</Badge>
+                        </div>
+                      </div>
+                      {canEdit && (
+                        <button
+                          type="button"
+                          className={`shrink-0 rounded-lg px-2.5 py-1 text-xs ${
+                            enabled
+                              ? 'text-muted-foreground hover:bg-muted hover:text-foreground'
+                              : 'bg-primary/10 text-primary hover:bg-primary/15'
+                          }`}
+                          onClick={() => toggleChild(child)}
+                        >
+                          {enabled ? '停用' : '启用'}
+                        </button>
+                      )}
+                    </div>
+                  )
+                })}
+                {(active?.children || []).length === 0 && (
+                  <div className="col-span-full rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground">
+                    这个资产类型下还没有细分类型
+                  </div>
+                )}
+              </div>
+            </Card>
+          </div>
         </>
       )}
-
-      {loading && tab === 'dict' && tags.length === 0 && <Skeleton lines={6} className="mt-4" />}
     </PageContainer>
   )
 }

@@ -21,6 +21,7 @@ from app.api.v1.asset_v7_import import RowError, TEMPLATES
 from app.database import Base
 from app.models.asset_v7 import (
     AssetDiscoveryMark,
+    AssetCategory,
     AssetImportBatch,
     AssetImportDeptBinding,
     AssetImportRow,
@@ -46,8 +47,8 @@ _TABLES = [
     DepartmentAsset.__table__, AssetSystemRel.__table__, AssetTagDict.__table__, AssetTagRel.__table__,
     AssetLifecycleOrder.__table__, AssetImportBatch.__table__, AssetImportRow.__table__,
     AuditLog.__table__, StdAssetHost.__table__, StdAssetSurface.__table__,
-    # 导入确认后会回写待认领池的比较结果：用到认领标记表、测绘表和 VDC 网段表
-    AssetDiscoveryMark.__table__, NetworkSegment.__table__,
+    # 导入校验读取分类标签表；导入确认后会回写待认领池的比较结果：用到认领标记表、测绘表和 VDC 网段表
+    AssetCategory.__table__, AssetDiscoveryMark.__table__, NetworkSegment.__table__,
 ]
 _USER = SimpleNamespace(id=1, username="tester")
 
