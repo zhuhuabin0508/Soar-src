@@ -64,7 +64,7 @@ export const assetCenterApi = {
     ),
 
   // 资产发现中心：四张清洗表（一行一个来源，不按 IP 合并）
-  stdSummary: () => request('/asset/v7/std/summary'),
+  stdSummary: () => request('/asset/v7/std/summary?counts_only=true'),
   stdHosts: (params) => request(`/asset/v7/std/hosts${buildQuery(params)}`),
   stdComponents: (params) => request(`/asset/v7/std/components${buildQuery(params)}`),
   stdItems: (params) => request(`/asset/v7/std/items${buildQuery(params)}`),

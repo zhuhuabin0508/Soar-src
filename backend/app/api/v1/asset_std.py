@@ -234,11 +234,22 @@ def _count(db: Session, model, condition=None) -> int:
 
 
 @router.get("/summary", dependencies=[Depends(require_any_permission(("asset_list", "view"), ("asset_discovery", "view")))])
-def std_summary(db: Session = Depends(get_db)):
+def std_summary(
+    counts_only: bool = Query(False),
+    db: Session = Depends(get_db),
+):
     """四张公共表行数与对应原始表行数对账。
 
     diff = 原始表合计 − 公共表行数；为 0 表示对上，大于 0 表示有跳过行或公共表尚未清洗。
+    counts_only 只返回公共表行数，给发现中心页签用，避免打开页面时扫描原始大表。
     """
+    if counts_only:
+        return {
+            "tables": {
+                name: {"std": _count(db, model)}
+                for name, model in STD_MODELS.items()
+            }
+        }
     tables = {}
     for name, model in STD_MODELS.items():
         raw_by_table = {
