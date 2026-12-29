@@ -5,6 +5,7 @@ import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
+import OrgTreeSelect from '../../components/OrgTreeSelect'
 import {
   Badge, Card, CompactSelect, DataTable, ErrorState, PageContainer, PageHeader, Pagination, SearchInput, SegmentedTabs,
 } from '../../components/ui'
@@ -270,10 +271,13 @@ export default function IpAllocation() {
           <div className="grid grid-cols-1 gap-3 md:grid-cols-2">
             <input className="input" placeholder="网段名称（必填）" value={form.segment_name} onChange={(e) => setForm((f) => ({ ...f, segment_name: e.target.value }))} />
             <input className="input font-mono" placeholder="CIDR，例如 10.255.250.0/24" value={form.cidr} onChange={(e) => setForm((f) => ({ ...f, cidr: e.target.value }))} />
-            <CompactSelect searchable block value={form.org_node_id} onChange={(e) => setForm((f) => ({ ...f, org_node_id: e.target.value }))}>
-              <option value="">未绑定部门</option>
-              {orgOptions.map((item) => <option key={item.id} value={item.id}>{item.name}</option>)}
-            </CompactSelect>
+            <OrgTreeSelect
+              items={orgOptions}
+              value={form.org_node_id}
+              onChange={(e) => setForm((f) => ({ ...f, org_node_id: e.target.value }))}
+              placeholder="未绑定部门"
+              emptyLabel="未绑定部门"
+            />
             <input className="input" placeholder="备注" value={form.remark} onChange={(e) => setForm((f) => ({ ...f, remark: e.target.value }))} />
           </div>
           <div className="mt-3 flex gap-2">

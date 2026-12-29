@@ -4,6 +4,7 @@ import { assetV7Api } from '../../api/assetV7'
 import { confirm } from '../../components/ConfirmDialog'
 import { toast } from '../../store/toastStore'
 import { hasPermission } from '../../utils/permissions'
+import OrgTreeSelect from '../../components/OrgTreeSelect'
 import {
   Badge, Card, CompactSelect, DataTable, EmptyState, ErrorState, PageContainer, PageHeader, Pagination,
 } from '../../components/ui'
@@ -72,18 +73,6 @@ export default function ImportCenter({ embedded = false }) {
     [templates, templateCode],
   )
 
-  // 组织节点选项：显示「上级 / 上级 / 名称」，同名节点也能区分
-  const orgLabels = useMemo(() => {
-    const byId = new Map(orgOptions.map((item) => [item.id, item]))
-    const labels = {}
-    const pathOf = (node, depth = 0) => {
-      if (!node || depth > 20) return []
-      const parent = byId.get(node.parent_id)
-      return [...pathOf(parent, depth + 1), node.name]
-    }
-    orgOptions.forEach((item) => { labels[item.id] = pathOf(item).join(' / ') })
-    return labels
-  }, [orgOptions])
 
   const loadTemplates = useCallback(async () => {
     try {
@@ -465,7 +454,7 @@ export default function ImportCenter({ embedded = false }) {
             <div className="mb-2 flex items-center gap-1.5 text-xs font-medium">
               <Link2 className="h-4 w-4" /> 部门对应关系
               <span className="font-normal text-muted-foreground">
-                （Excel 里的部门名称按名称对应到组织架构；对应不到的在下面指定一次组织节点，之后的导入都会沿用）
+                （Excel 里的部门优先按编码或完整路径对应到组织架构；对应不到的在下面指定一次，之后的导入都会沿用）
               </span>
             </div>
             {orgErrorRows > 0 && (
@@ -485,15 +474,15 @@ export default function ImportCenter({ embedded = false }) {
                     <span className="text-muted-foreground">
                       {item.row_count} 行 · {ORG_ERROR_LABELS[item.reason] || '对应不到组织节点'}
                     </span>
-                    <CompactSelect
+                    <OrgTreeSelect
+                      items={orgOptions}
+                      block={false}
+                      className="min-w-[240px]"
                       value={drafts[item.dept_name] ?? ''}
                       onChange={(e) => setDrafts((prev) => ({ ...prev, [item.dept_name]: e.target.value }))}
-                    >
-                      <option value="">选择组织节点…</option>
-                      {orgOptions.map((node) => (
-                        <option key={node.id} value={node.id}>{orgLabels[node.id] || node.name}</option>
-                      ))}
-                    </CompactSelect>
+                      placeholder="选择组织节点…"
+                      emptyLabel="选择组织节点…"
+                    />
                     <button
                       type="button"
                       className="btn-secondary btn-sm"

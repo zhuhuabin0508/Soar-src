@@ -3,6 +3,7 @@ import { useNavigate } from 'react-router-dom'
 import { assetV7Api } from '../../api/assetV7'
 import { Drawer } from '../../components/Dialog'
 import { CompactSelect } from '../../components/ui'
+import OrgTreeSelect from '../../components/OrgTreeSelect'
 import { toast } from '../../store/toastStore'
 
 const CATEGORY_OPTIONS = [
@@ -197,18 +198,15 @@ export default function ClaimConfigDrawer({ open, row, orgOptions, onClose, onSu
 
           <label className="block space-y-1.5">
             <FieldLabel required>归属单位</FieldLabel>
-            <CompactSelect
-              block
-              searchable
+            <OrgTreeSelect
+              items={orgOptions}
+              size="lg"
               disabled={Boolean(row.vdc_org_node_id)}
               value={form.org_node_id}
               onChange={(e) => setField('org_node_id', e.target.value)}
-            >
-              <option value="">输入单位名称关键字模糊搜索...</option>
-              {orgOptions.map((item) => (
-                <option key={item.id} value={item.id}>{item.name}</option>
-              ))}
-            </CompactSelect>
+              placeholder="请选择归属单位"
+              emptyLabel="请选择归属单位"
+            />
             {row.vdc_org_node_id ? (
               <span className="text-xs text-muted-foreground">该 IP 的归属单位已由网段确定</span>
             ) : null}
