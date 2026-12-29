@@ -231,11 +231,12 @@ export default function ImportCenter({ embedded = false }) {
 
   const handleDownloadTemplate = useCallback(async (code) => {
     try {
-      await assetV7Api.downloadTemplate(code)
+      const current = templates.find((item) => item.template_code === code)
+      await assetV7Api.downloadTemplate(code, current?.template_name)
     } catch (e) {
       toast.error(e.message || '下载失败')
     }
-  }, [])
+  }, [templates])
 
   // 当前批次里因为部门对应不上而出错的行数
   const orgErrorRows = useMemo(() => {

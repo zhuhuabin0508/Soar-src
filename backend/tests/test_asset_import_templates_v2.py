@@ -23,6 +23,7 @@ from app.api.v1 import asset_v7_import as imp
 from app.api.v1.asset_v7_import import RowError, TEMPLATES
 from app.database import Base
 from app.models.asset_v7 import (
+    AssetCategory,
     AssetImportDeptBinding,
     BusinessSubsystem,
     BusinessSystem,
@@ -38,7 +39,7 @@ ORIGINALS = {"TPL-01": "信息系统列表 (1).xlsx", "TPL-03": "终端资产模
 _TABLES = [
     OrgNode.__table__, AssetImportDeptBinding.__table__, BusinessSystem.__table__,
     BusinessSystemAlias.__table__, BusinessSubsystem.__table__, ServerRoom.__table__,
-    DepartmentAsset.__table__,
+    DepartmentAsset.__table__, AssetCategory.__table__,
 ]
 
 
@@ -162,6 +163,8 @@ def test_list_templates_exposes_three_business_templates_and_keeps_old_ones():
     items = {item["template_code"]: item for item in imp.list_templates()["items"]}
     assert set(items) == {"TPL-01", "TPL-03", "TPL-04", "TPL-05", "TPL-06", "TPL-07", "TPL-08"}
     assert items["TPL-01"]["template_name"] == "信息系统列表"
+    assert items["TPL-03"]["template_name"] == "终端资产模板"
+    assert items["TPL-04"]["template_name"] == "设备资产模板"
     assert items["TPL-01"]["sheets"] == ["信息系统信息", "子系统信息", "关联IP资产信息"]
     assert items["TPL-03"]["sheets"] == ["IP资产信息"] and items["TPL-04"]["sheets"] == ["IP资产信息"]
     assert "内网IP" in items["TPL-03"]["columns"]["IP资产信息"]
@@ -176,6 +179,10 @@ def test_list_templates_exposes_three_business_templates_and_keeps_old_ones():
 @pytest.mark.parametrize("code", ["TPL-01", "TPL-03", "TPL-04"])
 def test_downloaded_template_reads_back_and_skips_first_four_rows(code):
     response = imp.download_template(code, _DB)
+    disposition = response.headers.get("content-disposition") or ""
+    from urllib.parse import unquote
+    assert unquote(disposition).endswith(f"{TEMPLATES[code]['name']}.xlsx")
+    assert f"{code}_" not in unquote(disposition)
 
     async def collect():
         return b"".join([chunk async for chunk in response.body_iterator])
@@ -610,3 +617,40 @@ def test_same_ip_in_another_dept_can_be_imported():
 
 def _ops_dept_id():
     return _DB.query(OrgNode).filter(OrgNode.name == "运维部").first().id
+
+
+def test_tpl01_terminal_other_is_not_offered_and_is_rejected():
+    wb = _download_workbook("TPL-01")
+    try:
+        rows = list(wb["资产分类"].iter_rows(min_row=2, values_only=True))
+    finally:
+        wb.close()
+    terminal_l2 = [row[2] for row in rows if row and row[1] == "终端资产"]
+    assert terminal_l2 == ["信创", "非信创"]
+    error = _error("TPL-01", "关联IP资产信息", {**LINK_ROW, "资产一级分类": "终端资产", "资产二级分类": "其他"})
+    assert error.code == "E-VAL-003" and "信创、非信创" in error.message
+
+
+def test_tpl08_rejects_unknown_or_disabled_second_category():
+    error = _error("TPL-08", "Sheet1", {
+        "资产名称": "旧版导入设备", "IP": "10.0.0.18", "所属单位": "运维部",
+        "资产一级分类": "网络设备", "资产二级分类": "不存在的细分",
+    })
+    assert error.code == "E-VAL-003" and "资产二级分类" in error.message
+
+
+def test_renamed_category_is_accepted_by_import_and_download():
+    from app.core.asset_categories import ensure_categories
+
+    ensure_categories(_DB)
+    parent = _DB.query(AssetCategory).filter(AssetCategory.code == "VM").one()
+    parent.name = "云主机"
+    _DB.commit()
+    wb = _download_workbook("TPL-01")
+    try:
+        names = [row[1] for row in wb["资产分类"].iter_rows(min_row=2, values_only=True) if row and row[1]]
+    finally:
+        wb.close()
+    assert "云主机" in names and "虚拟服务器" not in names
+    out = _row("TPL-01", "关联IP资产信息", {**LINK_ROW, "资产一级分类": "云主机"})
+    assert out["category_l1"] == "VM" and out["category_l2"] == "应用服务器"

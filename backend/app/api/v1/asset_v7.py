@@ -187,7 +187,7 @@ CATEGORY_CARDS: tuple[tuple[str, str, tuple[str, ...]], ...] = (
     ("physical", "实体服务器", ("PHYSICAL",)),
     ("security", "安全设备", ("SECURITY",)),
     ("network", "网络设备", ("NETWORK",)),
-    ("terminal", "端资产", ("TERMINAL",)),
+    ("terminal", "终端资产", ("TERMINAL",)),
     ("storage", "存储设备", ("STORAGE",)),
     ("peripheral", "办公外设", ("PERIPHERAL",)),
     ("iot", "物联网设备", ("IOT",)),
@@ -212,21 +212,39 @@ def _clean(value: str | None) -> str | None:
     return text or None
 
 
-def _category_code(value: str | None) -> str | None:
-    """类别入参归一：中文名或编码都接受，返回编码。"""
+def _live_category_labels(db: Session | None) -> dict[str, str]:
+    """一级编码 → 分类标签当前名称。表不可用时退回内置名称。"""
+    labels = dict(CATEGORY_LABELS)
+    if db is None:
+        return labels
+    try:
+        from app.core.asset_categories import category_label_map
+        labels.update({code: name for code, name in category_label_map(db).items() if code and name})
+    except Exception:
+        db.rollback()
+    return labels
+
+
+def _category_code(value: str | None, labels: dict[str, str] | None = None) -> str | None:
+    """类别入参归一：编码、当前中文名或改名前的旧中文名都接受，返回编码。"""
     text = _clean(value)
     if not text:
         return None
     if text in CATEGORY_LABELS:
         return text
+    source = labels or CATEGORY_LABELS
+    for code, name in source.items():
+        if name == text:
+            return code
     return CATEGORY_NAME_TO_CODE.get(text, text)
 
 
-def _category_name(value: str | None) -> str | None:
+def _category_name(value: str | None, labels: dict[str, str] | None = None) -> str | None:
     text = _clean(value)
     if not text:
         return None
-    return CATEGORY_LABELS.get(text, text)
+    source = labels or CATEGORY_LABELS
+    return source.get(text, CATEGORY_LABELS.get(text, text))
 
 
 def _validate_ipv4(raw: str) -> str:
@@ -508,6 +526,7 @@ def _serialize_asset(
     terminal_ips: set[str],
     pending_outbound: dict[int, int],
     room_names: dict[int, str] | None = None,
+    category_labels: dict[str, str] | None = None,
 ) -> dict:
     """台账列表行序列化（默认 16 列 + 可选列）。"""
     status_code, status_label = _display_status(asset, int(asset.id) in pending_outbound)
@@ -535,7 +554,7 @@ def _serialize_asset(
         "system_name": asset.system_name,
         "subsystem_name": asset.subsystem_name,
         "category_l1": asset.category_l1,
-        "category_l1_name": _category_name(asset.category_l1),
+        "category_l1_name": _category_name(asset.category_l1, category_labels),
         "category_l2": asset.category_l2,
         "deploy_env": asset.deploy_env,
         "deploy_env_name": DEPLOY_ENV_LABELS.get(asset.deploy_env or "", None),
@@ -877,6 +896,7 @@ def list_ledger(
     host_ips, terminal_ips = _protection_sets(db)
     pending = _pending_outbound_map(db, ids)
     room_names = _room_name_map(db, [r.room_id for r in rows])
+    category_labels = _live_category_labels(db)
     return {
         "items": [
             _serialize_asset(
@@ -887,6 +907,7 @@ def list_ledger(
                 terminal_ips=terminal_ips,
                 pending_outbound=pending,
                 room_names=room_names,
+                category_labels=category_labels,
             )
             for r in rows
         ],
@@ -965,11 +986,15 @@ def ledger_stats(
         .all()
     )
     cards = [{"key": "all", "label": "全部", "count": int(sum(v for v in counts.values()))}]
+    category_labels = _live_category_labels(db)
     for key, label, codes in CATEGORY_CARDS:
         if key == "unknown":
             count = int(counts.get(None, 0)) + int(counts.get("UNKNOWN", 0))
+            label = category_labels.get("UNKNOWN", label)
         else:
             count = int(sum(int(counts.get(code, 0)) for code in codes))
+            if len(codes) == 1:
+                label = category_labels.get(codes[0], label)
         cards.append({"key": key, "label": label, "count": count})
 
     # 辅助口径：待入库 / 已退库 / 退库审批中（同一数据范围，不含关键词等筛选）
@@ -1058,6 +1083,7 @@ def export_ledger(
         raise _err(400, f"导出行数超过 {EXPORT_MAX_ROWS} 行，请缩小筛选范围后重试")
 
     org_names = org_name_map(db, [int(r.org_node_id) for r in rows if r.org_node_id])
+    category_labels = _live_category_labels(db)
     room_ids = [int(r.room_id) for r in rows if r.room_id]
     room_names: dict[int, str] = {}
     if room_ids:
@@ -1083,7 +1109,7 @@ def export_ledger(
             "org_name": org_names.get(int(asset.org_node_id), "") if asset.org_node_id else "",
             "system_name": asset.system_name or "",
             "subsystem_name": asset.subsystem_name or "",
-            "category_name": _category_name(asset.category_l1) or "",
+            "category_name": _category_name(asset.category_l1, category_labels) or "",
             "category_l2": asset.category_l2 or "",
             "deploy_env_name": DEPLOY_ENV_LABELS.get(asset.deploy_env or "", "") or "",
             "status_label": status_label,
@@ -1142,6 +1168,7 @@ def ledger_detail(
         terminal_ips=terminal_ips,
         pending_outbound=pending,
         room_names=_room_name_map(db, [asset.room_id]),
+        category_labels=_live_category_labels(db),
     )
     # 概览补充完整字段
     data.update({
@@ -1498,7 +1525,7 @@ def _validate_asset_payload(
     if not (2 <= len(name) <= 64):
         raise _err(422, "资产名称需 2–64 个字符")
     ip = _validate_ipv4(body.ip)
-    code = _category_code(body.category_l1)
+    code = _category_code(body.category_l1, _live_category_labels(db))
     if code not in CATEGORY_LABELS:
         raise _err(422, "资产类别不合法")
     try:
@@ -2189,7 +2216,7 @@ def system_detail(
                 "asset_name": asset.asset_name,
                 "ip": asset.ip,
                 "category_l1": asset.category_l1,
-                "category_l1_name": _category_name(asset.category_l1),
+                "category_l1_name": _category_name(asset.category_l1, _live_category_labels(db)),
                 "deploy_env": asset.deploy_env,
                 "port": rel.port,
                 "is_primary": rel.is_primary,
@@ -2960,7 +2987,7 @@ def _open_claim_order(
     owner_name = None
     remark = f"认领待审批：来源记录 {mark.discovery_key}"
     if body is not None and body.category_l1:
-        code = _category_code(body.category_l1)
+        code = _category_code(body.category_l1, _live_category_labels(db))
         if code not in CATEGORY_LABELS or code == "SERVER_LEGACY":
             raise _err(422, "资产类别不合法")
         category_l1 = code
@@ -3253,7 +3280,13 @@ def _order_base_query(db: Session, current: User, order_type: str, tab: str):
     return query
 
 
-def _serialize_order(order: AssetLifecycleOrder, asset: DepartmentAsset, org_names: dict[int, str], applicant: str | None) -> dict:
+def _serialize_order(
+    order: AssetLifecycleOrder,
+    asset: DepartmentAsset,
+    org_names: dict[int, str],
+    applicant: str | None,
+    category_labels: dict[str, str] | None = None,
+) -> dict:
     return {
         "order_no": order.order_no,
         "order_type": order.order_type,
@@ -3269,7 +3302,7 @@ def _serialize_order(order: AssetLifecycleOrder, asset: DepartmentAsset, org_nam
         "asset_name": asset.asset_name,
         "ip": asset.ip,
         "category_l1": asset.category_l1,
-        "category_l1_name": _category_name(asset.category_l1),
+        "category_l1_name": _category_name(asset.category_l1, category_labels),
         "category_l2": asset.category_l2 or "",
         "owner": asset.app_ops_owner or "",
         "remark": asset.remark or "",
@@ -3326,9 +3359,10 @@ def list_inbound_orders(
         .all()
     )
     org_names = org_name_map(db, [a.org_node_id for _, a in rows])
+    category_labels = _live_category_labels(db)
     return {
         "items": [
-            _serialize_order(o, a, org_names, _user_name(db, o.applicant_id))
+            _serialize_order(o, a, org_names, _user_name(db, o.applicant_id), category_labels)
             for o, a in rows
         ],
         "total": total,
@@ -3719,9 +3753,10 @@ def list_outbound_orders(
         .all()
     )
     org_names = org_name_map(db, [a.org_node_id for _, a in rows])
+    category_labels = _live_category_labels(db)
     return {
         "items": [
-            _serialize_order(o, a, org_names, _user_name(db, o.applicant_id))
+            _serialize_order(o, a, org_names, _user_name(db, o.applicant_id), category_labels)
             for o, a in rows
         ],
         "total": total,

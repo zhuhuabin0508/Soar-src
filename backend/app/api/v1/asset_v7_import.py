@@ -332,7 +332,7 @@ TEMPLATES: dict[str, dict] = {
     # TPL-02 是 TPL-01 的历史编码：已上传的旧批次仍按它确认写入，导入中心不再单独列出
     "TPL-02": {**SYSTEM_TEMPLATE, "legacy": True},
     "TPL-03": {
-        "name": "终端资产",
+        "name": "终端资产模板",
         "page": "PG-A04",
         "target": "department_assets",
         "max_rows": 10000,
@@ -344,7 +344,7 @@ TEMPLATES: dict[str, dict] = {
         "hint": "二级分类只能填信创、非信创；MAC 可以不填，不填的按 IP 只保留一条待补全记录",
     },
     "TPL-04": {
-        "name": "设备资产",
+        "name": "设备资产模板",
         "page": "PG-A04",
         "target": "department_assets",
         "max_rows": 10000,
@@ -458,8 +458,8 @@ ASSET_CATEGORY_L2 = {
     "物联网设备": ["视频监控", "智能家居", "语音视频", "门禁系统", "工业控制", "防盗报警", "其他"],
     "未知": ["未知"],
 }
-# 设备资产模板只覆盖这五类
-DEVICE_CATEGORIES = ("安全设备", "网络设备", "存储设备", "办公外设", "物联网设备")
+# 设备资产模板只覆盖这五类。范围按编码判断，名称以分类标签当前值为准。
+DEVICE_CATEGORY_CODES = ("SECURITY", "NETWORK", "STORAGE", "PERIPHERAL", "IOT")
 # 终端二级分类只接受信创、非信创
 TERMINAL_L2 = ("信创", "非信创")
 ASSET_TAG_OPTIONS = ("APP", "Web应用")
@@ -1391,31 +1391,115 @@ def _asset_mac(out: dict, values: dict) -> None:
     out["mac"] = mac
 
 
-def _category_map(db: Session | None) -> dict[str, list[str]]:
-    """导入使用分类标签页维护的细分类型。库不可用时退回内置清单。"""
+def _fallback_category_records() -> list[dict]:
+    name_to_code = {name: code for code, name in CATEGORY_LABELS.items() if code != "SERVER_LEGACY"}
+    return [
+        {"code": name_to_code.get(name, name), "name": name, "children": [{"name": child} for child in children]}
+        for name, children in ASSET_CATEGORY_L2.items()
+    ]
+
+
+def _category_records(db: Session | None) -> list[dict]:
+    """分类标签里的一级类型。库不可用时退回内置清单。"""
     if db is None:
-        return ASSET_CATEGORY_L2
-    from app.core.asset_categories import category_name_map
+        return _fallback_category_records()
+    from app.core.asset_categories import category_tree
 
     try:
-        mapping = category_name_map(db)
+        records = category_tree(db, active_only=True)
     except Exception:
         db.rollback()
-        return ASSET_CATEGORY_L2
-    return mapping or ASSET_CATEGORY_L2
+        return _fallback_category_records()
+    return records or _fallback_category_records()
+
+
+def _import_l2(code: str | None, children: list) -> list[str]:
+    names = [child["name"] if isinstance(child, dict) else str(child) for child in children]
+    # 终端导入仍只接受信创、非信创；分类标签里的「其他」不进导入模板
+    if code == "TERMINAL":
+        return list(TERMINAL_L2)
+    return names
+
+
+def _category_map(db: Session | None) -> dict[str, list[str]]:
+    """导入使用分类标签页维护的当前名称和细分类型。终端二级固定为信创、非信创。"""
+    mapping = {
+        item["name"]: _import_l2(item.get("code"), item.get("children") or [])
+        for item in _category_records(db)
+        if item.get("name")
+    }
+    return mapping or {
+        item["name"]: _import_l2(item.get("code"), item.get("children") or [])
+        for item in _fallback_category_records()
+    }
+
+
+def _category_name_of(db: Session | None, code: str) -> str:
+    for item in _category_records(db):
+        if item.get("code") == code:
+            return item["name"]
+    return CATEGORY_LABELS.get(code, code)
+
+
+def _resolve_category_code(db: Session | None, raw: str | None) -> str | None:
+    """一级分类接受编码、分类标签当前名称，以及改名前的旧中文名。"""
+    text = (raw or "").strip()
+    if not text:
+        return None
+    if text in CATEGORY_LABELS and text != "SERVER_LEGACY":
+        return text
+    if text == "SERVER_LEGACY":
+        return "PHYSICAL"
+    wanted = _norm_text(text)
+    for item in _category_records(db):
+        code = item.get("code")
+        if code and (_norm_text(code) == wanted or _norm_text(item.get("name") or "") == wanted):
+            return code
+    for code, name in CATEGORY_LABELS.items():
+        if _norm_text(name) == wanted:
+            return "PHYSICAL" if code == "SERVER_LEGACY" else code
+    return None
+
+
+def _allowed_category_codes(allowed_l1, db: Session | None) -> list[str]:
+    codes = []
+    for item in allowed_l1:
+        code = item if item in CATEGORY_LABELS else _resolve_category_code(db, str(item))
+        if code and code not in codes:
+            codes.append(code)
+    return codes
+
+
+def _device_category_map(mapping: dict[str, list[str]], db: Session | None = None) -> dict[str, list[str]]:
+    names = {
+        item["name"] for item in _category_records(db)
+        if item.get("code") in DEVICE_CATEGORY_CODES and item.get("name")
+    }
+    return {name: children for name, children in mapping.items() if name in names}
+
+
+def _category_l2_options(db: Session | None, code: str) -> list[str]:
+    if code == "TERMINAL":
+        return list(TERMINAL_L2)
+    for item in _category_records(db):
+        if item.get("code") == code:
+            return _import_l2(code, item.get("children") or [])
+    legacy = CATEGORY_LABELS.get(code)
+    return list(ASSET_CATEGORY_L2.get(legacy or "", []))
 
 
 def _validate_category(values: dict, allowed_l1, db: Session | None = None) -> tuple[str, str]:
     """资产一级、二级分类必须对得上：一级在给定范围内，二级是该一级下启用中的细分类型。"""
-    mapping = _category_map(db)
-    l1 = _pick_option(values.get("资产一级分类"), "资产一级分类", list(allowed_l1))
-    # 终端导入仍只接受信创、非信创；认领页的「其他」不从导入放行
-    if l1 == "终端资产":
-        l2_options = list(TERMINAL_L2)
-    else:
-        l2_options = mapping.get(l1) or ASSET_CATEGORY_L2.get(l1) or []
-    l2 = _pick_option(values.get("资产二级分类"), "资产二级分类", l2_options)
-    return l1, l2
+    raw = (values.get("资产一级分类") or "").strip()
+    if not raw:
+        raise RowError("E-VAL-001", "资产一级分类不能为空")
+    allowed = _allowed_category_codes(allowed_l1, db)
+    code = _resolve_category_code(db, raw)
+    if code not in allowed:
+        options = [_category_name_of(db, item) for item in allowed]
+        raise RowError("E-VAL-003", f"资产一级分类不在可选范围内：{raw}（可选：{'、'.join(options)}）")
+    l2 = _pick_option(values.get("资产二级分类"), "资产二级分类", _category_l2_options(db, code))
+    return code, l2
 
 
 def _validate_ip_asset_fields(
@@ -1426,8 +1510,8 @@ def _validate_ip_asset_fields(
     _check_len(name, "资产名称", 255)
     out["asset_name"] = name
     out["ip"] = _parse_ipv4((values.get("内网IP") or "").strip(), "内网IP")
-    l1, l2 = _validate_category(values, allowed_l1, db)
-    out["category_l1"] = ASSET_CATEGORY_MAP[l1]
+    code, l2 = _validate_category(values, allowed_l1, db)
+    out["category_l1"] = code
     out["category_l2"] = l2
     if require_external_ip:
         raw = _req(values, "互联网出口IP")
@@ -1498,7 +1582,11 @@ def _validate_link_ip_row(
     out["deploy_env"] = env
     allowed = file_sub_envs.get(key) if sub_name else None
     _require_envs_within("部署环境", [env], allowed or _system_envs(db, system_name, file_envs))
-    _validate_ip_asset_fields(db, values, out, allowed_l1=ASSET_CATEGORY_L2, require_external_ip=True)
+    allowed = tuple(
+        item["code"] for item in _category_records(db)
+        if item.get("code") and item["code"] != "SERVER_LEGACY"
+    )
+    _validate_ip_asset_fields(db, values, out, allowed_l1=allowed, require_external_ip=True)
     tag = _pick_option(values.get("标签"), "标签", ASSET_TAG_OPTIONS, required=False)
     domains = [d.strip().lower() for d in _split_multi(values.get("域名") or "") if d.strip()]
     if domains and tag != "Web应用":
@@ -1526,7 +1614,7 @@ def _validate_link_ip_row(
 def _validate_device_row(db: Session, values: dict) -> dict:
     """设备资产模板一行。设备表没有单独的所属单位，归属取应用运维单位/部门。"""
     out: dict = {}
-    _validate_ip_asset_fields(db, values, out, allowed_l1=DEVICE_CATEGORIES, require_external_ip=True)
+    _validate_ip_asset_fields(db, values, out, allowed_l1=DEVICE_CATEGORY_CODES, require_external_ip=True)
     org_id = _dept_id(db, values, "应用运维单位/部门")
     out["org_node_id"] = org_id
     out["app_ops_org_id"] = org_id
@@ -1545,7 +1633,7 @@ def _validate_terminal_row(db: Session, values: dict) -> dict:
     _check_len(name, "资产名称", 255)
     out["asset_name"] = name
     out["ip"] = _parse_ipv4((values.get("内网IP") or "").strip(), "内网IP")
-    _, l2 = _validate_category(values, ("终端资产",), db)
+    _, l2 = _validate_category(values, ("TERMINAL",), db)
     out["category_l1"] = "TERMINAL"
     out["category_l2"] = l2
     out["org_node_id"] = _dept_id(db, values, "所属单位/部门")
@@ -1572,11 +1660,19 @@ def _validate_tpl08(db: Session, values: dict) -> dict:
     if len(ips) > 1:
         out.setdefault("extra_fields", {})["other_ips"] = ips[1:]
         _warn(out, f"IP 一格里填了 {len(ips)} 个地址，以第一个「{ips[0]}」作为主 IP")
-    category = _map_enum(values.get("资产一级分类"), "资产一级分类", ASSET_CATEGORY_MAP, optional=False)
+    raw_l1 = (values.get("资产一级分类") or "").strip()
+    if not raw_l1:
+        raise RowError("E-VAL-001", "资产一级分类不能为空")
+    category = _resolve_category_code(db, raw_l1)
+    if not category or category == "SERVER_LEGACY":
+        options = [_category_name_of(db, item["code"]) for item in _category_records(db) if item.get("code")]
+        raise RowError("E-VAL-003", f"资产一级分类不在可选范围内：{raw_l1}（可选：{'、'.join(options)}）")
     out["category_l1"] = category
     category_l2 = (values.get("资产二级分类") or "").strip()
     if category_l2:
         _check_len(category_l2, "资产二级分类", 64)
+        options = _category_l2_options(db, category)
+        category_l2 = _pick_option(category_l2, "资产二级分类", options)
         out["category_l2"] = category_l2
         if category == "TERMINAL" and category_l2 in TERMINAL_SUBTYPE_MAP:
             out["subtype_tag"] = TERMINAL_SUBTYPE_MAP[category_l2]
@@ -2469,6 +2565,7 @@ def _column_letter_map(headers: list[str]) -> dict[str, str]:
 def _apply_template_dropdowns(
     wb, ws, code: str, sheet_name: str, headers: list[str], data_start: int, dept_names: list[str] | None = None,
     category_map: dict[str, list[str]] | None = None,
+    db: Session | None = None,
 ):
     letters = _column_letter_map(headers)
     end = data_start + _DROPDOWN_ROWS - 1
@@ -2503,17 +2600,18 @@ def _apply_template_dropdowns(
         dropdown("子系统状态", SUBSYSTEM_STATUS_OPTIONS)
     elif code in ("TPL-01", "TPL-02") and sheet_name == "关联IP资产信息":
         dropdown("部署环境", _DEPLOY_ENV_OPTIONS)
-        mapping = category_map or ASSET_CATEGORY_L2
+        mapping = category_map or _category_map(None)
         dropdown("资产一级分类", list(mapping))
         dropdown("标签", list(ASSET_TAG_OPTIONS))
         _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", mapping, data_start, end)
     elif code == "TPL-03":
-        mapping = category_map or ASSET_CATEGORY_L2
-        dropdown("资产一级分类", ["终端资产"])
+        mapping = category_map or _category_map(None)
+        terminal_name = _category_name_of(db, "TERMINAL")
+        dropdown("资产一级分类", [terminal_name])
         dropdown("资产二级分类", list(TERMINAL_L2))
     elif code == "TPL-04":
-        mapping = category_map or ASSET_CATEGORY_L2
-        device_map = {name: mapping[name] for name in DEVICE_CATEGORIES if name in mapping}
+        mapping = category_map or _category_map(None)
+        device_map = _device_category_map(mapping, db)
         dropdown("资产一级分类", list(device_map))
         _add_category_cascade(wb, ws, list_ws, letters, "资产一级分类", "资产二级分类", device_map, data_start, end)
     dept_formula = _ensure_dept_dropdown_formula(wb, dept_names or [])
@@ -2565,6 +2663,10 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
     dept_rows = _dept_rows(db)
     dept_names = _dept_dropdown_names(dept_rows)
     category_map = _category_map(db)
+    device_names = {
+        item["name"] for item in _category_records(db)
+        if item.get("code") in DEVICE_CATEGORY_CODES and item.get("name")
+    }
 
     for sheet_name, columns in spec["sheets"].items():
         ws = wb.create_sheet(sheet_name)
@@ -2604,7 +2706,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
                 ws.row_dimensions[row_no].height = 20
             _set_col_widths(ws, headers, note_values, example)
             _apply_print(ws, "A5")
-            _apply_template_dropdowns(wb, ws, code, sheet_name, headers, 5, dept_names, category_map)
+            _apply_template_dropdowns(wb, ws, code, sheet_name, headers, 5, dept_names, category_map, db)
         else:
             headers = list(columns)
             ws.append(headers)
@@ -2629,7 +2731,7 @@ def _build_template_workbook(code: str, spec: dict, db: Session | None = None):
         ws.sheet_properties.tabColor = "1F4E79"
 
     if code in ("TPL-01", "TPL-02", "TPL-04"):
-        mapping = category_map if code != "TPL-04" else {name: category_map[name] for name in DEVICE_CATEGORIES if name in category_map}
+        mapping = category_map if code != "TPL-04" else {name: children for name, children in category_map.items() if name in device_names}
         _write_category_sheet(wb, mapping, styles)
     if code in ("TPL-01", "TPL-02", "TPL-03", "TPL-04"):
         dept_ws = _write_ref_sheet(wb, "现有部门", ["序号", "部门名称", "部门编码", "组织路径"], dept_rows, styles)
@@ -2691,7 +2793,7 @@ def download_template(template_code: str, db: Session = Depends(get_db)):
     buffer = io.BytesIO()
     wb.save(buffer)
     buffer.seek(0)
-    filename = f"{code}_{spec['name']}_{TEMPLATE_VERSION}.xlsx"
+    filename = f"{spec['name']}.xlsx"
     from urllib.parse import quote
 
     headers = {

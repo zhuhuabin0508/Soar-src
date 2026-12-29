@@ -123,7 +123,7 @@ export default function AssetProtection() {
             className={`${inputCls} h-9 w-[180px]`}
             value={department}
             onChange={(e) => { setDepartment(e.target.value); setPage(1) }}
-            placeholder="部门"
+            placeholder="部门名称或路径"
           />
           <CompactSelect value={installed} onChange={(e) => { setInstalled(e.target.value); setPage(1) }}>
             <option value="">全部防护状态</option>

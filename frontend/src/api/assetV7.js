@@ -32,7 +32,9 @@ async function downloadBlob(path, fallbackName) {
   const url = URL.createObjectURL(blob)
   const a = document.createElement('a')
   a.href = url
-  a.download = fallbackName
+  const cd = resp.headers.get('Content-Disposition') || ''
+  const matched = cd.match(/filename\*=UTF-8''([^;]+)|filename="?([^";]+)"?/i)
+  a.download = matched ? decodeURIComponent(matched[1] || matched[2]) : fallbackName
   document.body.appendChild(a)
   a.click()
   a.remove()
@@ -135,7 +137,7 @@ export const assetV7Api = {
 
   // 批量导入中心
   importTemplates: () => request('/asset/v7/imports/templates'),
-  downloadTemplate: (code) => downloadBlob(`/asset/v7/imports/templates/${code}/download`, `${code}.xlsx`),
+  downloadTemplate: (code, name) => downloadBlob(`/asset/v7/imports/templates/${code}/download`, name ? `${name}.xlsx` : `${code}.xlsx`),
   uploadImport: (formData, params = {}) =>
     request(`/asset/v7/imports${buildQuery(params)}`, { method: 'POST', body: formData }),
   imports: (params) => request(`/asset/v7/imports${buildQuery(params)}`),

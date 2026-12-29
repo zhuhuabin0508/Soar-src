@@ -34,7 +34,7 @@ from app.core.asset_protection import (
     ip_matched,
 )
 from app.core.data_access import resolve_write_org_node
-from app.core.data_scope import org_name_map
+from app.core.csv_export import csv_formula_safe
 from app.core.timezone import to_beijing_iso
 from app.database import SessionLocal, get_db
 from app.dependencies import get_current_user, require_permission
@@ -1491,6 +1491,36 @@ _CATEGORY_LABELS = {
 }
 
 
+def _org_path_map(db: Session, node_ids) -> dict[int, str]:
+    """组织节点 id → 组织路径，例如「深圳市 / 龙华区 / xxx」。不带部门编码。"""
+    ids = {int(node_id) for node_id in node_ids if node_id is not None}
+    if not ids:
+        return {}
+    nodes = {int(node.id): node for node in db.query(OrgNode).all()}
+
+    def path_of(node_id: int) -> str:
+        names: list[str] = []
+        current = nodes.get(node_id)
+        seen: set[int] = set()
+        while current is not None and current.id not in seen and len(names) < 20:
+            seen.add(int(current.id))
+            names.append(current.name)
+            current = nodes.get(int(current.parent_id)) if current.parent_id else None
+        return " / ".join(reversed(names))
+
+    return {node_id: path_of(node_id) for node_id in ids if node_id in nodes}
+
+
+def _protection_category_labels(db: Session) -> dict[str, str]:
+    labels = dict(_CATEGORY_LABELS)
+    try:
+        from app.core.asset_categories import category_label_map
+        labels.update({code: name for code, name in category_label_map(db).items() if code and name})
+    except Exception:
+        db.rollback()
+    return labels
+
+
 def _protection_rows(
     db: Session,
     *,
@@ -1515,14 +1545,18 @@ def _protection_rows(
         ))
     dept = department.strip()
     if dept:
+        path_map = _org_path_map(db, [row.id for row in db.query(OrgNode.id).all()])
+        needle = dept.lower()
         org_ids = [
-            int(row.id)
-            for row in db.query(OrgNode.id).filter(OrgNode.name.ilike(f"%{dept}%")).all()
+            node_id
+            for node_id, path in path_map.items()
+            if needle in (path or "").lower() or needle in (path.split(" / ")[-1] if path else "").lower()
         ]
         query = query.filter(DepartmentAsset.org_node_id.in_(org_ids or [-1]))
     assets = query.order_by(DepartmentAsset.updated_at.desc(), DepartmentAsset.id.desc()).all()
     cleaned = cleaned_ip_set(db, cleaned_type)
-    org_names = org_name_map(db, [asset.org_node_id for asset in assets])
+    org_paths = _org_path_map(db, [asset.org_node_id for asset in assets])
+    category_labels = _protection_category_labels(db)
     items = []
     for asset in assets:
         on = ip_matched(asset.ip, cleaned)
@@ -1536,9 +1570,9 @@ def _protection_rows(
             "name": asset.asset_name or "",
             "ip": asset.ip or "",
             "mac": asset.mac or "",
-            "department": org_names.get(int(asset.org_node_id), "") if asset.org_node_id else "",
+            "department": org_paths.get(int(asset.org_node_id), "") if asset.org_node_id else "",
             "biz_group": asset.system_name or "",
-            "asset_category": _CATEGORY_LABELS.get(category, category),
+            "asset_category": category_labels.get(category, category),
             "host_protection": "已安装" if on else "未安装",
             "protection": "已安装" if on else "未安装",
             "user": asset.app_ops_owner or "",
@@ -1617,7 +1651,7 @@ def export_protection(
             writer = csv.writer(buffer)
             buffer.write("\ufeff")
             if tab == "terminals":
-                writer.writerow(["部门", "资产名称", "IP", "MAC", "资产类别", "防护状态", "状态", "更新时间"])
+                writer.writerow([csv_formula_safe(value) for value in ["部门", "资产名称", "IP", "MAC", "资产类别", "防护状态", "状态", "更新时间"]])
                 for item in _protection_rows(
                     db,
                     categories=TERMINAL_CATEGORIES,
@@ -1626,12 +1660,12 @@ def export_protection(
                     department=department,
                     installed=installed,
                 ):
-                    writer.writerow([
+                    writer.writerow([csv_formula_safe(value) for value in [
                         item["department"], item["name"], item["ip"], item["mac"],
                         item["asset_category"], item["protection"], item["status_label"], item["updated_at"],
-                    ])
+                    ]])
             else:
-                writer.writerow(["部门", "资产名称", "IP", "资产类别", "业务系统", "防护状态", "状态", "更新时间"])
+                writer.writerow([csv_formula_safe(value) for value in ["部门", "资产名称", "IP", "资产类别", "业务系统", "防护状态", "状态", "更新时间"]])
                 for item in _protection_rows(
                     db,
                     categories=HOST_CATEGORIES,
@@ -1640,10 +1674,10 @@ def export_protection(
                     department=department,
                     installed=installed,
                 ):
-                    writer.writerow([
+                    writer.writerow([csv_formula_safe(value) for value in [
                         item["department"], item["name"], item["ip"], item["asset_category"],
                         item["biz_group"], item["host_protection"], item["status_label"], item["updated_at"],
-                    ])
+                    ]])
             yield buffer.getvalue()
         finally:
             db.close()

@@ -81,6 +81,15 @@ def category_name_map(db: Session) -> dict[str, list[str]]:
     }
 
 
+def category_label_map(db: Session) -> dict[str, str]:
+    """一级编码 → 当前名称。改名后总览和导入都按这里显示、识别。"""
+    return {
+        item["code"]: item["name"]
+        for item in category_tree(db, active_only=False)
+        if item.get("code")
+    }
+
+
 def assert_category_pair(db: Session, category_l1: str, category_l2: str | None) -> None:
     """细分类型必须是该资产类型下启用中的一项。没填细分类型时不拦。"""
     if not category_l2:
